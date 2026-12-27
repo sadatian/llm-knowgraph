@@ -122,17 +122,25 @@ def create_app(
             if cfg.resolved_root().is_dir():
                 backend = create_storage_backend(cfg)
         elif cfg.backend == "gdrive":
-            # Initialize server-wide GDriveBackend if headless credentials or token.json exist;
-            # otherwise boot cleanly so users can authenticate via the browser GUI.
+            # Initialize server-wide GDriveBackend if headless credentials, token.json, or
+            # Cloud ADC (headless + configured folder_id) are available; otherwise boot cleanly
+            # so users can authenticate via the browser GUI.
             has_server_gdrive_auth = bool(
                 cfg.gdrive_token_json
                 or cfg.gdrive_service_account
                 or cfg.gdrive_token.expanduser().is_file()
             )
-            if has_server_gdrive_auth:
+            allow_adc = bool(cfg.headless and cfg.gdrive_folder_id)
+            if has_server_gdrive_auth or allow_adc:
                 try:
                     backend = create_storage_backend(cfg)
-                except StorageError:
+                    if not has_server_gdrive_auth and allow_adc and hasattr(backend, "_resolve_credentials"):
+                        backend._resolve_credentials()
+                except StorageError as exc:
+                    logger.warning(
+                        "Default Google Drive backend not initialized (%s); falling back to auth_required.",
+                        exc,
+                    )
                     backend = None
 
     if backend is not None:

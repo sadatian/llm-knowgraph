@@ -215,22 +215,50 @@ knowgraph gdrive-auth --gdrive-folder-id "<YOUR_GDRIVE_FOLDER_ID>"
 | Variable | Default | Description |
 |---|---|---|
 | `KNOWGRAPH_ROOT` | `./knowledge-graphs` | Path to local `knowledge-graphs/` directory |
-| `KNOWGRAPH_CACHE_DIR` | `.knowgraph_cache` | Directory for compiled AOT cache and `store.sqlite` |
+| `KNOWGRAPH_CACHE_DIR` | `.knowgraph_cache` | Directory for compiled AOT cache and `store.sqlite` (Python runtime only) |
+| `KNOWGRAPH_STATIC_DIR` | *(auto)* | Static UI directory override (Rust runtime; fallbacks: `/app/static`, `src/knowgraph_app/static`) |
 | `KNOWGRAPH_BACKEND` | `local` | Storage backend: `local` or `gdrive` |
+| `KNOWGRAPH_ENV` | *(unset)* | Set to `production` / `prod` / `cloud` to enable headless mode and path redaction |
+| `KNOWGRAPH_HEADLESS` | *(auto)* | Disable interactive local flows (`true` in prod, `K_SERVICE`, or when `PORT` is set) |
+| `KNOWGRAPH_HIDE_PATHS` | *(auto)* | Redact filesystem paths / folder IDs on `/api/v1/health` (defaults to `true` in prod) |
+| `KNOWGRAPH_HOST` | `127.0.0.1` | Server bind address (`0.0.0.0` when `PORT` is set) |
+| `KNOWGRAPH_PORT` / `PORT` | `8420` | Server port (`KNOWGRAPH_PORT` takes precedence over `PORT`) |
+| `KNOWGRAPH_LOG_LEVEL` | `info` | Server log level |
+| `KNOWGRAPH_LAZY_BUILD` | `false` | Bind port immediately and compile AOT cache in the background (`/readyz` → `200`) |
+| `KNOWGRAPH_PRECOMPRESS_GZIP` | `true` | Emit `.gz` / `.br` precompressed cache artifacts |
+| `KNOWGRAPH_WATCH` | `false` | Enable background incremental recompilation on file change (`local` backend) |
+| `KNOWGRAPH_WATCH_INTERVAL_MS` | `500` | Debounce interval (ms) for filesystem watcher |
+| `KNOWGRAPH_LAYOUT_ENGINE` | `auto` | Server-side layout engine: `auto`, `igraph`, or `scipy` (Python runtime) |
+| `KNOWGRAPH_PARALLEL_WORKERS` | `0` | Worker count for parallel dirty-slug rebuilds (`0` = auto; Python runtime) |
 | `KNOWGRAPH_GDRIVE_FOLDER_ID` | *(unset)* | Google Drive folder ID for `knowledge-graphs/` |
 | `KNOWGRAPH_GDRIVE_FOLDER_NAME` | `knowledge-graphs` | Folder name fallback if folder ID is omitted |
-| `KNOWGRAPH_GDRIVE_CREDENTIALS` | `credentials.json` | Path to OAuth2 Desktop client secrets JSON |
+| `KNOWGRAPH_GDRIVE_CREDENTIALS` | `credentials.json` | Path to OAuth2 client secrets JSON |
 | `KNOWGRAPH_GDRIVE_TOKEN` | `token.json` | Path to saved OAuth2 token JSON (must be writable for refresh) |
-| `KNOWGRAPH_WATCH` | `false` | Enable `watchfiles` background incremental recompilation (`local` backend) |
-| `KNOWGRAPH_LAYOUT_ENGINE` | `auto` | Server-side layout engine: `auto`, `igraph`, or `scipy` |
-| `KNOWGRAPH_HOST` | `127.0.0.1` | Server bind address |
-| `KNOWGRAPH_PORT` | `8420` | Server port |
+| `KNOWGRAPH_GDRIVE_TOKEN_JSON` | *(unset)* | Raw JSON string of `token.json` for headless cloud deployments |
+| `KNOWGRAPH_GDRIVE_SERVICE_ACCOUNT` | *(unset)* | Service account JSON string or file path for headless Drive access |
+| `KNOWGRAPH_GDRIVE_CLIENT_ID` | *(unset)* | OAuth2 client ID for browser PKCE sign-in |
+| `KNOWGRAPH_GDRIVE_CLIENT_SECRET` | *(unset)* | OAuth2 client secret for browser PKCE sign-in |
+| `KNOWGRAPH_GDRIVE_REDIRECT_URI` | *(unset)* | OAuth2 callback URL (`<public-url>/api/v1/auth/gdrive/callback`) |
+| `KNOWGRAPH_SESSION_SECRET` | *(unset)* | Secret key for signing browser session and OAuth transaction cookies |
+| `KNOWGRAPH_SESSION_TTL_SECONDS` | `28800` | Browser session lifetime in seconds (default: 8 hours) |
+| `KNOWGRAPH_COOKIE_SECURE` | *(auto)* | Force `Secure` cookie flag (`true`/`false`; defaults to HTTPS check) |
+| `KNOWGRAPH_RELOAD_TOKEN` | *(unset)* | Bearer / `X-Knowgraph-Reload-Token` secret protecting `POST /api/v1/reload` |
+| `KNOWGRAPH_CORS_ORIGINS` | *(empty)* | Comma-separated allowed browser origins (empty = same-origin only) |
 
 ---
 
 ## REST API Reference (`/api/v1`)
 
-All endpoints are strictly read-only (`POST /reload` only refreshes `.knowgraph_cache/`; `POST /delta-studio/validate` runs in memory). Cache-backed endpoints emit `ETag` headers (`304 Not Modified` on match) and negotiate `Content-Encoding: br` / `gzip` from pre-compressed artifacts.
+Both runtimes expose 2 probe endpoints (`/healthz`, `/readyz`), 18 core `/api/v1` endpoints, and 8 Google Drive OAuth / directory-picker endpoints (26 `/api/v1` endpoints total). All endpoints are strictly read-only (`POST /reload` only refreshes `.knowgraph_cache/`; `POST /delta-studio/validate` runs in memory). Cache-backed endpoints emit `ETag` headers (`304 Not Modified` on match) and negotiate `Content-Encoding: br` / `gzip` from pre-compressed artifacts.
+
+### Health Probes
+
+| Method & Endpoint | Query / Body | Description |
+|---|---|---|
+| `GET /healthz` | — | Liveness probe (`{"status": "ok", "version": ...}`) |
+| `GET /readyz` | — | Readiness probe (`200` when AOT cache is ready, `503` while warming) |
+
+### Core API (18 endpoints)
 
 | Method & Endpoint | Query / Body | Description |
 |---|---|---|
@@ -239,7 +267,7 @@ All endpoints are strictly read-only (`POST /reload` only refreshes `.knowgraph_
 | `GET /api/v1/meta` | — | Level 0 Meta-Graph (hubs, badges, `xref` edges, index drift, KPIs) |
 | `GET /api/v1/overview` | — | Pre-compiled multi-graph "Big Image" supergraph with clustered preset coords |
 | `GET /api/v1/graphs/{slug}/skeleton` | `mode`, `layout` | Slim topology skeleton + preset `(x, y)` for `force` / `hierarchical` / `concentric` |
-| `GET /api/v1/graphs/{slug}/records` | `mode`, `record_type`, filters, `sort_by`, `offset`, `limit` | Paginated, sortable, filterable records for Table Explorer & Conflicts |
+| `GET /api/v1/graphs/{slug}/records` | `mode`, `record_type`, filters, `sort_by`, `sort_dir`, `offset`, `limit` | Paginated, sortable, filterable records for Table Explorer & Conflicts |
 | `GET /api/v1/graphs/{slug}/records/{record_id}` | `mode` | O(1) SQLite lazy hydration of full record metadata, properties, metrics & `_lineage` |
 | `GET /api/v1/graphs/{slug}/replay` | `up_to_delta` | On-demand historical graph state folded through delta `1..k` |
 | `GET /api/v1/graphs/{slug}/ego/{node_id}` | `hops=1\|2`, `mode` | Fast 1–2 hop ego neighborhood extraction |
@@ -252,6 +280,19 @@ All endpoints are strictly read-only (`POST /reload` only refreshes `.knowgraph_
 | `GET /api/v1/archive/{filename}` | `diff_with_live=true` | Lazy-loaded archive snapshot + structural diff against live graph |
 | `POST /api/v1/reload` | `force=false` | Triggers incremental fingerprint check & recompile (`force=true` full rebuild) |
 | `POST /api/v1/delta-studio/validate` | `DeltaDraftRequest` JSON | Validates draft ops, dry-run folds in memory, and compiles downloadable JSONL |
+
+### Google Drive OAuth2 & Folder Picker API (8 endpoints)
+
+| Method & Endpoint | Query / Body | Description |
+|---|---|---|
+| `GET /api/v1/auth/gdrive/status` | — | Current caller's Google Drive auth state, active mode, selected folder, and CSRF token |
+| `GET /api/v1/auth/gdrive/login` | — | Initiates Google OAuth2 Authorization Code + PKCE (`S256`) flow |
+| `GET /api/v1/auth/gdrive/callback` | `code`, `state`, `error` | Completes OAuth2 PKCE callback, mints rotated session cookie, and redirects to picker |
+| `POST /api/v1/auth/gdrive/logout` | `clear_cache=true` | Revokes session, clears cookie, and optionally purges caller's tenant cache (CSRF required) |
+| `GET /api/v1/gdrive/folders` | `parent_id`, `q`, `shared`, `page_token` | Lists Google Drive folders visible to the authenticated user's token |
+| `GET /api/v1/gdrive/folders/{folder_id}/inspect` | — | Checks whether a Drive folder contains `knowledge-graphs/` artifacts |
+| `POST /api/v1/gdrive/select` | `SelectFolderRequest` JSON | Binds a Drive folder to the caller's isolated session and compiles its cache (CSRF required) |
+| `POST /api/v1/gdrive/use-local` | — | Switches the caller's session back to the local backend without signing out (CSRF required) |
 
 ---
 

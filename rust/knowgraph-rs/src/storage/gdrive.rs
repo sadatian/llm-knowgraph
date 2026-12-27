@@ -389,19 +389,26 @@ impl GDriveBackend {
         })
     }
 
-    async fn resolve_root_folder_id(&self) -> Result<String, StorageError> {
-        if let Some(ref fid) = *self.folder_id.read() {
-            return Ok(fid.clone());
-        }
-        let name = self.folder_name.read().clone();
-        let safe_name = escape_drive_query_literal(&name);
+    fn build_resolve_root_url(name: &str) -> Url {
+        let safe_name = escape_drive_query_literal(name);
         let q = format!("name = '{safe_name}' and mimeType = '{FOLDER_MIME}' and trashed = false");
         let mut url = Url::parse(&format!("{DRIVE_API_BASE}/files")).unwrap();
         url.query_pairs_mut()
             .append_pair("q", &q)
             .append_pair("fields", "files(id,name)")
             .append_pair("pageSize", "10")
-            .append_pair("spaces", "drive");
+            .append_pair("spaces", "drive")
+            .append_pair("includeItemsFromAllDrives", "true")
+            .append_pair("supportsAllDrives", "true");
+        url
+    }
+
+    async fn resolve_root_folder_id(&self) -> Result<String, StorageError> {
+        if let Some(ref fid) = *self.folder_id.read() {
+            return Ok(fid.clone());
+        }
+        let name = self.folder_name.read().clone();
+        let url = Self::build_resolve_root_url(&name);
         let tok = self.token_provider.access_token().await?;
         let raw = drive_http_get(&self.client, url.as_str(), &tok).await?;
         let parsed: Value = serde_json::from_slice(&raw)
@@ -824,4 +831,21 @@ pub async fn inspect_drive_folder(
         "has_deltas": has_deltas,
         "looks_like_kg": has_schema || has_graphs || has_index,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_root_folder_url_includes_shared_drive_params() {
+        let url = GDriveBackend::build_resolve_root_url("knowledge-graphs");
+        let params: HashMap<String, String> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(params.get("includeItemsFromAllDrives").map(String::as_str), Some("true"));
+        assert_eq!(params.get("supportsAllDrives").map(String::as_str), Some("true"));
+        assert_eq!(params.get("spaces").map(String::as_str), Some("drive"));
+    }
 }

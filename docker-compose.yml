@@ -31,6 +31,12 @@ services:
       - knowgraph_cache:/cache
       # Optional: mount OAuth credentials directory strictly read-only
       - "${KNOWGRAPH_SECRETS_DIR:-./.secrets}:/secrets:ro"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os, urllib.request; port = os.environ.get('KNOWGRAPH_PORT') or os.environ.get('PORT') or '8420'; urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=2)\" || exit 1"]
+      interval: 15s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
     restart: unless-stopped
 
 volumes:

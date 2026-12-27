@@ -164,12 +164,21 @@ def _json_obj_response(
 @router.get("/health")
 def get_health(request: Request) -> Response:
     ctx = _resolve_context(request, require_ready=False)
+    cfg = request.app.state.config
+    expected_token = getattr(cfg, "reload_token", None)
+    session_manager = request.app.state.session_manager
+    tenant_manager = request.app.state.tenant_manager
+    sess = session_manager.get_session(request.cookies.get(SESSION_COOKIE))
+    global_build_error = getattr(request.app.state, "build_error", None)
+
     if ctx is None:
         payload = {
             "status": "auth_required",
             "version": __version__,
             "read_only": True,
             "ready": bool(getattr(request.app.state, "ready", True)),
+            "build_error": global_build_error,
+            "reload_requires_token": bool(expected_token),
             "backend": {"backend": "gdrive", "read_only": True, "selected": False},
             "schema_version": "1.1.1",
             "compiler_version": __version__,
@@ -183,9 +192,15 @@ def get_health(request: Request) -> Response:
         }
         return _json_obj_response(request, payload, is_private=True)
 
+    is_default = ctx is tenant_manager.default_context
+    is_own_tenant = (
+        sess is not None
+        and ctx.owner_sub is not None
+        and ctx.owner_sub == sess.user_sub
+        and not is_default
+    )
     reader = ctx.reader
     storage = ctx.storage
-    cfg = request.app.state.config
     last_report = ctx.last_build_report
     manifest = reader.get_manifest()
     backend_info = dict(storage.describe())
@@ -198,6 +213,8 @@ def get_health(request: Request) -> Response:
         "version": __version__,
         "read_only": True,
         "ready": bool(getattr(request.app.state, "ready", True) or manifest),
+        "build_error": global_build_error if is_default else None,
+        "reload_requires_token": bool(expected_token) and not is_own_tenant,
         "backend": backend_info,
         "schema_version": manifest.get("schema_version", "1.1.1"),
         "compiler_version": manifest.get("compiler_version", __version__),
@@ -634,6 +651,14 @@ def get_archive_file(
     return _json_obj_response(request, res, etag=etag, is_private=ctx.is_private)
 
 
+def _verify_reload_token(request: Request, expected_token: str) -> None:
+    auth_header = request.headers.get("authorization", "")
+    bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    provided = bearer or request.headers.get("x-knowgraph-reload-token", "")
+    if not provided or not hmac.compare_digest(provided, expected_token):
+        raise HTTPException(status_code=401, detail="Invalid or missing reload token")
+
+
 @router.post("/reload")
 def post_reload(
     request: Request,
@@ -642,15 +667,29 @@ def post_reload(
     _enforce_csrf_if_authenticated(request)
     cfg = request.app.state.config
     expected_token = getattr(cfg, "reload_token", None)
-    if expected_token:
-        auth_header = request.headers.get("authorization", "")
-        bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
-        provided = bearer or request.headers.get("x-knowgraph-reload-token", "")
-        if not provided or not hmac.compare_digest(provided, expected_token):
-            raise HTTPException(status_code=401, detail="Invalid or missing reload token")
+    session_manager = request.app.state.session_manager
+    tenant_manager = request.app.state.tenant_manager
+    sess = session_manager.get_session(request.cookies.get(SESSION_COOKIE))
+    is_own_gdrive_session = (
+        sess is not None
+        and sess.active_mode == "gdrive"
+        and bool(sess.selected_folder_id)
+    )
+    if expected_token and not is_own_gdrive_session:
+        _verify_reload_token(request, expected_token)
 
     ctx = _resolve_context(request)
     assert ctx is not None
+    is_default = ctx is tenant_manager.default_context
+    is_own_tenant = (
+        sess is not None
+        and ctx.owner_sub is not None
+        and ctx.owner_sub == sess.user_sub
+        and not is_default
+    )
+    if expected_token and not is_own_tenant:
+        _verify_reload_token(request, expected_token)
+
     builder = ctx.builder
     reader = ctx.reader
     with builder._build_lock:
@@ -659,7 +698,8 @@ def post_reload(
         ctx.last_build_report = report
         if not ctx.is_private:
             request.app.state.last_build_report = report
-        request.app.state.ready = True
+        if is_default or tenant_manager.default_context is None:
+            request.app.state.ready = True
     return _json_obj_response(
         request,
         {

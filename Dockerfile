@@ -50,8 +50,5 @@ USER knowgraph
 
 EXPOSE 8080
 
-HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
-    CMD python -c "import os, urllib.request; port = os.environ.get('PORT', os.environ.get('KNOWGRAPH_PORT', '8080')); urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=2)" || exit 1
-
 # Honor standard cloud $PORT while supporting KNOWGRAPH_* overrides
 CMD ["sh", "-c", "exec knowgraph serve --host \"${KNOWGRAPH_HOST:-0.0.0.0}\" --port \"${KNOWGRAPH_PORT:-${PORT:-8080}}\""]

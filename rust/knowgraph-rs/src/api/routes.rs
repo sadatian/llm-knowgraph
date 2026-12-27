@@ -14,8 +14,9 @@ use subtle::ConstantTimeEq;
 
 use crate::api::{
     accept_encoding_str, enforce_csrf_if_authenticated, error_response, etag_matches,
-    json_bytes_response, json_obj_response, resolve_context, AppState,
+    extract_cookie, json_bytes_response, json_obj_response, resolve_context, AppState,
 };
+use crate::auth::session::SESSION_COOKIE;
 use crate::engine::analytics::{
     compute_archive_diff, extract_ego, find_shortest_path, replay_graph_up_to,
 };
@@ -71,12 +72,19 @@ async fn get_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    let cookie = extract_cookie(&headers, SESSION_COOKIE);
+    let sess = state.session_manager.get_session(cookie.as_deref()).await;
+    let has_reload_token = state.config.reload_token.is_some();
+    let global_build_error = state.build_error.read().clone();
+
     let Some(ctx) = ctx_opt else {
         let payload = json!({
             "status": "auth_required",
             "version": VERSION,
             "read_only": true,
             "ready": state.ready.load(Ordering::Relaxed),
+            "build_error": global_build_error,
+            "reload_requires_token": has_reload_token,
             "backend": { "backend": "gdrive", "read_only": true, "selected": false },
             "schema_version": "1.1.1",
             "compiler_version": compiler_version(),
@@ -89,6 +97,17 @@ async fn get_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             "global_hash": "",
         });
         return json_obj_response(&headers, &payload, None, true);
+    };
+
+    let is_default = state
+        .tenant_manager
+        .default_context
+        .as_ref()
+        .map(|def| Arc::ptr_eq(&ctx, def))
+        .unwrap_or(false);
+    let is_own_tenant = match sess.as_ref() {
+        Some(s) => ctx.owner_sub.as_deref() == Some(s.user_sub.as_str()) && !is_default,
+        None => false,
     };
 
     let mut backend_info = ctx.storage.describe();
@@ -128,6 +147,8 @@ async fn get_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         "version": VERSION,
         "read_only": true,
         "ready": state.ready.load(Ordering::Relaxed) || store_opt.is_some(),
+        "build_error": if is_default { global_build_error } else { None },
+        "reload_requires_token": has_reload_token && !is_own_tenant,
         "backend": backend_info,
         "schema_version": schema_ver,
         "compiler_version": compiler_version(),
@@ -842,6 +863,33 @@ struct ReloadQuery {
     force: bool,
 }
 
+fn verify_reload_token(headers: &HeaderMap, expected: &str) -> Result<(), Response> {
+    let auth_hdr = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let bearer = auth_hdr
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_hdr.strip_prefix("bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    let provided = if !bearer.is_empty() {
+        bearer
+    } else {
+        headers
+            .get("x-knowgraph-reload-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    };
+    if provided.is_empty() || !bool::from(provided.as_bytes().ct_eq(expected.as_bytes())) {
+        return Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "Invalid or missing reload token",
+        ));
+    }
+    Ok(())
+}
+
 async fn post_reload(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ReloadQuery>,
@@ -850,26 +898,25 @@ async fn post_reload(
     if let Err(r) = enforce_csrf_if_authenticated(&state, &headers).await {
         return r;
     }
+    let cookie = extract_cookie(&headers, SESSION_COOKIE);
+    let sess = state.session_manager.get_session(cookie.as_deref()).await;
+    let is_own_gdrive_session = match sess.as_ref() {
+        Some(s) => {
+            let inner = s.inner.lock().await;
+            inner.active_mode == "gdrive"
+                && inner
+                    .selected_folder_id
+                    .as_deref()
+                    .map(|id| !id.is_empty())
+                    .unwrap_or(false)
+        }
+        None => false,
+    };
     if let Some(ref expected) = state.config.reload_token {
-        let auth_hdr = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let bearer = auth_hdr
-            .strip_prefix("Bearer ")
-            .or_else(|| auth_hdr.strip_prefix("bearer "))
-            .map(str::trim)
-            .unwrap_or("");
-        let provided = if !bearer.is_empty() {
-            bearer
-        } else {
-            headers
-                .get("x-knowgraph-reload-token")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-        };
-        if provided.is_empty() || !bool::from(provided.as_bytes().ct_eq(expected.as_bytes())) {
-            return error_response(StatusCode::UNAUTHORIZED, "Invalid or missing reload token");
+        if !is_own_gdrive_session {
+            if let Err(r) = verify_reload_token(&headers, expected) {
+                return r;
+            }
         }
     }
 
@@ -879,9 +926,29 @@ async fn post_reload(
         Err(r) => return r,
     };
 
+    let is_default = state
+        .tenant_manager
+        .default_context
+        .as_ref()
+        .map(|def| Arc::ptr_eq(&ctx, def))
+        .unwrap_or(false);
+    let is_own_tenant = match sess.as_ref() {
+        Some(s) => ctx.owner_sub.as_deref() == Some(s.user_sub.as_str()) && !is_default,
+        None => false,
+    };
+    if let Some(ref expected) = state.config.reload_token {
+        if !is_own_tenant {
+            if let Err(r) = verify_reload_token(&headers, expected) {
+                return r;
+            }
+        }
+    }
+
     match ctx.store_handle.build(q.force).await {
         Ok(rep) => {
-            state.ready.store(true, Ordering::Relaxed);
+            if is_default || state.tenant_manager.default_context.is_none() {
+                state.ready.store(true, Ordering::Relaxed);
+            }
             json_obj_response(
                 &headers,
                 &json!({

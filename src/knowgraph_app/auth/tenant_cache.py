@@ -114,7 +114,7 @@ class TenantCacheManager:
             if existing is not None:
                 # Re-bind token provider to the caller's live session so refreshed tokens are used
                 if isinstance(existing.storage, GDriveBackend):
-                    existing.storage._access_token_provider = _token_provider
+                    existing.storage.rebind_token_provider(_token_provider)
                     existing.storage.folder_name = folder_name or existing.storage.folder_name
                 existing.folder_name = folder_name or existing.folder_name
                 ctx = existing
@@ -155,7 +155,7 @@ class TenantCacheManager:
 
         with ctx.builder._build_lock:
             report = ctx.builder.build(force=force_rebuild)
-            ctx.reader.close_thread_conn()
+            ctx.reader.close_all_conns()
             ctx.last_build_report = report
         return ctx
 
@@ -171,11 +171,11 @@ class TenantCacheManager:
             ctx = self._contexts.get(key)
             if ctx is None or ctx.owner_sub != session.user_sub:
                 return None
-            if session_manager is not None and isinstance(ctx.storage, GDriveBackend) and ctx.storage._service is None:
+            if session_manager is not None and isinstance(ctx.storage, GDriveBackend):
                 def _live_token_provider() -> str:
                     return session_manager.get_valid_access_token(session)
 
-                ctx.storage._access_token_provider = _live_token_provider
+                ctx.storage.rebind_token_provider(_live_token_provider)
             return ctx
 
     def purge_user_caches(self, user_sub: str) -> None:
@@ -186,7 +186,7 @@ class TenantCacheManager:
             for k in keys_to_remove:
                 ctx = self._contexts.pop(k, None)
                 if ctx is not None:
-                    ctx.reader.close_thread_conn()
+                    ctx.reader.close_all_conns()
             user_dir = (self.users_root / user_hash).resolve()
             try:
                 user_dir.relative_to(self.users_root)
@@ -198,6 +198,6 @@ class TenantCacheManager:
     def close_all(self) -> None:
         with self._lock:
             if self.default_context is not None:
-                self.default_context.reader.close_thread_conn()
+                self.default_context.reader.close_all_conns()
             for ctx in self._contexts.values():
-                ctx.reader.close_thread_conn()
+                ctx.reader.close_all_conns()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from knowgraph_app import __version__
@@ -32,36 +33,28 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
 def _config_from_args(args: argparse.Namespace) -> AppConfig:
     """Build AppConfig inheriting KNOWGRAPH_* and cloud env defaults for omitted CLI flags."""
     env_cfg = AppConfig.from_env()
-    return AppConfig(
-        root=args.root if args.root is not None else env_cfg.root,
-        cache_dir=args.cache_dir if args.cache_dir is not None else env_cfg.cache_dir,
-        backend=args.backend if args.backend is not None else env_cfg.backend,
-        gdrive_folder_id=(
-            args.gdrive_folder_id if args.gdrive_folder_id is not None else env_cfg.gdrive_folder_id
-        ),
-        gdrive_folder_name=(
-            args.gdrive_folder_name if args.gdrive_folder_name is not None else env_cfg.gdrive_folder_name
-        ),
-        gdrive_credentials=args.credentials if args.credentials is not None else env_cfg.gdrive_credentials,
-        gdrive_token=args.token if args.token is not None else env_cfg.gdrive_token,
-        gdrive_token_json=env_cfg.gdrive_token_json,
-        gdrive_service_account=env_cfg.gdrive_service_account,
-        headless=env_cfg.headless,
-        layout_engine=args.layout_engine if args.layout_engine is not None else env_cfg.layout_engine,
-        parallel_workers=(
-            args.parallel_workers if args.parallel_workers is not None else env_cfg.parallel_workers
-        ),
-        watch=bool(getattr(args, "watch", False) or env_cfg.watch),
-        watch_interval_ms=env_cfg.watch_interval_ms,
-        host=getattr(args, "host", None) or env_cfg.host,
-        port=getattr(args, "port", None) or env_cfg.port,
-        log_level=getattr(args, "log_level", None) or env_cfg.log_level,
-        precompress_gzip=env_cfg.precompress_gzip,
-        cors_origins=env_cfg.cors_origins,
-        reload_token=env_cfg.reload_token,
-        hide_paths=env_cfg.hide_paths,
-        lazy_build=env_cfg.lazy_build,
+    overrides: dict[str, object] = {}
+    cli_to_field = (
+        ("root", "root"),
+        ("cache_dir", "cache_dir"),
+        ("backend", "backend"),
+        ("gdrive_folder_id", "gdrive_folder_id"),
+        ("gdrive_folder_name", "gdrive_folder_name"),
+        ("credentials", "gdrive_credentials"),
+        ("token", "gdrive_token"),
+        ("layout_engine", "layout_engine"),
+        ("parallel_workers", "parallel_workers"),
+        ("host", "host"),
+        ("port", "port"),
+        ("log_level", "log_level"),
     )
+    for attr, field_name in cli_to_field:
+        value = getattr(args, attr, None)
+        if value is not None:
+            overrides[field_name] = value
+    if getattr(args, "watch", False):
+        overrides["watch"] = True
+    return replace(env_cfg, **overrides)  # type: ignore[arg-type]
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
@@ -212,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--host", default=None)
     p_serve.add_argument("--port", type=int, default=None)
     p_serve.add_argument("--watch", action="store_true", help="Watch local root and incrementally recompile")
-    p_serve.add_argument("--log-level", default="info")
+    p_serve.add_argument("--log-level", default=None)
     p_serve.set_defaults(func=_cmd_serve)
 
     p_audit = sub.add_parser("audit", help="Run Section 7 hygiene audit and print report")

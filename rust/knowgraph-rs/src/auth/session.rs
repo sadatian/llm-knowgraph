@@ -276,9 +276,44 @@ impl SessionManager {
     }
 
     pub fn has_active_sessions_for_user(&self, user_sub: &str) -> bool {
-        self.sessions
-            .read()
-            .values()
-            .any(|s| s.user_sub == user_sub)
+        let now = now_secs();
+        let mut guard = self.sessions.write();
+        guard.retain(|_, s| match s.inner.try_lock() {
+            Ok(inner) => now.saturating_sub(inner.last_seen_at) <= self.ttl_seconds,
+            Err(_) => true,
+        });
+        guard.values().any(|s| s.user_sub == user_sub)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn has_active_sessions_for_user_prunes_expired_sessions() {
+        let client = reqwest::Client::new();
+        let oauth = GDriveOAuthClient::new(None, client);
+        let sm = SessionManager::new(Some("test-secret"), 300, oauth);
+
+        let (sess, _cookie) = sm.create_session(
+            "zombie-user".to_string(),
+            "z@example.com".to_string(),
+            "Zombie".to_string(),
+            None,
+            "tok".to_string(),
+            None,
+            3600,
+        );
+        assert!(sm.has_active_sessions_for_user("zombie-user"));
+
+        // Force session to be expired beyond ttl_seconds
+        {
+            let mut inner = sess.inner.lock().await;
+            inner.last_seen_at = now_secs().saturating_sub(sm.ttl_seconds + 10);
+        }
+
+        assert!(!sm.has_active_sessions_for_user("zombie-user"));
+        assert!(sm.sessions.read().is_empty());
     }
 }

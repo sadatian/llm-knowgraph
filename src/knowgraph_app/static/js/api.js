@@ -50,8 +50,8 @@ export async function apiGet(path, { useCache = true } = {}) {
   return data;
 }
 
-export async function apiPost(path, body = null) {
-  const headers = { Accept: "application/json" };
+export async function apiPost(path, body = null, extraHeaders = {}) {
+  const headers = { Accept: "application/json", ...extraHeaders };
   if (csrfToken) {
     headers["X-CSRF-Token"] = csrfToken;
   }
@@ -127,7 +127,12 @@ export const api = {
   archiveList: () => apiGet("/api/v1/archive"),
   archiveFile: (filename, diffWithLive = true) =>
     apiGet(`/api/v1/archive/${encodeURIComponent(filename)}?diff_with_live=${diffWithLive}`, { useCache: false }),
-  reload: (force = false) => apiPost(`/api/v1/reload?force=${force}`),
+  reload: (force = false, reloadToken = null) =>
+    apiPost(
+      `/api/v1/reload?force=${force}`,
+      null,
+      reloadToken ? { "X-Knowgraph-Reload-Token": reloadToken } : {}
+    ),
   validateDeltaDraft: (draft) => apiPost("/api/v1/delta-studio/validate", draft),
 
   // Google Drive OAuth & Directory Picker endpoints

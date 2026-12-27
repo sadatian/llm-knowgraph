@@ -5,7 +5,7 @@ set -euo pipefail
 # Usage:
 #   ./scripts/run-wsl.sh /mnt/g/My\ Drive/knowledge-graphs
 #   ./scripts/run-wsl.sh --root /mnt/g/My\ Drive/knowledge-graphs
-#   ./scripts/run-wsl.sh --backend gdrive --gdrive-folder-id 1pGOousmGfANqp567b9-Jmko6dln2_jp8
+#   ./scripts/run-wsl.sh --backend gdrive --gdrive-folder-id <YOUR_GDRIVE_FOLDER_ID>
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"

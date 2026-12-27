@@ -1,6 +1,6 @@
 # `llm-knowgraph` — Implementation Plan v3.0 (Hardening, Efficiency & Single-Runtime Consolidation)
 
-- **Status:** `READY_FOR_HANDOFF` (Approved for execution after user sign-off; **no code implemented yet**)
+- **Status:** `IN_PROGRESS` — **Phase 5 `[COMPLETED]`** (2026-12-27); **Phase 6** next (`READY_FOR_HANDOFF`)
 - **Supersedes / Continues:** [`implementation-plan-v2.md`](./implementation-plan-v2.md)
 - **Source Inputs:** Synthesized from 3 independent red-team audits (Completeness & Alignment, Redundancy/Compute/Performance, Mile-High Strategic Architecture) + Architectural Decisions `D1–D3`.
 
@@ -81,13 +81,19 @@ Any fresh agent session executing this plan MUST follow this protocol:
 
 ---
 
-# Phase 5 — Critical & High Correctness, Auth, Cloud Boot & Repo Hygiene (`P0`)
+# Phase 5 — Critical & High Correctness, Auth, Cloud Boot & Repo Hygiene (`P0`) — `[COMPLETED]`
 
 **Goal:** Eliminate every live production breakage in CLI boot, Docker healthchecks, Cloud ADC, lazy-build UI warmup, Refresh auth, multi-user token rebinding, Shared Drives, and repo pollution.
 
-## Workstream 5.1 — Startup, CLI & Container Healthcheck Fixes
+> **Phase 5 Verification Summary (2026-12-27):**
+> - **Python:** `uv run --extra dev --extra gdrive python -m pytest -v` → **47 passed, 1 warning** (includes `test_rust_parity.py`, `test_ws51_startup.py`, `test_ws52_warmup_reload.py`, `test_ws53_sessions_drives.py`).
+> - **Rust:** `cargo test --no-default-features` → **6 unit + 2 integration passed, 0 failed**; `cargo clippy --all-targets -- -D warnings` → **0 warnings, 0 errors**.
+> - **Lint / JS:** `ruff check` on all Phase 5 Python files passed (1 pre-existing `I001` in `tests/test_rust_parity.py` left untouched); `node --check` passed on `main.js` and `api.js`.
+> - **CodeGraph:** `codegraph sync` synced 41 changed files (`Added: 3, Modified: 13, Removed: 25 — 554 nodes`).
 
-### Task 5.1.1 — Fix Python CLI Dropping Phase 4.5 OAuth/Session Env Vars & `--log-level` (`C1`)
+## Workstream 5.1 — Startup, CLI & Container Healthcheck Fixes — `[COMPLETED]`
+
+### Task 5.1.1 — Fix Python CLI Dropping Phase 4.5 OAuth/Session Env Vars & `--log-level` (`C1`) — `[COMPLETED]`
 - **Targets:**
   - `src/knowgraph_app/cli.py` (`_config_from_args`, `main` lines 32–64, 215)
   - `src/knowgraph_app/config.py` (`AppConfig.from_env`)
@@ -98,16 +104,18 @@ Any fresh agent session executing this plan MUST follow this protocol:
 - **Acceptance Criteria:**
   - Unit test verifies `knowgraph serve` config resolution preserves all 6 OAuth/session env vars and `KNOWGRAPH_LOG_LEVEL`.
 - **Verification:** `uv run pytest tests/test_gdrive_auth.py tests/test_cloud_and_hardening.py -v`
+- **Completion Note:** Refactored `_config_from_args()` in `src/knowgraph_app/cli.py` using `dataclasses.replace(AppConfig.from_env(), **overrides)` and set `--log-level` default to `None` (`config.py` already loaded all 6 fields). Covered by `tests/test_ws51_startup.py`; fixed `ruff I001` import order during alignment check.
 
-### Task 5.1.2 — Align `Dockerfile` `HEALTHCHECK` Port Precedence with `CMD` & `docker-compose.yml` (`C2`)
+### Task 5.1.2 — Align `Dockerfile` `HEALTHCHECK` Port Precedence with `CMD` & `docker-compose.yml` (`C2`) — `[COMPLETED]`
 - **Targets:** `Dockerfile` (lines 37, 53–57), `docker-compose.yml` (line 12)
 - **Specification:**
   1. Fix `HEALTHCHECK` port resolution so `KNOWGRAPH_PORT` takes precedence over `PORT` (matching `CMD`: `${KNOWGRAPH_PORT:-${PORT:-8080}}`).
   2. Better yet, replace the heavy `python -c "import urllib.request..."` `HEALTHCHECK` (which spawns a ~30 MB Python process every 15s) with `curl -fsS "http://127.0.0.1:${KNOWGRAPH_PORT:-${PORT:-8080}}/healthz" >/dev/null || exit 1` (or remove `HEALTHCHECK` from `Dockerfile` and define it only in `docker-compose.yml` where local orchestration needs it, since Render/Cloud Run use external probes).
 - **Acceptance Criteria:** `docker compose up -d` reaches `healthy` status on port `8420`.
 - **Verification:** `docker build -t knowgraph-py-test . && docker run -d --name kg-hc -e KNOWGRAPH_PORT=8420 -p 8420:8420 knowgraph-py-test && sleep 5 && docker inspect --format='{{.State.Health.Status}}' kg-hc && docker rm -f kg-hc`
+- **Completion Note:** Removed `HEALTHCHECK` from `Dockerfile` (smallest image, no extra `curl` package) and added `healthcheck:` to `docker-compose.yml` preferring `KNOWGRAPH_PORT` over `PORT` (default `8420`). Docker build and port-precedence smoke test passed.
 
-### Task 5.1.3 — Unblock Cloud ADC Auth (Method 3) at Startup in Both Runtimes (`H1`)
+### Task 5.1.3 — Unblock Cloud ADC Auth (Method 3) at Startup in Both Runtimes (`H1`) — `[COMPLETED]`
 - **Targets:**
   - `src/knowgraph_app/api/app.py` (`create_app` lines 124–136)
   - `rust/knowgraph-rs/src/api/mod.rs` (`init_app_state` lines 59–64)
@@ -116,12 +124,13 @@ Any fresh agent session executing this plan MUST follow this protocol:
   2. If ADC acquisition fails gracefully (no metadata server / no ADC credentials), log a clear warning and fall back to `default_context = None` (`status: "auth_required"`).
 - **Acceptance Criteria:** Unit test with mocked ADC/metadata server confirms `default_context` initializes when all 3 explicit token vars are unset and `headless=true`.
 - **Verification:** `uv run pytest tests/test_cloud_and_hardening.py -v && (cd rust/knowgraph-rs && cargo test)`
+- **Completion Note:** Implemented in both `app.py` (eager `_resolve_credentials()` probe in ADC-only mode) and `rust/knowgraph-rs/src/api/mod.rs` (falls back to `default_ctx = None` without setting `initial_error` when ADC-only startup build fails). Covered by `tests/test_ws51_startup.py`.
 
 ---
 
-## Workstream 5.2 — Frontend Warmup & Refresh Token Alignment
+## Workstream 5.2 — Frontend Warmup & Refresh Token Alignment — `[COMPLETED]`
 
-### Task 5.2.1 — Handle `KNOWGRAPH_LAZY_BUILD=true` Warmup Gracefully in Frontend `bootstrap()` (`H2`)
+### Task 5.2.1 — Handle `KNOWGRAPH_LAZY_BUILD=true` Warmup Gracefully in Frontend `bootstrap()` (`H2`) — `[COMPLETED]`
 - **Targets:** `src/knowgraph_app/static/js/main.js` (`bootstrap` lines 481–518), `src/knowgraph_app/static/index.html`
 - **Specification:**
   1. In `bootstrap()`, inspect `health.ready`. When `health.status === "ok"` and `health.ready === false`, display a non-error `"Warming cache..."` status badge and poll `/api/v1/health` with exponential backoff (`500 ms` → `1000 ms` → `2000 ms`, capped at 60 s) until `health.ready === true` (or `health.build_error` is reported).
@@ -129,8 +138,9 @@ Any fresh agent session executing this plan MUST follow this protocol:
   3. Surface `health.build_error` cleanly in the UI banner if background compilation fails.
 - **Acceptance Criteria:** Loading the app against a server with `KNOWGRAPH_LAZY_BUILD=true` while building shows `"Warming cache..."` and automatically paints Level 0 Meta-Graph as soon as `/readyz` flips to `200`, with 0 console errors.
 - **Verification:** Automated test or local curl + browser check with `KNOWGRAPH_LAZY_BUILD=true` and artificial compile delay.
+- **Completion Note:** Added `#build-error-banner` in `index.html` and `waitForReady()`, `updateBuildErrorBanner()`, and warming badge handling in `main.js` for both `bootstrap()` and `loadWorkspaceData()`. Covered by `tests/test_ws52_warmup_reload.py` and `node --check`.
 
-### Task 5.2.2 — Fix Top-Bar Refresh Button Under `KNOWGRAPH_RELOAD_TOKEN` (`M2`)
+### Task 5.2.2 — Fix Top-Bar Refresh Button Under `KNOWGRAPH_RELOAD_TOKEN` (`M2`) — `[COMPLETED]`
 - **Targets:**
   - `src/knowgraph_app/api/routes.py` (`post_reload` lines 645–650)
   - `rust/knowgraph-rs/src/api/routes.rs` (`post_reload` lines 853–874)
@@ -142,20 +152,22 @@ Any fresh agent session executing this plan MUST follow this protocol:
   - Authenticated Drive user clicking **Refresh** succeeds (`200`) even when `KNOWGRAPH_RELOAD_TOKEN` is set (as in `render.yaml`).
   - Unauthenticated caller hitting `POST /api/v1/reload` on `default_ctx` with `KNOWGRAPH_RELOAD_TOKEN` set still receives `401`.
 - **Verification:** `uv run pytest tests/test_cloud_and_hardening.py tests/test_security_isolation.py -v`
+- **Completion Note:** Exposed `build_error` and `reload_requires_token` on `/api/v1/health` and matched own-tenant reload logic (plus scoped `ready = true`) across `routes.py` and `routes.rs`; updated `api.js` (`extraHeaders` / optional `reloadToken`) and `main.js` (`updateReloadButton`). Covered by `tests/test_ws52_warmup_reload.py` and Rust integration tests.
 
 ---
 
-## Workstream 5.3 — Multi-Tenant Session Lifecycle, Token Rebinding & Shared Drives
+## Workstream 5.3 — Multi-Tenant Session Lifecycle, Token Rebinding & Shared Drives — `[COMPLETED]`
 
-### Task 5.3.1 — Fix Stale `SessionTokenProvider` on Reused Tenant Context in Rust (`H3`)
+### Task 5.3.1 — Fix Stale `SessionTokenProvider` on Reused Tenant Context in Rust (`H3`) — `[COMPLETED]`
 - **Targets:** `rust/knowgraph-rs/src/auth/tenant.rs` (`TenantManager::get_or_build_gdrive_context` lines 78–115, `SessionTokenProvider`)
 - **Specification:**
   1. Refactor `SessionTokenProvider` to hold a `RwLock<Arc<UserSession>>` (or a `SessionManager` handle + `user_sub` / live `Arc<RwLock<Arc<UserSession>>>`) instead of an immutable `Arc<UserSession>`.
   2. Whenever `get_or_build_gdrive_context(session, folder_id)` hits an existing cached `TenantContext`, atomically update its token provider to point at the **current** `session` before returning.
 - **Acceptance Criteria:** Rust test simulates Session A creating a tenant context, Session A expiring/revoking, Session B (same `user_sub`, same `folder_id`) re-authenticating, and `/reload` + `/raw` succeeding using Session B's access token.
 - **Verification:** `(cd rust/knowgraph-rs && cargo test)`
+- **Completion Note:** Refactored `SessionTokenProvider` to hold `RwLock<(Arc<UserSession>, Arc<SessionManager>)>` with `rebind()`, tracked handles in `TenantManager::token_providers`, and cleaned them in `purge_user_caches`. Covered by `auth::tenant::tests::session_token_provider_rebinds_to_new_session`.
 
-### Task 5.3.2 — Fix Stale `_RestDriveService` Token Closure on Reused Tenant Context in Python (`H3`)
+### Task 5.3.2 — Fix Stale `_RestDriveService` Token Closure on Reused Tenant Context in Python (`H3`) — `[COMPLETED]`
 - **Targets:**
   - `src/knowgraph_app/auth/tenant_cache.py` (`get_or_build_gdrive_context` lines 114–120, `get_existing_gdrive_context` lines 174–179)
   - `src/knowgraph_app/storage/gdrive.py` (`GDriveBackend._get_service` lines 434–439, `_RestDriveService`)
@@ -164,8 +176,9 @@ Any fresh agent session executing this plan MUST follow this protocol:
   2. Remove the broken `if ctx.storage._service is None:` guard in `tenant_cache.py:174` so rebinding always takes effect even after the first `list_files()` call.
 - **Acceptance Criteria:** Add regression test in `tests/test_security_isolation.py` proving re-login with a new session ID refreshes the token used by `/raw`, `/archive`, and `/reload` on an already-cached `(user_sub, folder_id)`.
 - **Verification:** `uv run pytest tests/test_security_isolation.py -v`
+- **Completion Note:** Added `set_token_provider()` on `_RestDriveService` and `rebind_token_provider()` / `_live_access_token()` on `GDriveBackend`; removed the `_service is None` guard in `tenant_cache.py`. Regression test added in `tests/test_ws53_sessions_drives.py` (to keep WS 5.x test files disjoint).
 
-### Task 5.3.3 — Fix Shared Drives Discovery in Python `GDriveBackend` & Root Resolution in Both Runtimes (`H4`)
+### Task 5.3.3 — Fix Shared Drives Discovery in Python `GDriveBackend` & Root Resolution in Both Runtimes (`H4`) — `[COMPLETED]`
 - **Targets:**
   - `src/knowgraph_app/storage/gdrive.py` (`_list_children_batch` lines 484–494, `_resolve_root_folder_id` line 465)
   - `rust/knowgraph-rs/src/storage/gdrive.rs` (`resolve_root_folder_id` lines 400–404)
@@ -173,8 +186,9 @@ Any fresh agent session executing this plan MUST follow this protocol:
   1. Pass `includeItemsFromAllDrives=True` and `supportsAllDrives=True` in Python `_list_children_batch` and `_resolve_root_folder_id`, and in Rust `resolve_root_folder_id`.
 - **Acceptance Criteria:** Unit test verifies both params are present on every Drive `files.list` / `files.get` request in both Python and Rust.
 - **Verification:** `uv run pytest tests/test_gdrive_auth.py -v && (cd rust/knowgraph-rs && cargo test)`
+- **Completion Note:** Added both flags to Python `_resolve_root_folder_id` / `_list_children_batch` and extracted `GDriveBackend::build_resolve_root_url` in Rust (Rust `list_children_batch` already included both). Covered by `tests/test_ws53_sessions_drives.py` and `storage::gdrive::tests::resolve_root_folder_url_includes_shared_drive_params`.
 
-### Task 5.3.4 — Fix SQLite Connection Leaks (`close_all_conns`) & Rust Zombie Session Pruning (`M4`)
+### Task 5.3.4 — Fix SQLite Connection Leaks (`close_all_conns`) & Rust Zombie Session Pruning (`M4`) — `[COMPLETED]`
 - **Targets:**
   - `src/knowgraph_app/auth/tenant_cache.py` (lines 158, 189, 201, 203)
   - `rust/knowgraph-rs/src/auth/session.rs` (`has_active_sessions_for_user` lines 278–283)
@@ -183,31 +197,35 @@ Any fresh agent session executing this plan MUST follow this protocol:
   2. In Rust `SessionManager::has_active_sessions_for_user(&self, user_sub)`, prune expired sessions (or filter by `!s.is_expired(now)`) before returning `true`, matching Python `session.py:228`.
 - **Acceptance Criteria:** Multi-threaded test verifies zero open SQLite FDs remain after `purge_user_caches()`; Rust unit test verifies an expired zombie session does not block `purge_user_caches()` on logout.
 - **Verification:** `uv run pytest tests/test_security_isolation.py -v && (cd rust/knowgraph-rs && cargo test)`
+- **Completion Note:** Replaced all 4 `close_thread_conn()` sites in `tenant_cache.py` with `close_all_conns()` (verified existing on `CacheReader`), and pruned expired sessions via non-blocking `try_lock()` in Rust `has_active_sessions_for_user`. Covered by `tests/test_ws53_sessions_drives.py` and `auth::session::tests::has_active_sessions_for_user_prunes_expired_sessions`.
 
 ---
 
-## Workstream 5.4 — Repo Hygiene, Secrets Scrubbing & Docs/Config Alignment
+## Workstream 5.4 — Repo Hygiene, Secrets Scrubbing & Docs/Config Alignment — `[COMPLETED]`
 
-### Task 5.4.1 — Remove Tracked `.prev_revisions/` Directory (`Shave-Off #5`)
+### Task 5.4.1 — Remove Tracked `.prev_revisions/` Directory (`Shave-Off #5`) — `[COMPLETED]`
 - **Targets:** `.prev_revisions/*` (28 tracked files, 6,925 LOC)
 - **Specification:**
   1. Run `git rm -r .prev_revisions` (history remains preserved in git).
   2. Add `.prev_revisions/` to `.gitignore`.
   3. Run `codegraph sync` to purge ~380 stale duplicate symbols.
 - **Verification:** `test ! -d .prev_revisions && git status --short`
+- **Completion Note:** Removed all 28 tracked files with `git rm -r .prev_revisions`, added `.prev_revisions/` to `.gitignore`, and ran `codegraph sync`.
 
-### Task 5.4.2 — Scrub Hardcoded Real-Looking Drive Folder ID from Launcher Scripts (`L2`)
+### Task 5.4.2 — Scrub Hardcoded Real-Looking Drive Folder ID from Launcher Scripts (`L2`) — `[COMPLETED]`
 - **Targets:** `scripts/run-wsl.sh` (line 8), `scripts/run-windows.ps1` (line 7)
 - **Specification:** Replace `1pGOousmGfANqp567b9-Jmko6dln2_jp8` with `<YOUR_GDRIVE_FOLDER_ID>`.
 - **Verification:** `rg "1pGOousmGfANqp567b9" .` returns zero matches.
+- **Completion Note:** Replaced in both `scripts/run-wsl.sh` and `scripts/run-windows.ps1`; zero matches remain in code/scripts/docs (only this spec line mentions it).
 
-### Task 5.4.3 — Sync `.env.example`, `README.md`, and Archive `implementation-plan-v2.md` (`M3`)
+### Task 5.4.3 — Sync `.env.example`, `README.md`, and Archive `implementation-plan-v2.md` (`M3`) — `[COMPLETED]`
 - **Targets:** `.env.example`, `README.md` (lines 213–255, 326, 341), `implementation-plan-v2.md`
 - **Specification:**
   1. Add all 9 missing env vars to `.env.example` with comments and safe defaults: `KNOWGRAPH_GDRIVE_CLIENT_ID`, `KNOWGRAPH_GDRIVE_CLIENT_SECRET`, `KNOWGRAPH_GDRIVE_REDIRECT_URI`, `KNOWGRAPH_SESSION_SECRET`, `KNOWGRAPH_SESSION_TTL_SECONDS`, `KNOWGRAPH_COOKIE_SECURE`, `KNOWGRAPH_HEADLESS`, `KNOWGRAPH_WATCH_INTERVAL_MS`, `KNOWGRAPH_STATIC_DIR`.
   2. Update `README.md` env table (all 30 vars or grouped cleanly) and REST API table (all 26 endpoints: 18 core + 8 OAuth/Drive + `/healthz`/`/readyz`).
   3. Keep `implementation-plan-v2.md` read-only (or move to `docs/archive/implementation-plan-v2.md` with a pointer from README) once v3 is adopted.
 - **Verification:** Script/grep check confirming every `KNOWGRAPH_*` env var in `config.py` / `config.rs` appears in `.env.example`.
+- **Completion Note:** Verified 30/30 `KNOWGRAPH_*` env vars from `config.py` and `config.rs` are present in both `.env.example` and `README.md`, updated the REST API reference table (2 probes + 18 core + 8 OAuth/Drive), and kept `implementation-plan-v2.md` read-only in place to preserve links from this document.
 
 ---
 

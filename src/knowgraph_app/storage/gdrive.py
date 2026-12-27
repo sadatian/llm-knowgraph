@@ -189,6 +189,9 @@ class _RestDriveService:
     def files(self) -> _RestDriveFilesResource:
         return self._files
 
+    def set_token_provider(self, token_provider: Callable[[], str]) -> None:
+        self._files._token_provider = token_provider
+
 
 def list_drive_folders(
     token_provider: Callable[[], str],
@@ -431,11 +434,23 @@ class GDriveBackend:
             logger.warning("Could not persist Drive token to %s: %s", self.token_path, exc)
         return creds
 
+    def _live_access_token(self) -> str:
+        if self._access_token_provider is None:
+            raise StorageError("Google Drive access token provider is not configured")
+        return self._access_token_provider()
+
+    def rebind_token_provider(self, token_provider: Callable[[], str]) -> None:
+        """Update the live OAuth token provider for this backend and any cached REST service."""
+        self._access_token_provider = token_provider
+        svc = self._service
+        if svc is not None and getattr(svc, "is_rest_shim", False) and hasattr(svc, "set_token_provider"):
+            svc.set_token_provider(token_provider)
+
     def _get_service(self) -> Any:
         if self._service is not None:
             return self._service
         if self._access_token_provider is not None:
-            self._service = _RestDriveService(self._access_token_provider, http_get=self._http_get)
+            self._service = _RestDriveService(self._live_access_token, http_get=self._http_get)
             return self._service
         svc = getattr(self._local, "service", None)
         if svc is not None:
@@ -462,7 +477,14 @@ class GDriveBackend:
         query = f"name = '{safe_name}' and mimeType = '{FOLDER_MIME}' and trashed = false"
         res = (
             service.files()
-            .list(q=query, fields="files(id,name)", pageSize=10, spaces="drive")
+            .list(
+                q=query,
+                fields="files(id,name)",
+                pageSize=10,
+                spaces="drive",
+                includeItemsFromAllDrives=True,
+                supportsAllDrives=True,
+            )
             .execute()
         )
         files = res.get("files", [])
@@ -489,6 +511,8 @@ class GDriveBackend:
                     pageSize=1000,
                     pageToken=page_token,
                     spaces="drive",
+                    includeItemsFromAllDrives=True,
+                    supportsAllDrives=True,
                 )
                 .execute()
             )

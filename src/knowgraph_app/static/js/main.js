@@ -34,12 +34,90 @@ function esc(s) {
     .replaceAll('"', "&quot;");
 }
 
+let _reloadRequiresToken = false;
+
 function updateCacheTelemetry(health) {
   const pill = document.getElementById("cache-telemetry");
-  if (!pill) return;
+  if (!pill || !health) return;
+  if (health.build_error) {
+    pill.textContent = "Cache: Build failed";
+    pill.style.background = "rgba(248, 113, 113, 0.14)";
+    pill.style.color = "var(--fail)";
+    pill.style.borderColor = "rgba(248, 113, 113, 0.4)";
+    pill.title = String(health.build_error);
+    return;
+  }
+  if (health.status === "ok" && health.ready === false) {
+    pill.textContent = "Warming cache...";
+    pill.style.background = "rgba(56, 189, 248, 0.12)";
+    pill.style.color = "var(--accent)";
+    pill.style.borderColor = "rgba(56, 189, 248, 0.35)";
+    pill.title = "Background AOT compilation in progress";
+    return;
+  }
+  pill.style.background = "";
+  pill.style.color = "";
+  pill.style.borderColor = "";
+  pill.title = "AOT Cache Status";
   const status = health.cache_hit ? "Warm" : "Rebuilt";
   const dirty = (health.dirty_slugs || []).length;
   pill.textContent = `Cache: ${status} (${Number(health.last_build_ms || 0).toFixed(1)} ms) · ${health.slug_count} graph${health.slug_count === 1 ? "" : "s"} · ${dirty} dirty`;
+}
+
+function updateBuildErrorBanner(health) {
+  const banner = document.getElementById("build-error-banner");
+  const text = document.getElementById("build-error-banner-text");
+  if (!banner || !text) return;
+  if (health?.build_error) {
+    text.textContent = `Background cache compilation failed: ${health.build_error}`;
+    banner.classList.remove("hidden");
+  } else {
+    text.textContent = "";
+    banner.classList.add("hidden");
+  }
+}
+
+function updateReloadButton(health) {
+  const reloadBtn = document.getElementById("reload-btn");
+  if (!reloadBtn) return;
+  _reloadRequiresToken = Boolean(health?.reload_requires_token);
+  reloadBtn.disabled = _reloadRequiresToken;
+  reloadBtn.dataset.requiresToken = _reloadRequiresToken ? "true" : "false";
+  reloadBtn.title = _reloadRequiresToken
+    ? "Refresh disabled: server admin reload token is required for the shared graph"
+    : "Check for changes & incrementally recompile (Shift+Click to force full rebuild)";
+}
+
+async function waitForReady(initialHealth, { maxTotalMs = 60_000 } = {}) {
+  let health = initialHealth;
+  const startedAt = Date.now();
+  let delayMs = 500;
+  const maxDelayMs = 2000;
+
+  while (health && health.status === "ok" && health.ready === false && !health.build_error) {
+    const elapsed = Date.now() - startedAt;
+    if (elapsed >= maxTotalMs) {
+      const pill = document.getElementById("cache-telemetry");
+      if (pill) {
+        pill.textContent = "Warming cache (still building)...";
+        pill.title = "Timed out waiting for background AOT build; click Refresh later or reload the page";
+      }
+      return health;
+    }
+    const waitMs = Math.min(delayMs, maxTotalMs - elapsed);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    delayMs = Math.min(delayMs * 2, maxDelayMs);
+    try {
+      health = await api.health();
+    } catch (_err) {
+      // Transient fetch hiccup during warmup; keep retrying until timeout.
+      continue;
+    }
+    updateCacheTelemetry(health);
+    updateBuildErrorBanner(health);
+    updateReloadButton(health);
+  }
+  return health;
 }
 
 function updateDriftBanner(meta) {
@@ -358,6 +436,7 @@ function bindEvents() {
   const reloadBtn = document.getElementById("reload-btn");
   if (reloadBtn) reloadBtn.title = "Check for changes & incrementally recompile (Shift+Click to force full rebuild)";
   reloadBtn?.addEventListener("click", async (e) => {
+    if (_reloadRequiresToken) return;
     const force = Boolean(e.shiftKey);
     reloadBtn.textContent = force ? "Rebuilding..." : "Checking...";
     try {
@@ -366,6 +445,8 @@ function bindEvents() {
       const [health, meta] = await Promise.all([api.health(), api.meta()]);
       appState.meta = meta;
       updateCacheTelemetry(health);
+      updateBuildErrorBanner(health);
+      updateReloadButton(health);
       updateDriftBanner(meta);
       populateGraphSelector(meta);
       await switchView(appState.view);
@@ -433,8 +514,10 @@ async function loadWorkspaceData() {
   appState.activeSlug = null;
   appState.currentSkeleton = null;
 
-  const health = await api.health();
+  let health = await api.health();
   updateCacheTelemetry(health);
+  updateBuildErrorBanner(health);
+  updateReloadButton(health);
   if (health.status === "auth_required") {
     appState.meta = { hubs: [], edges: [], kpis: { graph_count: 0 } };
     appState.schema = null;
@@ -443,6 +526,13 @@ async function loadWorkspaceData() {
     if (secondary) secondary.innerHTML = "";
     populateGraphSelector(appState.meta);
     openGDriveModal();
+    return;
+  }
+
+  if (health.status === "ok" && health.ready === false && !health.build_error) {
+    health = await waitForReady(health);
+  }
+  if (health.status !== "ok" || health.ready === false || health.build_error) {
     return;
   }
 
@@ -478,10 +568,16 @@ async function bootstrap() {
   });
 
   await refreshGDriveStatus();
-  const health = await api.health();
+  let health = await api.health();
   updateCacheTelemetry(health);
+  updateBuildErrorBanner(health);
+  updateReloadButton(health);
 
-  if (health.status !== "auth_required") {
+  if (health.status === "ok" && health.ready === false && !health.build_error) {
+    health = await waitForReady(health);
+  }
+
+  if (health.status === "ok" && health.ready !== false && !health.build_error) {
     const [schema, meta] = await Promise.all([api.schema(), api.meta()]);
     appState.schema = schema;
     appState.meta = meta;
@@ -496,7 +592,7 @@ async function bootstrap() {
         label: appState.selectedRecordId,
       });
     }
-  } else {
+  } else if (health.status === "auth_required") {
     populateGraphSelector({ hubs: [] });
   }
 

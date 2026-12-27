@@ -4,7 +4,7 @@
 .EXAMPLE
     .\scripts\run-windows.ps1 -Root "G:\My Drive\knowledge-graphs"
 .EXAMPLE
-    .\scripts\run-windows.ps1 -Backend gdrive -FolderId "1pGOousmGfANqp567b9-Jmko6dln2_jp8"
+    .\scripts\run-windows.ps1 -Backend gdrive -FolderId "<YOUR_GDRIVE_FOLDER_ID>"
 #>
 param(
     [ValidateSet("local", "gdrive")]

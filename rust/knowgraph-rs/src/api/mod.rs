@@ -54,12 +54,18 @@ pub async fn init_app_state(config: AppConfig, auto_build: bool) -> Arc<AppState
     let mut initial_ready = true;
     let mut initial_error: Option<String> = None;
 
+    let mut adc_only = false;
     let should_init_default = match config.backend {
         BackendType::Local => config.resolved_root().is_dir(),
         BackendType::GDrive => {
-            config.gdrive_token_json.is_some()
+            let has_explicit_auth = config.gdrive_token_json.is_some()
                 || config.gdrive_service_account.is_some()
-                || crate::config::expand_tilde(&config.gdrive_token).is_file()
+                || crate::config::expand_tilde(&config.gdrive_token).is_file();
+            let allow_adc = config.headless && config.gdrive_folder_id.is_some();
+            if !has_explicit_auth && allow_adc {
+                adc_only = true;
+            }
+            has_explicit_auth || allow_adc
         }
     };
 
@@ -70,29 +76,39 @@ pub async fn init_app_state(config: AppConfig, auto_build: bool) -> Arc<AppState
                     Arc::clone(&storage),
                     config.precompress_gzip,
                 ));
+                let mut adc_failed = false;
                 if auto_build && !config.lazy_build {
                     if let Err(e) = store_handle.build(false).await {
-                        initial_error = Some(e.0);
-                        initial_ready = false;
+                        if adc_only {
+                            tracing::warn!(
+                                "Cloud ADC Google Drive backend failed during startup ({e}); falling back to auth_required."
+                            );
+                            adc_failed = true;
+                        } else {
+                            initial_error = Some(e.0);
+                            initial_ready = false;
+                        }
                     }
                 } else if auto_build && config.lazy_build {
                     initial_ready = false;
                 }
-                let is_private = storage.backend_name() != "local";
-                let tenant_key = if is_private {
-                    "default_gdrive".to_string()
-                } else {
-                    "default_local".to_string()
-                };
-                default_ctx = Some(Arc::new(TenantContext {
-                    tenant_key,
-                    storage,
-                    store_handle,
-                    is_private,
-                    owner_sub: None,
-                    folder_id: config.gdrive_folder_id.clone(),
-                    folder_name: Some(config.gdrive_folder_name.clone()),
-                }));
+                if !adc_failed {
+                    let is_private = storage.backend_name() != "local";
+                    let tenant_key = if is_private {
+                        "default_gdrive".to_string()
+                    } else {
+                        "default_local".to_string()
+                    };
+                    default_ctx = Some(Arc::new(TenantContext {
+                        tenant_key,
+                        storage,
+                        store_handle,
+                        is_private,
+                        owner_sub: None,
+                        folder_id: config.gdrive_folder_id.clone(),
+                        folder_name: Some(config.gdrive_folder_name.clone()),
+                    }));
+                }
             }
             Err(e) => {
                 tracing::warn!("Default storage backend not initialized: {e}");
