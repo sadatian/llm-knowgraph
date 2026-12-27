@@ -1,0 +1,422 @@
+"""Ultra-fast read-only CacheReader backed by pre-serialized bytes and mmap WAL SQLite."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any
+
+from knowgraph_app._json import loads
+
+_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_ALLOWED_SORT_COLS: dict[str, str] = {
+    "record_id": "record_id",
+    "label": "label",
+    "node_type": "node_type",
+    "edge_rel": "edge_rel",
+    "status": "status",
+    "confidence": "confidence",
+    "evidence_tier": "evidence_tier",
+    "delta_state": "delta_state",
+    "origin_line": "origin_line",
+}
+
+
+def _sanitize_fts_query(raw: str) -> str:
+    tokens = _FTS_TOKEN_RE.findall(raw.strip())
+    if not tokens:
+        return ""
+    return " AND ".join(f'"{t}"*' for t in tokens[:12])
+
+
+class CacheReader:
+    """Thread-safe read-only reader over .knowgraph_cache/."""
+
+    def __init__(self, cache_dir: Path | str) -> None:
+        self.cache_dir = Path(cache_dir).expanduser().resolve()
+        self._local = threading.local()
+
+    def _conn(self) -> sqlite3.Connection:
+        db_path = self.cache_dir / "store.sqlite"
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        bound_inode: int | None = getattr(self._local, "inode", None)
+        cur_inode = db_path.stat().st_ino if db_path.exists() else None
+        if conn is not None and bound_inode == cur_inode:
+            return conn
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        uri = f"file:{db_path}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA mmap_size = 268435456")
+        conn.execute("PRAGMA query_only = ON")
+        self._local.conn = conn
+        self._local.inode = cur_inode
+        return conn
+
+    def close_thread_conn(self) -> None:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
+            self._local.inode = None
+
+    def get_manifest(self) -> dict[str, Any]:
+        mpath = self.cache_dir / "manifest.json"
+        if not mpath.is_file():
+            return {}
+        return loads(mpath.read_bytes())
+
+    def get_etag(self, slug: str | None = None) -> str:
+        m = self.get_manifest()
+        if slug:
+            h = (m.get("slug_hashes") or {}).get(slug) or m.get("global_hash", "")
+            return f'"{h[:24]}"'
+        return f'"{str(m.get("global_hash", ""))[:24]}"'
+
+    def read_raw_artifact(self, relpath: str) -> bytes | None:
+        target = self.cache_dir / relpath
+        if not target.is_file():
+            return None
+        return target.read_bytes()
+
+    def get_skeleton_bytes(self, slug: str, mode: str = "folded") -> bytes | None:
+        safe_mode = "canonical" if mode == "canonical" else "folded"
+        return self.read_raw_artifact(f"projections/{slug}__{safe_mode}.slim.json")
+
+    def get_meta_bytes(self) -> bytes | None:
+        return self.read_raw_artifact("meta_graph.json")
+
+    def get_overview_bytes(self) -> bytes | None:
+        return self.read_raw_artifact("overview_supergraph.slim.json")
+
+    def get_schema_bytes(self) -> bytes | None:
+        return self.read_raw_artifact("schema_compiled.json")
+
+    def get_schema_dict(self) -> dict[str, Any]:
+        raw = self.get_schema_bytes()
+        if not raw:
+            return {}
+        return loads(raw)
+
+    def get_record(self, slug: str, record_id: str, mode: str = "folded") -> dict[str, Any] | None:
+        """O(1) SQLite primary-key hydration for node/edge/conflict/_meta."""
+        safe_mode = "canonical" if mode == "canonical" else "folded"
+        row = self._conn().execute(
+            """
+            SELECT record_id, record_type, node_type, edge_rel, status, polarity,
+                   evidence_tier, confidence, delta_state, origin_file, origin_line,
+                   payload_json, lineage_json
+            FROM records
+            WHERE graph_id = ? AND mode = ? AND record_id = ?
+            """,
+            (slug, safe_mode, record_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "graph_id": slug,
+            "mode": safe_mode,
+            "record_id": row["record_id"],
+            "record_type": row["record_type"],
+            "delta_state": row["delta_state"],
+            "origin_file": row["origin_file"],
+            "origin_line": row["origin_line"],
+            "record": loads(row["payload_json"]),
+            "lineage": loads(row["lineage_json"]),
+        }
+
+    def list_records(
+        self,
+        slug: str,
+        *,
+        mode: str = "folded",
+        record_type: str | None = None,
+        node_type: str | None = None,
+        edge_rel: str | None = None,
+        status: str | None = None,
+        polarity: str | None = None,
+        evidence_tier: str | None = None,
+        delta_state: str | None = None,
+        min_confidence: float | None = None,
+        q: str | None = None,
+        sort_by: str = "record_id",
+        sort_dir: str = "asc",
+        offset: int = 0,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Paginated, filtered records query for Virtualized Table Explorer & Conflicts tab."""
+        safe_mode = "canonical" if mode == "canonical" else "folded"
+        clauses = ["graph_id = ?", "mode = ?"]
+        params: list[Any] = [slug, safe_mode]
+
+        if record_type:
+            clauses.append("record_type = ?")
+            params.append(record_type)
+        if node_type:
+            clauses.append("node_type = ?")
+            params.append(node_type)
+        if edge_rel:
+            clauses.append("edge_rel = ?")
+            params.append(edge_rel)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if polarity:
+            clauses.append("polarity = ?")
+            params.append(polarity)
+        if evidence_tier:
+            clauses.append("evidence_tier = ?")
+            params.append(evidence_tier)
+        if delta_state:
+            clauses.append("delta_state = ?")
+            params.append(delta_state)
+        if min_confidence is not None:
+            clauses.append("confidence >= ?")
+            params.append(min_confidence)
+        if q and q.strip():
+            like = f"%{q.strip()}%"
+            clauses.append("(record_id LIKE ? OR label LIKE ? OR CAST(payload_json AS TEXT) LIKE ?)")
+            params.extend([like, like, like])
+
+        where_sql = " AND ".join(clauses)
+        col = _ALLOWED_SORT_COLS.get(sort_by, "record_id")
+        direction = "DESC" if sort_dir.lower() == "desc" else "ASC"
+
+        conn = self._conn()
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM records WHERE {where_sql}", params
+        ).fetchone()[0]
+
+        safe_limit = max(1, min(limit, 500))
+        safe_offset = max(0, offset)
+        rows = conn.execute(
+            f"""
+            SELECT record_id, record_type, node_type, edge_rel, label, status, polarity,
+                   evidence_tier, confidence, delta_state, origin_file, origin_line, payload_json
+            FROM records
+            WHERE {where_sql}
+            ORDER BY {col} {direction}, record_id ASC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, safe_limit, safe_offset],
+        ).fetchall()
+
+        items = [
+            {
+                "record_id": r["record_id"],
+                "record_type": r["record_type"],
+                "node_type": r["node_type"],
+                "edge_rel": r["edge_rel"],
+                "label": r["label"],
+                "status": r["status"],
+                "polarity": r["polarity"],
+                "evidence_tier": r["evidence_tier"],
+                "confidence": r["confidence"],
+                "delta_state": r["delta_state"],
+                "origin_file": r["origin_file"],
+                "origin_line": r["origin_line"],
+                "record": loads(r["payload_json"]),
+            }
+            for r in rows
+        ]
+        return {
+            "graph_id": slug,
+            "mode": safe_mode,
+            "total": total,
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "items": items,
+        }
+
+    def get_deltas(self, slug: str) -> list[dict[str, Any]]:
+        rows = self._conn().execute(
+            """
+            SELECT delta_seq, filename, meta_json, ops_json
+            FROM deltas
+            WHERE graph_id = ?
+            ORDER BY delta_seq ASC
+            """,
+            (slug,),
+        ).fetchall()
+        return [
+            {
+                "delta_seq": r["delta_seq"],
+                "filename": r["filename"],
+                "meta": loads(r["meta_json"]),
+                "ops": loads(r["ops_json"]),
+            }
+            for r in rows
+        ]
+
+    def get_audit(self, slug: str | None = None, mode: str = "folded") -> dict[str, Any]:
+        conn = self._conn()
+        if slug:
+            safe_mode = "canonical" if mode == "canonical" else "folded"
+            row = conn.execute(
+                "SELECT summary_json, findings_json FROM audits WHERE graph_id = ? AND mode = ?",
+                (slug, safe_mode),
+            ).fetchone()
+            if not row:
+                return {"summary": None, "findings": []}
+            return {
+                "summary": loads(row["summary_json"]),
+                "findings": loads(row["findings_json"]),
+            }
+
+        # Combined report: repo-wide + all graphs in requested mode
+        safe_mode = "canonical" if mode == "canonical" else "folded"
+        rows = conn.execute(
+            """
+            SELECT graph_id, mode, summary_json, findings_json
+            FROM audits
+            WHERE mode = ? OR graph_id = '__repo__'
+            ORDER BY CASE WHEN graph_id = '__repo__' THEN 0 ELSE 1 END, graph_id ASC
+            """,
+            (safe_mode,),
+        ).fetchall()
+        summaries = []
+        findings = []
+        for r in rows:
+            summaries.append(loads(r["summary_json"]))
+            findings.extend(loads(r["findings_json"]))
+        total_fail = sum(s.get("fail_count", 0) for s in summaries)
+        total_warn = sum(s.get("warn_count", 0) for s in summaries)
+        total_info = sum(s.get("info_count", 0) for s in summaries)
+        overall_status = "fail" if total_fail > 0 else ("warn" if total_warn > 0 else "pass")
+        return {
+            "mode": safe_mode,
+            "overall_status": overall_status,
+            "fail_count": total_fail,
+            "warn_count": total_warn,
+            "info_count": total_info,
+            "graphs": summaries,
+            "findings": findings,
+        }
+
+    def search_fts(
+        self,
+        q: str,
+        *,
+        graph: str | None = None,
+        record_type: str | None = None,
+        node_type: str | None = None,
+        status: str | None = None,
+        polarity: str | None = None,
+        evidence_tier: str | None = None,
+        min_confidence: float | None = None,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        """Sub-millisecond FTS5 cross-graph full-text + faceted search."""
+        fts_q = _sanitize_fts_query(q)
+        safe_limit = max(1, min(limit, 200))
+        conn = self._conn()
+
+        if not fts_q:
+            # Facet-only fallback
+            clauses = ["mode = 'folded'", "record_type != '_meta'"]
+            params: list[Any] = []
+            if graph:
+                clauses.append("graph_id = ?")
+                params.append(graph)
+            if record_type:
+                clauses.append("record_type = ?")
+                params.append(record_type)
+            if node_type:
+                clauses.append("node_type = ?")
+                params.append(node_type)
+            if status:
+                clauses.append("status = ?")
+                params.append(status)
+            if polarity:
+                clauses.append("polarity = ?")
+                params.append(polarity)
+            if evidence_tier:
+                clauses.append("evidence_tier = ?")
+                params.append(evidence_tier)
+            if min_confidence is not None:
+                clauses.append("confidence >= ?")
+                params.append(min_confidence)
+            rows = conn.execute(
+                f"""
+                SELECT graph_id, record_id, record_type, node_type, edge_rel, label,
+                       status, polarity, evidence_tier, confidence, delta_state
+                FROM records
+                WHERE {' AND '.join(clauses)}
+                ORDER BY confidence DESC NULLS LAST, record_id ASC
+                LIMIT ?
+                """,
+                [*params, safe_limit],
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+        clauses = ["search_fts MATCH ?", "r.mode = 'folded'"]
+        params = [fts_q]
+        if graph:
+            clauses.append("r.graph_id = ?")
+            params.append(graph)
+        if record_type:
+            clauses.append("r.record_type = ?")
+            params.append(record_type)
+        if node_type:
+            clauses.append("r.node_type = ?")
+            params.append(node_type)
+        if status:
+            clauses.append("r.status = ?")
+            params.append(status)
+        if polarity:
+            clauses.append("r.polarity = ?")
+            params.append(polarity)
+        if evidence_tier:
+            clauses.append("r.evidence_tier = ?")
+            params.append(evidence_tier)
+        if min_confidence is not None:
+            clauses.append("r.confidence >= ?")
+            params.append(min_confidence)
+
+        rows = conn.execute(
+            f"""
+            SELECT r.graph_id, r.record_id, r.record_type, r.node_type, r.edge_rel, r.label,
+                   r.status, r.polarity, r.evidence_tier, r.confidence, r.delta_state,
+                   snippet(search_fts, 6, '[', ']', '...', 18) AS summary_snippet,
+                   bm25(search_fts) AS rank
+            FROM search_fts
+            JOIN records r
+              ON r.graph_id = search_fts.graph_id
+             AND r.record_id = search_fts.record_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY rank ASC
+            LIMIT ?
+            """,
+            [*params, safe_limit],
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_archive(self) -> list[dict[str, Any]]:
+        rows = self._conn().execute(
+            """
+            SELECT filename, stem, archived_at, artifact_kind, size_bytes, mime_type, diff_summary_json
+            FROM archive_index
+            ORDER BY stem ASC, archived_at DESC
+            """
+        ).fetchall()
+        return [
+            {
+                "filename": r["filename"],
+                "stem": r["stem"],
+                "archived_at": r["archived_at"],
+                "artifact_kind": r["artifact_kind"],
+                "size_bytes": r["size_bytes"],
+                "mime_type": r["mime_type"],
+                "diff_summary": loads(r["diff_summary_json"]) if r["diff_summary_json"] else None,
+            }
+            for r in rows
+        ]

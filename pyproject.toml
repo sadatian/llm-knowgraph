@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "knowgraph-app"
+version = "2.0.0"
+description = "High-performance read-only AOT explorer, auditor, and Delta Draft Studio for schema v1.1.1 JSONL knowledge graphs."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Dan Sadatian" }]
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "orjson>=3.10.0",
+    "numpy>=1.26.0",
+    "scipy>=1.13.0",
+    "igraph>=0.11.6",
+    "networkx>=3.3",
+    "watchfiles>=0.24.0",
+    "brotli>=1.1.0",
+]
+
+[project.optional-dependencies]
+gdrive = [
+    "google-api-python-client>=2.149.0",
+    "google-auth>=2.35.0",
+    "google-auth-oauthlib>=1.2.1",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-benchmark>=4.0.0",
+    "httpx>=0.27.0",
+    "ruff>=0.7.0",
+]
+
+[project.scripts]
+knowgraph = "knowgraph_app.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/knowgraph_app"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "benchmark: performance latency regression guards",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

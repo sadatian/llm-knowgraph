@@ -1,0 +1,32 @@
+# Compiled AOT cache (rebuildable, never committed)
+.knowgraph_cache/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Python & tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.benchmarks/
+
+# Secrets & Google Drive OAuth tokens (NEVER commit)
+credentials.json
+client_secret*.json
+token.json
+.env
+.env.*
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,36 @@
+name: knowgraph-app CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-benchmark:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: uv sync --extra dev --extra gdrive --python ${{ matrix.python-version }}
+      - name: Lint (ruff)
+        run: uv run ruff check src tests
+      - name: Unit & API tests
+        run: uv run pytest -m "not benchmark" -v
+      - name: Latency regression benchmarks
+        run: uv run pytest tests/test_benchmarks.py --benchmark-only --benchmark-columns=min,mean,median,ops
+
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: test-and-benchmark
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image
+        run: docker build -t knowgraph-app:ci .

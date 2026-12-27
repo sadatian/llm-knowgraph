@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>knowgraph-app v2.0 — Read-Only Knowledge Graph Explorer</title>
+  <link rel="stylesheet" href="/static/css/styles.css" />
+  <!-- Pinned CDN Cytoscape.js + fcose + dagre (zero Node/npm build pipeline) -->
+  <script src="https://unpkg.com/cytoscape@3.30.2/dist/cytoscape.min.js" defer></script>
+  <script src="https://unpkg.com/layout-base@2.0.1/layout-base.js" defer></script>
+  <script src="https://unpkg.com/cose-base@2.2.0/cose-base.js" defer></script>
+  <script src="https://unpkg.com/cytoscape-fcose@2.2.0/cytoscape-fcose.js" defer></script>
+  <script src="https://unpkg.com/dagre@0.8.5/dist/dagre.min.js" defer></script>
+  <script src="https://unpkg.com/cytoscape-dagre@2.5.0/cytoscape-dagre.js" defer></script>
+  <script type="module" src="/static/js/main.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand" id="brand-home" title="Return to Level 0 Meta-Graph">
+        <span class="brand-dot"></span>
+        <span>knowgraph-app</span>
+        <span class="badge-ro">READ-ONLY v2.0</span>
+      </div>
+      <nav class="nav-tabs" id="main-nav">
+        <button class="nav-btn active" data-view="meta">Meta-Graph</button>
+        <button class="nav-btn" data-view="overview">Big Image</button>
+        <button class="nav-btn" data-view="graph" id="nav-graph-btn" disabled>Subgraph</button>
+        <button class="nav-btn" data-view="table">Table</button>
+        <button class="nav-btn" data-view="deltas">Deltas</button>
+        <button class="nav-btn" data-view="audit">Audit</button>
+        <button class="nav-btn" data-view="schema">Schema</button>
+        <button class="nav-btn" data-view="archive">Archive</button>
+        <button class="nav-btn nav-btn-accent" data-view="delta-studio">Delta Studio</button>
+      </nav>
+    </div>
+
+    <div class="topbar-right">
+      <button class="search-trigger" id="open-search-btn" title="Cross-graph FTS5 Search (Ctrl+K)">
+        <span>Search all graphs...</span>
+        <kbd>Ctrl+K</kbd>
+      </button>
+      <div class="cache-pill" id="cache-telemetry" title="AOT Cache Status">
+        Cache: loading...
+      </div>
+      <button class="btn btn-sm" id="reload-btn" title="Run incremental fingerprint check & recompile dirty slugs">
+        Refresh
+      </button>
+    </div>
+  </header>
+
+  <div class="drift-banner hidden" id="drift-banner">
+    <span id="drift-banner-text"></span>
+    <button class="btn-link" id="drift-banner-audit">View Audit</button>
+  </div>
+
+  <main class="workspace">
+    <!-- Left Controls Rail (visible on Canvas / Subgraph views) -->
+    <aside class="sidebar" id="left-sidebar">
+      <div class="panel-section">
+        <div class="section-title">Active Graph</div>
+        <select id="graph-selector" class="select-input"></select>
+        <div class="kpi-mini-grid" id="graph-kpis"></div>
+      </div>
+
+      <div class="panel-section" id="mode-controls">
+        <div class="section-title">Materialization Mode</div>
+        <div class="segmented" id="mode-toggle">
+          <button class="seg-btn active" data-mode="folded">Folded Live</button>
+          <button class="seg-btn" data-mode="canonical">Canonical Base</button>
+        </div>
+        <label class="check-row">
+          <input type="checkbox" id="toggle-delta-diff" checked />
+          <span>Highlight delta additions/edits</span>
+        </label>
+      </div>
+
+      <div class="panel-section" id="layout-controls">
+        <div class="section-title">AOT Preset Layout</div>
+        <div class="segmented" id="layout-toggle">
+          <button class="seg-btn active" data-layout="force">Force</button>
+          <button class="seg-btn" data-layout="hierarchical">Hier</button>
+          <button class="seg-btn" data-layout="concentric">Ring</button>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-xs" id="btn-live-fcose">Dynamic fCoSE</button>
+          <button class="btn btn-xs" id="btn-live-dagre">Dynamic Dagre</button>
+          <button class="btn btn-xs" id="btn-fit">Fit</button>
+        </div>
+      </div>
+
+      <div class="panel-section" id="filter-controls">
+        <div class="section-title">Filters</div>
+        <input type="text" id="local-filter-input" class="text-input" placeholder="Filter visible labels/IDs..." />
+        <label class="check-row"><input type="checkbox" id="flt-only-conflicts" /><span>Open conflicts only</span></label>
+        <label class="check-row"><input type="checkbox" id="flt-hide-inactive" /><span>Hide superseded/retracted</span></label>
+        <div id="node-type-chips" class="chip-grid"></div>
+      </div>
+
+      <div class="panel-section" id="ego-controls">
+        <div class="section-title">Neighborhood &amp; Path</div>
+        <div class="btn-row">
+          <button class="btn btn-xs" id="btn-ego-1" title="1-hop ego around selected node (Key: 1)">1-Hop Ego</button>
+          <button class="btn btn-xs" id="btn-ego-2" title="2-hop ego around selected node (Key: 2)">2-Hop Ego</button>
+          <button class="btn btn-xs" id="btn-ego-reset" title="Clear highlight (Key: Esc)">Reset</button>
+        </div>
+        <div class="path-box">
+          <input type="text" id="path-target-input" class="text-input" placeholder="Shortest path to node ID..." />
+          <button class="btn btn-xs" id="btn-find-path">Find Path</button>
+        </div>
+        <div id="path-result" class="muted-note"></div>
+      </div>
+    </aside>
+
+    <!-- Center Viewport -->
+    <section class="viewport">
+      <div id="canvas-stage" class="canvas-stage">
+        <div id="cy" class="cy-container"></div>
+        <div class="canvas-hud" id="canvas-hud"></div>
+      </div>
+
+      <div id="secondary-view" class="secondary-view hidden"></div>
+    </section>
+
+    <!-- Right Lazy-Hydrated Inspector -->
+    <aside class="inspector" id="right-inspector">
+      <div class="inspector-header">
+        <span class="section-title" id="inspector-title">Inspector</span>
+        <button class="btn btn-xs" id="inspector-close" title="Clear selection">Clear</button>
+      </div>
+      <div id="inspector-body" class="inspector-body">
+        <div class="empty-state">
+          Click any graph hub, node, edge, or conflict to inspect full lazy-hydrated metadata, properties, metrics, lineage, and raw JSONL.
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Global Ctrl+K FTS5 Search Modal -->
+  <div class="modal-backdrop hidden" id="search-modal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <input type="text" id="global-search-input" class="modal-search-input" placeholder="Search nodes, edges, conflicts, properties across all graphs (SQLite FTS5)..." autocomplete="off" />
+        <button class="btn btn-xs" id="close-search-btn">Esc</button>
+      </div>
+      <div class="modal-filters">
+        <select id="search-type-filter" class="select-input-sm">
+          <option value="">All record types</option>
+          <option value="node">Nodes</option>
+          <option value="edge">Edges</option>
+          <option value="conflict">Conflicts</option>
+        </select>
+        <select id="search-status-filter" class="select-input-sm">
+          <option value="">All statuses</option>
+          <option value="active">active</option>
+          <option value="disputed">disputed</option>
+          <option value="superseded">superseded</option>
+          <option value="retracted">retracted</option>
+          <option value="open">open</option>
+        </select>
+        <span id="search-latency" class="muted-note"></span>
+      </div>
+      <div id="search-results" class="search-results"></div>
+    </div>
+  </div>
+</body>
+</html>

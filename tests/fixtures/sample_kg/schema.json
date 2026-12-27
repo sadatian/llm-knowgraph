@@ -1,0 +1,264 @@
+{
+  "schema_version": "1.1.1",
+  "compatibility_policy": "additive_only",
+  "updated_at": "2026-12-27T05:01:00Z",
+  "directory_layout": {
+    "root": "knowledge-graphs",
+    "index": "knowledge-graphs/index.json",
+    "schema": "knowledge-graphs/schema.json",
+    "graphs": "knowledge-graphs/graphs/<slug>.jsonl",
+    "deltas": "knowledge-graphs/deltas/<slug>__<YYYYMMDDTHHMMSSZ>__<actor>.jsonl",
+    "archive": "knowledge-graphs/archive/<orig_stem>__archived_<YYYYMMDDTHHMMSSZ>.<ext>"
+  },
+  "mime_policy": {
+    "allowed": [
+      "application/json",
+      "application/x-ndjson",
+      "application/jsonl"
+    ],
+    "forbidden": [
+      "application/vnd.google-apps.document",
+      "text/plain"
+    ]
+  },
+  "partition_limits": {
+    "soft_max_records": 350,
+    "soft_max_bytes": 153600,
+    "compaction_delta_threshold": 5
+  },
+  "id_convention": "<entity_type>:<lowercase_snake_case_slug>",
+  "id_conventions": {
+    "node": "<type>:<lowercase_snake_case_slug>",
+    "edge": "edge:<src>__<rel>__<dst>__<YYYY-MM-DD>",
+    "edge_parallel_suffix": "_2, _3 (only for distinct parallel claims)",
+    "conflict": "conflict:<lowercase_snake_case_slug>",
+    "xref": "xref:<graph_id>:<node_id>"
+  },
+  "allowed_statuses": [
+    "active",
+    "superseded",
+    "retracted",
+    "disputed"
+  ],
+  "allowed_conflict_statuses": [
+    "open",
+    "resolved",
+    "dismissed"
+  ],
+  "allowed_conflict_kinds": [
+    "contradiction",
+    "entity_ambiguity",
+    "delta_collision"
+  ],
+  "allowed_polarity": [
+    "asserted",
+    "refuted"
+  ],
+  "allowed_delta_ops": [
+    "add_node",
+    "update_node",
+    "add_edge",
+    "supersede_edge",
+    "retract_edge",
+    "flag_conflict",
+    "resolve_conflict"
+  ],
+  "node_types": {
+    "person": "Individual people (e.g. researchers, authors, collaborators)",
+    "org": "Companies, universities, agencies, open-source foundations",
+    "concept": "Abstract ideas, theories, algorithms, phenomena, failure modes",
+    "method": "Techniques, estimators, architectures, protocols, formulations",
+    "tool": "Software libraries, packages, hardware, services, platforms",
+    "dataset": "Datasets, corpora, benchmarks, registries, knowledge bases",
+    "compound": "Chemical substances, ingredients, molecules, materials",
+    "source": "Papers, docs, repos, issues, filings, URLs, conversations",
+    "event": "Releases, incidents, retractions, decisions, experiments",
+    "location": "Geographic places, venues, environments",
+    "claim": "Reified n-ary assertion, quantitative benchmark, hypothesis, or trade-off linking 3+ entities"
+  },
+  "edge_types": {
+    "uses": "Entity employs or depends on another entity",
+    "supports": "Source/evidence supports a concept, method, or claim",
+    "contradicts": "Source/evidence conflicts with or refutes another",
+    "failed_because": "Links a dead/failed approach to its failure mode or constraint",
+    "supersedes": "Newer version, decision, or claim replaces an older one",
+    "isomorphic_to": "Structural correspondence across distinct domains",
+    "related_to": "General typed association (last resort; require properties.relation_detail)",
+    "part_of": "Component or membership relation",
+    "produced_by": "Authorship, provenance, or generation relation",
+    "interacts_with": "Chemical, biological, or systemic interaction",
+    "alternative_to": "Competing or substitutable approach",
+    "same_as_candidate": "Ambiguous entity resolution candidate requiring review",
+    "causes": "Causal or mechanistic effect from cause to outcome",
+    "applies_to": "Scopes a claim, method, or constraint to a target entity, dataset, or regime"
+  },
+  "edge_directionality": {
+    "uses": {
+      "dir": "directed",
+      "pattern": "consumer -> dependency"
+    },
+    "supports": {
+      "dir": "directed",
+      "pattern": "evidence_or_source -> supported_claim_or_method"
+    },
+    "contradicts": {
+      "dir": "symmetric",
+      "pattern": "entity_a <-> entity_b (canonicalize src < dst)"
+    },
+    "failed_because": {
+      "dir": "directed",
+      "pattern": "failed_approach -> failure_mode_or_constraint"
+    },
+    "supersedes": {
+      "dir": "directed",
+      "pattern": "newer_entity -> older_entity"
+    },
+    "isomorphic_to": {
+      "dir": "symmetric",
+      "pattern": "entity_a <-> entity_b (canonicalize src < dst)"
+    },
+    "related_to": {
+      "dir": "symmetric",
+      "pattern": "entity_a <-> entity_b (canonicalize src < dst; require properties.relation_detail)"
+    },
+    "part_of": {
+      "dir": "directed",
+      "pattern": "component_or_member -> whole_or_container"
+    },
+    "produced_by": {
+      "dir": "directed",
+      "pattern": "artifact_or_output -> creator_or_process"
+    },
+    "interacts_with": {
+      "dir": "symmetric",
+      "pattern": "entity_a <-> entity_b (canonicalize src < dst)"
+    },
+    "alternative_to": {
+      "dir": "symmetric",
+      "pattern": "option_a <-> option_b (canonicalize src < dst)"
+    },
+    "same_as_candidate": {
+      "dir": "symmetric",
+      "pattern": "node_a <-> node_b (canonicalize src < dst)"
+    },
+    "causes": {
+      "dir": "directed",
+      "pattern": "cause -> effect"
+    },
+    "applies_to": {
+      "dir": "directed",
+      "pattern": "claim_or_method -> target_entity_or_regime"
+    }
+  },
+  "required_node_fields": [
+    "record_type",
+    "id",
+    "type",
+    "label",
+    "summary",
+    "source",
+    "confidence",
+    "evidence_tier",
+    "valid_from",
+    "recorded_at",
+    "status"
+  ],
+  "required_edge_fields": [
+    "record_type",
+    "id",
+    "src",
+    "rel",
+    "dst",
+    "polarity",
+    "source",
+    "confidence",
+    "evidence_tier",
+    "valid_from",
+    "recorded_at",
+    "status"
+  ],
+  "required_conflict_fields": [
+    "record_type",
+    "id",
+    "kind",
+    "refs",
+    "note",
+    "source",
+    "status",
+    "created_at"
+  ],
+  "standard_node_properties": {
+    "external_ids": "Object of canonical external IDs (doi, cas, url, repo, isbn, cve, version)",
+    "xrefs": "Array of cross-graph references formatted as xref:<graph_id>:<node_id>",
+    "audit_status": "alive | dead | uncertain (for idea-audit nodes)",
+    "death_type": "fundamental | circumstantial (when audit_status=dead)",
+    "metrics": "Array of {name, value, unit, conditions} quantitative attributes"
+  },
+  "standard_edge_properties": {
+    "conditions": "Self-contained LLM-STE string of boundary/operating conditions (eg pH 4.5-5.5, T=4C)",
+    "quantifiers": "Array of {metric, value, unit, range} exact measurements or thresholds",
+    "mechanism": "Self-contained LLM-STE string of causal, chemical, or algorithmic mechanism",
+    "scope": "Self-contained LLM-STE string of validity boundaries or exclusions",
+    "evidence_excerpt": "Self-contained LLM-STE synthesis (<=240 chars) of supporting/refuting fact",
+    "holds_where": "Self-contained LLM-STE string of valid transfer domain (for isomorphic_to)",
+    "breaks_where": "Self-contained LLM-STE string of transfer failure boundary (for isomorphic_to)",
+    "relation_detail": "Required self-contained LLM-STE string when rel=related_to"
+  },
+  "text_style_policy": {
+    "style": "self_contained_llm_ste",
+    "rules": [
+      "Strip articles and prose glue; keep exact numbers, units, thresholds, dates, IDs, and key verbs",
+      "Use universal symbols (-> => != <= >= | : ; w/ w/o bc vs ~) and standard in-context acronyms",
+      "NEVER use cross-record :: aliases; every JSONL line must decode standalone",
+      "Store long-form narrative externally and cite via source"
+    ],
+    "char_caps": {
+      "meta_summary": 280,
+      "node_summary": 180,
+      "property_string": 240,
+      "conflict_note": 240,
+      "delta_reason": 180
+    }
+  },
+  "evidence_tiers": {
+    "primary_empirical": "Peer-reviewed primary study, clinical trial, legal filing, or raw experimental measurement",
+    "tool_output": "Direct code execution, database query, or verified calculation",
+    "secondary_consensus": "Authoritative textbook, systematic review, official docs, or strong multi-source consensus",
+    "inference": "First-principles deduction, model synthesis, or cross-domain analogy",
+    "user_assertion": "Direct user statement, architectural decision, or personal note"
+  },
+  "confidence_scale": {
+    "0.9-1.0": "Verified primary source or direct tool/code output",
+    "0.7-0.89": "Strong secondary consensus or reproducible result",
+    "0.4-0.69": "Plausible hypothesis, partial evidence, or niche report",
+    "0.0-0.39": "Speculative, unverified, or anecdotal"
+  },
+  "delta_fold_semantics": {
+    "sort_order": [
+      "_delta_meta.created_at ASC",
+      "filename ASC"
+    ],
+    "add_node": "Insert if id absent; if exact duplicate skip (idempotent); if id exists w/ differing payload emit delta_collision conflict",
+    "update_node": "Deep-merge properties objects; set-union arrays (aliases, tags, xrefs); overwrite scalars; explicit null deletes optional property key; set updated_at=delta.ts; conflicting scalar edits across uncompacted deltas keep latest + emit delta_collision conflict",
+    "add_edge": "Insert if id absent; canonicalize src<dst for symmetric rels; if exact duplicate skip; else emit delta_collision conflict",
+    "supersede_edge": "Set target status=superseded, valid_to=data.valid_to (or date(delta.ts)), superseded_by=data.new_edge_id, updated_at=delta.ts",
+    "retract_edge": "Set target status=retracted, valid_to=data.valid_to, updated_at=delta.ts, properties.retraction_reason=delta.reason",
+    "flag_conflict": "Insert conflict record with status=open",
+    "resolve_conflict": "Set target conflict status=data.status (resolved|dismissed), resolved_at=delta.ts, resolution_note=delta.reason, resolved_by=delta.source"
+  },
+  "index_entry_fields": [
+    "graph_id",
+    "filename",
+    "title",
+    "domain",
+    "summary",
+    "node_count",
+    "edge_count",
+    "conflict_count",
+    "open_conflict_count",
+    "size_bytes",
+    "updated_at",
+    "tags",
+    "status"
+  ]
+}
