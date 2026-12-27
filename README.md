@@ -1,93 +1,333 @@
-# `knowgraph-app` v2.0
+# knowgraph-app
 
-Strictly **read-only**, high-performance Ahead-of-Time (AOT) explorer, hygiene auditor, and **Delta Draft Studio** for schema `v1.1.1` JSONL Labeled Property Graphs (`knowledge-graphs/`).
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab.svg)](https://www.python.org/downloads/)
+[![Schema v1.1.1](https://img.shields.io/badge/schema-v1.1.1-0ea5e9.svg)](#expected-data-store-layout)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688.svg)](https://fastapi.tiangolo.com/)
+[![Mode: Read-Only](https://img.shields.io/badge/mode-read--only-22c55e.svg)](#design-principles--non-goals)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](#license)
 
-Zero writes or mutations ever touch `knowledge-graphs/`. All compiled caches live inside `.knowgraph_cache/` (gitignored, rebuildable, atomically swapped via `os.replace`).
+A strictly **read-only**, high-performance Ahead-of-Time (AOT) explorer, hygiene auditor, and **Delta Draft Studio** for schema `v1.1.1` JSONL Labeled Property Graphs (`knowledge-graphs/`).
 
----
-
-## Key Capabilities
-
-- **AOT Incremental Compiler (`.knowgraph_cache/`):** Fingerprints `(relpath, size, mtime_ns | md5Checksum, mimeType)` across `schema.json`, `index.json`, `graphs/*.jsonl`, `deltas/*.jsonl`, and `archive/*` (never trusting `index.json` alone — `RULE_TRUTH`). Clean cache hits boot in `< 10 ms` with `0` file reads.
-- **Pre-Computed Server-Side Layouts:** Computes deterministic `force`, `hierarchical`, and `concentric` `(x, y)` coordinates via `igraph` (with NumPy/SciPy fallback) so Cytoscape renders immediately with `layout: preset` (`< 20 ms`). Dynamic `fCoSE` and `dagre` stay available on demand.
-- **Slim Projection + O(1) SQLite Hydration + FTS5 Search:** Serves slim topology skeletons (`~80%` smaller than raw JSONL) with `ETag`/`304`, hydrates full record metadata from WAL+mmap SQLite (`< 1 ms`) with `150 ms` hover-intent prefetch, and searches all graphs via SQLite FTS5 (`< 1 ms`).
-- **Full `knowledge-graphs/` Coverage:** Level 0 Meta-Graph, Global "Big Image" Overview Supergraph, Level 1 Subgraph (Folded Live vs. Canonical Base toggle), Delta Timeline & Time-Travel Scrubber (`0..N`), Section 7 Hygiene Audit, Schema Explorer, and Archive Diff Browser.
-- **Read-Only Delta Draft Studio:** Compose any of the 7 schema `v1.1.1` delta ops, validate IDs/enums/char caps/forbidden `::` aliases, auto-canonicalize symmetric `src < dst` edges, run an in-memory dry-run fold against the live graph, and download a ready-to-upload `deltas/<slug>__<ts>__<actor>.jsonl` file without mutating the store.
+> **Zero-Mutation Guarantee:** `knowgraph-app` never writes to or modifies your `knowledge-graphs/` store. All compiled projections, SQLite indexes, and FTS5 tables live inside a disposable, gitignored `.knowgraph_cache/` directory updated atomically via `os.replace`.
 
 ---
 
-## Quickstart (WSL2 / Linux)
+## Table of Contents
+
+- [Key Features](#key-features)
+- [Architecture & Performance](#architecture--performance)
+- [Expected Data Store Layout](#expected-data-store-layout)
+- [Quickstart](#quickstart)
+  - [Local Installation (Linux / macOS / WSL2)](#local-installation-linux--macos--wsl2)
+  - [Windows 11 (PowerShell / Batch)](#windows-11-powershell--batch)
+  - [Docker & Docker Compose](#docker--docker-compose)
+- [Google Drive Setup (`--backend gdrive`)](#google-drive-setup---backend-gdrive)
+- [CLI Reference](#cli-reference)
+- [Configuration (Environment Variables)](#configuration-environment-variables)
+- [REST API Reference (`/api/v1`)](#rest-api-reference-apiv1)
+- [Web Explorer & Keyboard Shortcuts](#web-explorer--keyboard-shortcuts)
+- [Project Structure](#project-structure)
+- [Development, Testing & Benchmarks](#development-testing--benchmarks)
+- [Design Principles & Non-Goals](#design-principles--non-goals)
+- [License](#license)
+
+---
+
+## Key Features
+
+### AOT Incremental Compiler & Caching
+- **Hierarchical Fingerprinting (`RULE_TRUTH`):** Scans `(relpath, size_bytes, mtime_ns | md5Checksum, mimeType)` across `schema.json`, `index.json`, `graphs/*.jsonl`, `deltas/*.jsonl`, and `archive/*` without trusting `index.json` timestamps alone.
+- **Instant Cache Hits & Partial Rebuilds:** Clean cache hits boot in `< 20 ms` with zero JSONL reads or Drive downloads. When files change, only dirty graph slugs are re-parsed (`orjson`), re-folded, re-laid out, and re-audited (parallelized via `ProcessPoolExecutor` for `>= 4` dirty slugs).
+- **Atomic Staging & Swap:** Compiles into isolated staging files and promotes via `os.replace` under an `RLock`, while the read-only `CacheReader` tracks SQLite inode swaps seamlessly.
+- **Pre-Computed Server-Side Layouts:** Generates deterministic `(x, y)` coordinates for `force`, `hierarchical`, and `concentric` layouts via `igraph` (with a vectorized/chunked NumPy/SciPy fallback) so Cytoscape.js paints immediately with `layout: preset`.
+- **Zero-Re-Serialization Serving:** Emits compact per-layout slim topology skeletons (`~75–85%` smaller than raw JSONL) alongside pre-compressed `.br` (Brotli) and `.gz` (GZip) variants, served directly with RFC-compliant `ETag` / `304 Not Modified` caching.
+- **Embedded WAL + mmap SQLite & FTS5:** Provides `< 1 ms` O(1) lazy record hydration (`properties`, `metrics`, `quantifiers`, `source`, `_lineage`) and `< 1 ms` cross-graph full-text + faceted search via SQLite FTS5.
+
+### Full `knowledge-graphs/` Exploration
+- **Three-Tier Graph Navigation:**
+  1. **Level 0 Meta-Graph:** One hub node per discovered graph + inter-graph `xref` edges, KPIs, and index drift alerts.
+  2. **Global "Big Image" Overview (`#/overview`):** All graphs clustered in spatially separated bounding boxes connected by cross-graph `xref` bridges.
+  3. **Level 1 Domain Subgraph (`#/graph/<slug>`):** Instant preset layout with `Folded Live` vs. `Canonical Base` toggle, delta-diff highlighting, LOD semantic zoom, 1–2 hop ego extraction, shortest-path search, and on-demand dynamic `fCoSE` / `dagre` layouts.
+- **Deterministic Section 6 Delta Fold & Time-Travel Scrubber:** In-memory materialization of all 7 schema `v1.1.1` delta operations (`add_node`, `update_node`, `add_edge`, `supersede_edge`, `retract_edge`, `flag_conflict`, `resolve_conflict`) with `src < dst` symmetric canonicalization, deep-merged `properties`, set-unioned array fields, `delta_collision` detection, and interactive `0..N` SQLite-backed replay.
+- **Hygiene Audit, Schema Explorer & Archive Diffs:** Pre-computed Section 7 hygiene checks (canonical, folded, and repo-wide), interactive schema/visual-legend browser, and stem-grouped `archive/` browser with on-demand structural diffs against live graphs.
+
+### Read-Only Delta Draft Studio
+- Compose any of the 7 schema `v1.1.1` delta operations in the browser or validate local `.jsonl` files via CLI.
+- Enforces ID regexes, enums, confidence bounds (`[0.0, 1.0]`), character caps, and forbidden `::` aliases, with optional auto-canonicalization of symmetric edges.
+- Runs an in-memory dry-run fold directly against the cached SQLite graph state (zero storage reads, zero mutations) and exports a ready-to-upload `deltas/<slug>__<timestamp>__<actor>.jsonl` file.
+
+---
+
+## Architecture & Performance
+
+`knowgraph-app` separates **Ahead-of-Time (AOT) compilation** from **runtime serving** to eliminate cold-start JSONL parsing and single-threaded browser layout stalls:
+
+```mermaid
+flowchart LR
+    Store["knowledge-graphs/ (Read-Only)<br/>LocalFS or Google Drive API"] --> FP["Fingerprint & Diff<br/>(RULE_TRUTH)"]
+    FP -- "0 dirty slugs" --> Reader["CacheReader<br/>(Precompressed Bytes + mmap SQLite)"]
+    FP -- "k dirty slugs" --> Compiler["AOT Compiler<br/>orjson · Fold · igraph/SciPy · Audit"]
+    Compiler -- "Atomic os.replace" --> Cache[".knowgraph_cache/<br/>manifest · slim.json(.br/.gz) · store.sqlite"]
+    Cache --> Reader
+    Reader --> API["FastAPI /api/v1<br/>ETag/304 · FTS5 · Lazy Hydration"]
+    API --> UI["Cytoscape.js SPA<br/>Preset Layout · 150ms Hover Prefetch"]
+```
+
+### Compiled Cache Layout (`.knowgraph_cache/`)
+
+```text
+.knowgraph_cache/
+├── manifest.json                         # Compiler version, schema/index/archive & per-slug hashes
+├── meta_graph.json(.gz/.br)              # Level 0 Meta-Graph (hubs, xrefs, drift flags, preset coords)
+├── overview_supergraph.slim.json(.gz/.br)# Multi-graph clustered "Big Image" skeleton
+├── schema_compiled.json(.gz/.br)         # Parsed schema.json + dynamic Cytoscape style legend
+├── projections/
+│   ├── <slug>__folded.slim.json(.gz/.br)               # Folded live skeleton (force layout)
+│   ├── <slug>__folded__hierarchical.slim.json(.gz/.br) # Folded live skeleton (hierarchical)
+│   ├── <slug>__folded__concentric.slim.json(.gz/.br)   # Folded live skeleton (concentric)
+│   └── <slug>__canonical[__<layout>].slim.json(.gz/.br)# Canonical base skeletons
+└── store.sqlite                          # WAL + mmap SQLite (records, deltas, audits, archive_index, search_fts)
+```
+
+---
+
+## Expected Data Store Layout
+
+Point `--root` (or `--gdrive-folder-id`) at a schema `v1.1.1` `knowledge-graphs/` directory:
+
+```text
+knowledge-graphs/
+├── schema.json                           # Ontology, directionality matrix, char caps, fold rules
+├── index.json                            # Catalog summary (cross-checked for drift; never sole source of truth)
+├── graphs/
+│   └── <slug>.jsonl                      # Canonical base records (_meta, node, edge, conflict)
+├── deltas/
+│   └── <slug>__<YYYYMMDDTHHMMSSZ>__<actor>.jsonl  # Additive delta logs (_delta_meta + ops)
+└── archive/
+    └── <stem>__archived_<ts>.jsonl       # Historical snapshots (indexed without upfront download)
+```
+
+A self-contained sample dataset is bundled at [`tests/fixtures/sample_kg/`](tests/fixtures/sample_kg/) for immediate local exploration and testing.
+
+---
+
+## Quickstart
+
+### Prerequisites
+
+- **Python 3.12+**
+- **[`uv`](https://docs.astral.sh/uv/)** (recommended) or `pip`
+- *(Optional)* Docker with BuildKit for containerized deployment
+- *(Optional)* Google Cloud OAuth2 Desktop credentials for `--backend gdrive`
+
+### Local Installation (Linux / macOS / WSL2)
 
 ```bash
-cd knowgraph-app
+git clone https://github.com/sadatian/llm-knowgraph.git
+cd llm-knowgraph
+
+# Install core dependencies (add --extra gdrive for Google Drive API, --extra dev for tests/lint)
 uv sync --extra dev --extra gdrive
 
-# Local synced Drive folder (e.g. Google Drive for Desktop mounted in WSL2)
+# Try immediately with the bundled sample knowledge graph:
+uv run knowgraph serve --root ./tests/fixtures/sample_kg --watch
+
+# Or use the turnkey WSL2 / Linux launcher against a local folder (e.g., Google Drive for Desktop):
 ./scripts/run-wsl.sh --root "/mnt/g/My Drive/knowledge-graphs"
 
-# Direct Google Drive API (read-only)
-./scripts/run-wsl.sh --backend gdrive --gdrive-folder-id "1pGOousmGfANqp567b9-Jmko6dln2_jp8"
+# Or connect directly via the read-only Google Drive API:
+./scripts/run-wsl.sh --backend gdrive --gdrive-folder-id "<YOUR_GDRIVE_FOLDER_ID>"
 ```
 
-Open `http://127.0.0.1:8420`.
+Open **`http://127.0.0.1:8420`** in your browser (interactive OpenAPI docs at `http://127.0.0.1:8420/docs`).
 
-## Quickstart (Windows 11 PowerShell)
+### Windows 11 (PowerShell / Batch)
 
 ```powershell
-cd knowgraph-app
+# Launch against a local synced folder and open the browser automatically
 .\scripts\run-windows.ps1 -Root "G:\My Drive\knowledge-graphs" -OpenBrowser
 
-# Or direct Google Drive API:
-.\scripts\run-windows.ps1 -Backend gdrive -FolderId "1pGOousmGfANqp567b9-Jmko6dln2_jp8" -OpenBrowser
+# Or connect directly via Google Drive API
+.\scripts\run-windows.ps1 -Backend gdrive -FolderId "<YOUR_GDRIVE_FOLDER_ID>" -OpenBrowser
 ```
 
-Or double-click `scripts\run-windows.bat` to launch with default fixture data.
+Alternatively, double-click `scripts\run-windows.bat` to launch immediately with the bundled sample fixture.
 
-## Quickstart (Docker / BuildKit)
+### Docker & Docker Compose
 
 ```bash
 # Local folder mounted strictly read-only (:ro)
-KNOWGRAPH_ROOT="/mnt/g/My Drive/knowledge-graphs" docker compose up --build
+KNOWGRAPH_ROOT="/path/to/knowledge-graphs" docker compose up --build
 
-# Direct Google Drive API (place credentials.json & token.json in ./.secrets/)
-KNOWGRAPH_BACKEND=gdrive KNOWGRAPH_GDRIVE_FOLDER_ID="1pGOousmGfANqp567b9-Jmko6dln2_jp8" docker compose up --build
+# Direct Google Drive API:
+# 1. Place credentials.json in ./.secrets/ (mounted read-only at /secrets)
+# 2. The refreshed OAuth token is stored in the writable /cache volume (/cache/token.json)
+KNOWGRAPH_BACKEND=gdrive \
+KNOWGRAPH_GDRIVE_FOLDER_ID="<YOUR_GDRIVE_FOLDER_ID>" \
+docker compose up --build
 ```
 
 ---
 
-## Google Drive OAuth2 Setup (`--backend gdrive`)
+## Google Drive Setup (`--backend gdrive`)
 
-1. Open Google Cloud Console -> **APIs & Services** -> enable **Google Drive API**.
+The Google Drive backend uses minimal metadata-only `files.list` calls to fingerprint the folder tree, transferring zero file payloads on unchanged runs. It requests strictly **`https://www.googleapis.com/auth/drive.readonly`**.
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) -> **APIs & Services** -> enable **Google Drive API**.
 2. Go to **Credentials** -> **Create Credentials** -> **OAuth client ID** -> **Desktop app**.
-3. Download the JSON file as `credentials.json` inside `knowgraph-app/` (gitignored).
-4. Run the one-time login & verification helper:
+3. Download the JSON file and save it as `credentials.json` in the repository root (gitignored).
+4. Run the one-time interactive authentication and verification helper:
    ```bash
-   uv run python scripts/gdrive-auth-setup.py --folder-id "1pGOousmGfANqp567b9-Jmko6dln2_jp8"
-   # Or via CLI:
-   uv run knowgraph gdrive-auth --gdrive-folder-id "1pGOousmGfANqp567b9-Jmko6dln2_jp8"
+   uv run knowgraph gdrive-auth --gdrive-folder-id "<YOUR_GDRIVE_FOLDER_ID>"
+   # Or run the standalone helper script:
+   uv run python scripts/gdrive-auth-setup.py --folder-id "<YOUR_GDRIVE_FOLDER_ID>"
    ```
-   This saves `token.json` scoped strictly to `https://www.googleapis.com/auth/drive.readonly`.
+   This saves `token.json` scoped strictly to `drive.readonly`.
 
 ---
 
 ## CLI Reference
 
+All `build`, `serve`, and `audit` commands accept shared storage/compiler flags (`--root`, `--cache-dir`, `--backend`, `--gdrive-folder-id`, `--gdrive-folder-name`, `--credentials`, `--token`, `--layout-engine {auto,igraph,scipy}`, `--parallel-workers`) and inherit `KNOWGRAPH_*` environment variables for omitted flags.
+
 ```bash
+# Compile or incrementally update .knowgraph_cache/ (prints JSON telemetry)
 knowgraph build --root ./knowledge-graphs [--force]
-knowgraph serve --root ./knowledge-graphs --watch --port 8420
+
+# Start the FastAPI server and web explorer UI
+knowgraph serve --root ./knowledge-graphs --watch --host 127.0.0.1 --port 8420
+
+# Run Section 7 hygiene audit (--strict exits 1 if any fail-severity finding exists)
 knowgraph audit --root ./knowledge-graphs [--slug <slug>] [--mode folded|canonical] [--json] [--strict]
+
+# Validate a local delta .jsonl file against schema v1.1.1
 knowgraph validate-delta ./path/to/delta.jsonl
-knowgraph gdrive-auth --gdrive-folder-id <id>
+
+# Authenticate and verify read-only Google Drive access
+knowgraph gdrive-auth --gdrive-folder-id "<YOUR_GDRIVE_FOLDER_ID>"
 ```
 
 ---
 
-## Tests & Benchmarks
+## Configuration (Environment Variables)
+
+| Variable | Default | Description |
+|---|---|---|
+| `KNOWGRAPH_ROOT` | `./knowledge-graphs` | Path to local `knowledge-graphs/` directory |
+| `KNOWGRAPH_CACHE_DIR` | `.knowgraph_cache` | Directory for compiled AOT cache and `store.sqlite` |
+| `KNOWGRAPH_BACKEND` | `local` | Storage backend: `local` or `gdrive` |
+| `KNOWGRAPH_GDRIVE_FOLDER_ID` | *(unset)* | Google Drive folder ID for `knowledge-graphs/` |
+| `KNOWGRAPH_GDRIVE_FOLDER_NAME` | `knowledge-graphs` | Folder name fallback if folder ID is omitted |
+| `KNOWGRAPH_GDRIVE_CREDENTIALS` | `credentials.json` | Path to OAuth2 Desktop client secrets JSON |
+| `KNOWGRAPH_GDRIVE_TOKEN` | `token.json` | Path to saved OAuth2 token JSON (must be writable for refresh) |
+| `KNOWGRAPH_WATCH` | `false` | Enable `watchfiles` background incremental recompilation (`local` backend) |
+| `KNOWGRAPH_LAYOUT_ENGINE` | `auto` | Server-side layout engine: `auto`, `igraph`, or `scipy` |
+| `KNOWGRAPH_HOST` | `127.0.0.1` | Server bind address |
+| `KNOWGRAPH_PORT` | `8420` | Server port |
+
+---
+
+## REST API Reference (`/api/v1`)
+
+All endpoints are strictly read-only (`POST /reload` only refreshes `.knowgraph_cache/`; `POST /delta-studio/validate` runs in memory). Cache-backed endpoints emit `ETag` headers (`304 Not Modified` on match) and negotiate `Content-Encoding: br` / `gzip` from pre-compressed artifacts.
+
+| Method & Endpoint | Query / Body | Description |
+|---|---|---|
+| `GET /api/v1/health` | — | Cache status, build latency, backend info, schema version, discovered slugs |
+| `GET /api/v1/schema` | — | Compiled `schema.json` + dynamic Cytoscape visual style legend |
+| `GET /api/v1/meta` | — | Level 0 Meta-Graph (hubs, badges, `xref` edges, index drift, KPIs) |
+| `GET /api/v1/overview` | — | Pre-compiled multi-graph "Big Image" supergraph with clustered preset coords |
+| `GET /api/v1/graphs/{slug}/skeleton` | `mode`, `layout` | Slim topology skeleton + preset `(x, y)` for `force` / `hierarchical` / `concentric` |
+| `GET /api/v1/graphs/{slug}/records` | `mode`, `record_type`, filters, `sort_by`, `offset`, `limit` | Paginated, sortable, filterable records for Table Explorer & Conflicts |
+| `GET /api/v1/graphs/{slug}/records/{record_id}` | `mode` | O(1) SQLite lazy hydration of full record metadata, properties, metrics & `_lineage` |
+| `GET /api/v1/graphs/{slug}/replay` | `up_to_delta` | On-demand historical graph state folded through delta `1..k` |
+| `GET /api/v1/graphs/{slug}/ego/{node_id}` | `hops=1\|2`, `mode` | Fast 1–2 hop ego neighborhood extraction |
+| `GET /api/v1/graphs/{slug}/path` | `src`, `dst`, `mode` | Shortest path between two nodes in the active graph |
+| `GET /api/v1/graphs/{slug}/deltas` | — | Ordered `_delta_meta` headers and op logs with fold outcomes |
+| `GET /api/v1/graphs/{slug}/raw` | `file`, `line_start`, `line_end` | On-demand raw JSONL line viewer for exact provenance inspection |
+| `GET /api/v1/audit` | `slug` (optional), `mode` | Pre-computed Section 7 hygiene audit report with click-to-focus IDs |
+| `GET /api/v1/search` | `q`, `graph`, `record_type`, `node_type`, `status`, `polarity`, `evidence_tier`, `min_confidence`, `limit` | Sub-millisecond cross-graph SQLite FTS5 + faceted search |
+| `GET /api/v1/archive` | — | Stem-grouped archive inventory (zero raw file reads) |
+| `GET /api/v1/archive/{filename}` | `diff_with_live=true` | Lazy-loaded archive snapshot + structural diff against live graph |
+| `POST /api/v1/reload` | `force=false` | Triggers incremental fingerprint check & recompile (`force=true` full rebuild) |
+| `POST /api/v1/delta-studio/validate` | `DeltaDraftRequest` JSON | Validates draft ops, dry-run folds in memory, and compiles downloadable JSONL |
+
+---
+
+## Web Explorer & Keyboard Shortcuts
+
+The single-page UI (`src/knowgraph_app/static/`) uses plain ES modules and pinned CDN bundles (`Cytoscape.js 3.30.2`, `cytoscape-fcose`, `cytoscape-dagre`) with **zero Node/npm build pipeline**.
+
+- **Views:** `Meta-Graph` · `Big Image` · `Subgraph` · `Table` · `Deltas` · `Audit` · `Schema` · `Archive` · `Delta Studio`
+- **UX Optimizations:** `150 ms` hover-intent prefetch with client-side LRU cache, LOD label culling on zoom, URL hash deep-linking (`#/graph/<slug>?node=<id>`), and live cache telemetry pill in the top bar.
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+K` / `Cmd+K` | Open global cross-graph FTS5 search modal |
+| `1` | Highlight 1-hop ego neighborhood around selected node |
+| `2` | Highlight 2-hop ego neighborhood around selected node |
+| `Esc` | Close search modal / clear active highlights |
+
+---
+
+## Project Structure
+
+```text
+llm-knowgraph/
+├── pyproject.toml                  # Hatchling/uv package config & CLI entrypoint (`knowgraph`)
+├── Dockerfile                      # Multi-stage Python 3.12 + uv container with healthcheck
+├── docker-compose.yml              # Read-only mount + persistent cache volume setup
+├── implementation-plan-v2.md       # Detailed v2.0 architecture & verification spec
+├── scripts/
+│   ├── run-wsl.sh                  # Turnkey WSL2 / Linux launcher
+│   ├── run-windows.ps1             # Turnkey Windows 11 PowerShell launcher
+│   ├── run-windows.bat             # Double-click Windows launcher
+│   └── gdrive-auth-setup.py        # Interactive Google Drive OAuth2 setup & check
+├── src/knowgraph_app/
+│   ├── cli.py                      # `knowgraph` CLI subcommands
+│   ├── config.py                   # AppConfig & KNOWGRAPH_* env loader
+│   ├── models.py                   # Schema v1.1.1 Pydantic v2 models & regexes
+│   ├── storage/                    # LocalFSBackend (os.scandir) & GDriveBackend (drive.readonly)
+│   ├── compiler/                   # Fingerprint, orjson loader, Section 6 fold, layout, projection, audit, SQLite, builder
+│   ├── engine/                     # CacheReader, analytics (ego/path/replay/archive diff), Delta Studio, watchfiles
+│   ├── api/                        # FastAPI app factory & /api/v1 routes
+│   └── static/                     # Vanilla ES module Cytoscape.js frontend
+└── tests/
+    ├── fixtures/sample_kg/         # Bundled v1.1.1 sample knowledge-graphs/ store
+    ├── test_compiler_cache.py      # Fingerprinting, zero-read cache hits, incremental rebuilds, atomic swap, GDrive mock
+    ├── test_fold.py                # All 7 delta ops, deep-merge, set-union, collisions, SQLite replay
+    ├── test_layout_projection.py   # Preset coordinates, compact slim projections, large-graph chunking
+    ├── test_audit.py               # Section 7 hygiene checks, enum validation, provenance lines
+    ├── test_delta_studio.py        # Draft validation, dry-run fold, zero-write guarantee
+    ├── test_api.py                 # REST contracts, precompression, ETag/304, CLI env defaults
+    └── test_benchmarks.py          # pytest-benchmark latency regression guards
+```
+
+---
+
+## Development, Testing & Benchmarks
 
 ```bash
-# Full unit, fold, audit, API, and Delta Draft Studio test suite
+# Run the full test suite (excluding benchmarks)
 uv run pytest -m "not benchmark" -v
 
-# Latency regression benchmarks
+# Run latency regression benchmarks
 uv run pytest tests/test_benchmarks.py --benchmark-only
+
+# Lint & check formatting with Ruff
+uv run ruff check src tests
 ```
+
+---
+
+## Design Principles & Non-Goals
+
+- **Strictly Read-Only Data Store:** No endpoint, CLI command, or UI action ever writes to `knowledge-graphs/`. All generated artifacts stay inside `.knowgraph_cache/` or are downloaded by the user from Delta Draft Studio.
+- **No External Database Daemon:** Embedded WAL SQLite + pre-serialized slim JSON delivers sub-millisecond reads without operating Neo4j or Postgres.
+- **No Frontend Build Toolchain:** Vanilla ES modules + pinned CDN bundles keep `uv run knowgraph serve` a single-command Python workflow.
+
+---
+
+## License
+
+MIT — see [`pyproject.toml`](pyproject.toml).
