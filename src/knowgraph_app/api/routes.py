@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -82,6 +83,22 @@ def _enforce_csrf_if_authenticated(request: Request) -> None:
             raise HTTPException(status_code=403, detail="Invalid or missing CSRF token")
 
 
+def _etag_matches(if_none_match: str | None, etag: str | None) -> bool:
+    """RFC 9110 weak-comparison check supporting comma-separated lists, W/ prefix, and *."""
+    if not if_none_match or not etag:
+        return False
+    norm_target = etag[2:] if etag.startswith("W/") else etag
+    for raw_tag in if_none_match.split(","):
+        tag = raw_tag.strip()
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:]
+        if tag == norm_target:
+            return True
+    return False
+
+
 def _cache_headers(
     *,
     is_private: bool,
@@ -105,6 +122,13 @@ def _cache_headers(
     return headers
 
 
+def _not_modified(etag: str, *, is_private: bool = False, vary_encoding: bool = False) -> Response:
+    return Response(
+        status_code=304,
+        headers=_cache_headers(is_private=is_private, vary_encoding=vary_encoding, etag=etag),
+    )
+
+
 def _json_bytes_response(
     request: Request,
     payload: bytes,
@@ -113,11 +137,8 @@ def _json_bytes_response(
     content_encoding: str | None = None,
     is_private: bool = False,
 ) -> Response:
-    if etag and request.headers.get("if-none-match") == etag:
-        return Response(
-            status_code=304,
-            headers=_cache_headers(is_private=is_private, vary_encoding=True, etag=etag),
-        )
+    if etag and _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag, is_private=is_private, vary_encoding=True)
     headers = _cache_headers(
         is_private=is_private,
         vary_encoding=True,
@@ -134,11 +155,8 @@ def _json_obj_response(
     etag: str | None = None,
     is_private: bool = False,
 ) -> Response:
-    if etag and request.headers.get("if-none-match") == etag:
-        return Response(
-            status_code=304,
-            headers=_cache_headers(is_private=is_private, etag=etag),
-        )
+    if etag and _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag, is_private=is_private)
     headers = _cache_headers(is_private=is_private, etag=etag)
     return Response(content=dumps_bytes(obj), media_type="application/json", headers=headers)
 
@@ -151,6 +169,7 @@ def get_health(request: Request) -> Response:
             "status": "auth_required",
             "version": __version__,
             "read_only": True,
+            "ready": bool(getattr(request.app.state, "ready", True)),
             "backend": {"backend": "gdrive", "read_only": True, "selected": False},
             "schema_version": "1.1.1",
             "compiler_version": __version__,
@@ -166,13 +185,20 @@ def get_health(request: Request) -> Response:
 
     reader = ctx.reader
     storage = ctx.storage
+    cfg = request.app.state.config
     last_report = ctx.last_build_report
     manifest = reader.get_manifest()
+    backend_info = dict(storage.describe())
+    if getattr(cfg, "hide_paths", False):
+        backend_info.pop("root", None)
+        if backend_info.get("folder_id"):
+            backend_info["folder_id"] = "<redacted>"
     payload = {
         "status": "ok",
         "version": __version__,
         "read_only": True,
-        "backend": storage.describe(),
+        "ready": bool(getattr(request.app.state, "ready", True) or manifest),
+        "backend": backend_info,
         "schema_version": manifest.get("schema_version", "1.1.1"),
         "compiler_version": manifest.get("compiler_version", __version__),
         "slug_count": len(manifest.get("slug_hashes") or {}),
@@ -292,6 +318,16 @@ def list_graph_records(
     ctx = _resolve_context(request)
     assert ctx is not None
     reader = ctx.reader
+    etag = reader.get_etag(
+        slug,
+        suffix=(
+            f"recs:{mode}:{record_type}:{node_type}:{edge_rel}:{status}:{polarity}:"
+            f"{evidence_tier}:{delta_state}:{min_confidence}:{q}:{sort_by}:{sort_dir}:{offset}:{limit}"
+        ),
+        tenant_salt=ctx.tenant_key,
+    )
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag, is_private=ctx.is_private)
     res = reader.list_records(
         slug,
         mode=mode,
@@ -309,7 +345,7 @@ def list_graph_records(
         offset=offset,
         limit=limit,
     )
-    return _json_obj_response(request, res, is_private=ctx.is_private)
+    return _json_obj_response(request, res, etag=etag, is_private=ctx.is_private)
 
 
 @router.get("/graphs/{slug}/records/{record_id:path}")
@@ -323,10 +359,12 @@ def get_graph_record(
     ctx = _resolve_context(request)
     assert ctx is not None
     reader = ctx.reader
+    etag = reader.get_etag(slug, suffix=f"rec:{mode}:{record_id}", tenant_salt=ctx.tenant_key)
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag, is_private=ctx.is_private)
     rec = reader.get_record(slug, record_id, mode=mode)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Record '{record_id}' not found in '{slug}'")
-    etag = reader.get_etag(slug, suffix=f"rec:{mode}:{record_id}", tenant_salt=ctx.tenant_key)
     return _json_obj_response(request, rec, etag=etag, is_private=ctx.is_private)
 
 
@@ -341,10 +379,20 @@ def replay_graph(
     assert ctx is not None
     storage = ctx.storage
     reader = ctx.reader
+    cfg = request.app.state.config
+    etag = reader.get_etag(slug, suffix=f"replay:{up_to_delta}", tenant_salt=ctx.tenant_key)
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag, is_private=ctx.is_private)
     if reader.get_skeleton_bytes(slug, mode="folded") is None:
         raise HTTPException(status_code=404, detail=f"Graph '{slug}' not found")
-    proj = replay_graph_up_to(storage, reader, slug, up_to_delta=up_to_delta)
-    return _json_obj_response(request, proj, is_private=ctx.is_private)
+    proj = replay_graph_up_to(
+        storage,
+        reader,
+        slug,
+        up_to_delta=up_to_delta,
+        layout_engine=getattr(cfg, "layout_engine", "auto"),
+    )
+    return _json_obj_response(request, proj, etag=etag, is_private=ctx.is_private)
 
 
 @router.get("/graphs/{slug}/ego/{node_id:path}")
@@ -359,11 +407,19 @@ def get_graph_ego(
     ctx = _resolve_context(request)
     assert ctx is not None
     reader = ctx.reader
+    etag = reader.get_etag(slug, suffix=f"ego:{mode}:{hops}:{node_id}", tenant_salt=ctx.tenant_key)
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag, is_private=ctx.is_private)
     raw = reader.get_skeleton_bytes(slug, mode=mode)
     if raw is None:
         raise HTTPException(status_code=404, detail=f"Graph '{slug}' not found")
     skel = loads(raw)
-    return _json_obj_response(request, extract_ego(skel, node_id, hops=hops), is_private=ctx.is_private)
+    return _json_obj_response(
+        request,
+        extract_ego(skel, node_id, hops=hops),
+        etag=etag,
+        is_private=ctx.is_private,
+    )
 
 
 @router.get("/graphs/{slug}/path")
@@ -378,11 +434,19 @@ def get_shortest_path(
     ctx = _resolve_context(request)
     assert ctx is not None
     reader = ctx.reader
+    etag = reader.get_etag(slug, suffix=f"path:{mode}:{src}:{dst}", tenant_salt=ctx.tenant_key)
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag, is_private=ctx.is_private)
     raw = reader.get_skeleton_bytes(slug, mode=mode)
     if raw is None:
         raise HTTPException(status_code=404, detail=f"Graph '{slug}' not found")
     skel = loads(raw)
-    return _json_obj_response(request, find_shortest_path(skel, src, dst), is_private=ctx.is_private)
+    return _json_obj_response(
+        request,
+        find_shortest_path(skel, src, dst),
+        etag=etag,
+        is_private=ctx.is_private,
+    )
 
 
 @router.get("/graphs/{slug}/deltas")
@@ -391,10 +455,13 @@ def get_graph_deltas(request: Request, slug: str) -> Response:
     ctx = _resolve_context(request)
     assert ctx is not None
     reader = ctx.reader
+    etag = reader.get_etag(slug, suffix="deltas", tenant_salt=ctx.tenant_key)
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag, is_private=ctx.is_private)
     return _json_obj_response(
         request,
         {"graph_id": slug, "deltas": reader.get_deltas(slug)},
-        etag=reader.get_etag(slug, suffix="deltas", tenant_salt=ctx.tenant_key),
+        etag=etag,
         is_private=ctx.is_private,
     )
 
@@ -411,6 +478,7 @@ def get_graph_raw(
     ctx = _resolve_context(request)
     assert ctx is not None
     storage = ctx.storage
+    reader = ctx.reader
 
     raw_file = file.strip()
     if ".." in raw_file or "\\" in raw_file or raw_file.startswith("/"):
@@ -421,7 +489,7 @@ def get_graph_raw(
     elif raw_file in {"schema.json", "index.json"}:
         relpath = raw_file
     elif raw_file.startswith("deltas/"):
-        delta_name = raw_file[len("deltas/"):]
+        delta_name = raw_file[len("deltas/") :]
         if "/" in delta_name or not delta_name.startswith(f"{slug}__") or not delta_name.endswith(".jsonl"):
             raise HTTPException(status_code=400, detail="Invalid delta file for requested graph slug")
         relpath = raw_file
@@ -430,20 +498,30 @@ def get_graph_raw(
     else:
         raise HTTPException(status_code=400, detail="Requested raw file is not associated with this graph slug")
 
+    etag = reader.get_etag(
+        slug,
+        suffix=f"raw:{relpath}:{line_start}:{line_end}",
+        tenant_salt=ctx.tenant_key,
+    )
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag, is_private=ctx.is_private)
+
     try:
         sliced, total = storage.read_lines(relpath, line_start=line_start, line_end=line_end)
     except StorageError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    clamped_end = total if line_end is None else min(total, max(line_start, line_end))
     return _json_obj_response(
         request,
         {
             "relpath": relpath,
             "total_lines": total,
             "line_start": line_start,
-            "line_end": line_end or total,
+            "line_end": clamped_end,
             "lines": [{"line": ln, "text": txt} for ln, txt in sliced],
         },
+        etag=etag,
         is_private=ctx.is_private,
     )
 
@@ -459,8 +537,10 @@ def get_audit(
     ctx = _resolve_context(request)
     assert ctx is not None
     reader = ctx.reader
-    data = reader.get_audit(slug=slug, mode=mode)
     etag = reader.get_etag(slug, suffix=f"audit:{mode}", tenant_salt=ctx.tenant_key)
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag, is_private=ctx.is_private)
+    data = reader.get_audit(slug=slug, mode=mode)
     return _json_obj_response(request, data, etag=etag, is_private=ctx.is_private)
 
 
@@ -480,6 +560,16 @@ def search_records(
     ctx = _resolve_context(request)
     assert ctx is not None
     reader = ctx.reader
+    etag = reader.get_etag(
+        graph,
+        suffix=(
+            f"search:{q}:{graph}:{record_type}:{node_type}:{status}:"
+            f"{polarity}:{evidence_tier}:{min_confidence}:{limit}"
+        ),
+        tenant_salt=ctx.tenant_key,
+    )
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag, is_private=ctx.is_private)
     hits = reader.search_fts(
         q,
         graph=graph,
@@ -494,6 +584,7 @@ def search_records(
     return _json_obj_response(
         request,
         {"q": q, "count": len(hits), "hits": hits},
+        etag=etag,
         is_private=ctx.is_private,
     )
 
@@ -503,6 +594,9 @@ def list_archive(request: Request) -> Response:
     ctx = _resolve_context(request)
     assert ctx is not None
     reader = ctx.reader
+    etag = reader.get_etag(suffix="archive", tenant_salt=ctx.tenant_key)
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag, is_private=ctx.is_private)
     items = reader.list_archive()
     grouped: dict[str, list[dict[str, Any]]] = {}
     for item in items:
@@ -510,7 +604,7 @@ def list_archive(request: Request) -> Response:
     return _json_obj_response(
         request,
         {"total": len(items), "items": items, "grouped": grouped},
-        etag=reader.get_etag(suffix="archive", tenant_salt=ctx.tenant_key),
+        etag=etag,
         is_private=ctx.is_private,
     )
 
@@ -527,11 +621,17 @@ def get_archive_file(
     assert ctx is not None
     storage = ctx.storage
     reader = ctx.reader
+    etag = reader.get_etag(
+        suffix=f"archive:{filename}:{diff_with_live}",
+        tenant_salt=ctx.tenant_key,
+    )
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag, is_private=ctx.is_private)
     try:
         res = compute_archive_diff(storage, reader, filename, diff_with_live=diff_with_live)
     except StorageError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return _json_obj_response(request, res, is_private=ctx.is_private)
+    return _json_obj_response(request, res, etag=etag, is_private=ctx.is_private)
 
 
 @router.post("/reload")
@@ -540,16 +640,26 @@ def post_reload(
     force: bool = Query(False),
 ) -> Response:
     _enforce_csrf_if_authenticated(request)
+    cfg = request.app.state.config
+    expected_token = getattr(cfg, "reload_token", None)
+    if expected_token:
+        auth_header = request.headers.get("authorization", "")
+        bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+        provided = bearer or request.headers.get("x-knowgraph-reload-token", "")
+        if not provided or not hmac.compare_digest(provided, expected_token):
+            raise HTTPException(status_code=401, detail="Invalid or missing reload token")
+
     ctx = _resolve_context(request)
     assert ctx is not None
     builder = ctx.builder
     reader = ctx.reader
     with builder._build_lock:
         report = builder.build(force=force)
-        reader.close_thread_conn()
+        reader.close_all_conns()
         ctx.last_build_report = report
         if not ctx.is_private:
             request.app.state.last_build_report = report
+        request.app.state.ready = True
     return _json_obj_response(
         request,
         {

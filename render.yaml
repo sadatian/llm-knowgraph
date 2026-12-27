@@ -1,0 +1,37 @@
+# Render Free Tier Blueprint ($0/month) for knowgraph-app v2.0
+# Docs: https://render.com/docs/blueprint-spec
+# Note: Free Tier has no persistent disk; AOT cache compiles into fast ephemeral /tmp/knowgraph_cache
+# with KNOWGRAPH_LAZY_BUILD=true so /healthz passes immediately on spin-up.
+services:
+  - type: web
+    name: knowgraph-app
+    plan: free
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: KNOWGRAPH_ENV
+        value: production
+      - key: KNOWGRAPH_BACKEND
+        value: gdrive
+      - key: KNOWGRAPH_CACHE_DIR
+        value: /tmp/knowgraph_cache
+      - key: KNOWGRAPH_LAZY_BUILD
+        value: "true"
+      - key: KNOWGRAPH_LAYOUT_ENGINE
+        value: igraph
+      - key: KNOWGRAPH_PARALLEL_WORKERS
+        value: "1"
+      - key: KNOWGRAPH_PRECOMPRESS_GZIP
+        value: "true"
+      - key: KNOWGRAPH_HIDE_PATHS
+        value: "true"
+      - key: MALLOC_ARENA_MAX
+        value: "2"
+      - key: KNOWGRAPH_GDRIVE_FOLDER_ID
+        sync: false
+      - key: KNOWGRAPH_GDRIVE_TOKEN_JSON
+        sync: false
+      - key: KNOWGRAPH_RELOAD_TOKEN
+        generateValue: true

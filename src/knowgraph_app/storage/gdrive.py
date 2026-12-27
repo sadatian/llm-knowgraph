@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import re
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +19,8 @@ from typing import Any
 
 from knowgraph_app._json import loads
 from knowgraph_app.storage.base import FileStat, StorageError
+
+logger = logging.getLogger("knowgraph_app.gdrive")
 
 READONLY_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -305,8 +311,8 @@ def inspect_drive_folder(
 class GDriveBackend:
     """Strictly read-only Google Drive backend using drive.readonly scope.
 
-    Uses minimal metadata-only `files.list` calls over the knowledge-graphs folder
-    tree so unchanged runs transfer zero file payloads.
+    Supports both local OAuth2 desktop flows and headless cloud authentication
+    (inline token JSON, service account JSON/file, or Application Default Credentials).
     """
 
     backend_name: str = "gdrive"
@@ -318,6 +324,9 @@ class GDriveBackend:
         folder_name: str = "knowledge-graphs",
         credentials_path: Path | str = Path("credentials.json"),
         token_path: Path | str = Path("token.json"),
+        token_json: str | None = None,
+        service_account: str | None = None,
+        headless: bool = False,
         service: Any | None = None,
         access_token_provider: Callable[[], str] | None = None,
         http_get: Callable[[str, str], bytes] | None = None,
@@ -326,11 +335,101 @@ class GDriveBackend:
         self.folder_name = folder_name
         self.credentials_path = Path(credentials_path).expanduser()
         self.token_path = Path(token_path).expanduser()
+        self.token_json = token_json
+        self.service_account = service_account
+        self.headless = headless
         self._service = service
         self._access_token_provider = access_token_provider
         self._http_get = http_get
+        self._creds: Any | None = None
+        self._creds_lock = threading.Lock()
+        self._local = threading.local()
         self._relpath_to_file_id: dict[str, str] = {}
         self._relpath_to_mime: dict[str, str] = {}
+
+    def _resolve_credentials(self) -> Any:
+        try:
+            import google.auth
+            from google.auth.transport.requests import Request
+            from google.oauth2 import service_account as sa_mod
+            from google.oauth2.credentials import Credentials
+            from google_auth_oauthlib.flow import InstalledAppFlow
+        except ImportError as exc:
+            raise StorageError(
+                "Google Drive extra not installed. Run: uv sync --extra gdrive"
+            ) from exc
+
+        # 1. Inline OAuth token JSON (Secret Manager / env var)
+        if self.token_json:
+            try:
+                info = json.loads(self.token_json)
+            except ValueError as exc:
+                raise StorageError("Invalid JSON in KNOWGRAPH_GDRIVE_TOKEN_JSON") from exc
+            creds = Credentials.from_authorized_user_info(info, READONLY_SCOPES)
+            if not creds.valid and creds.expired and creds.refresh_token:
+                creds.refresh(Request())
+            return creds
+
+        # 2. Service account (inline JSON string or file path)
+        if self.service_account:
+            sa_raw = self.service_account.strip()
+            if sa_raw.startswith("{"):
+                try:
+                    info = json.loads(sa_raw)
+                except ValueError as exc:
+                    raise StorageError("Invalid JSON in KNOWGRAPH_GDRIVE_SERVICE_ACCOUNT") from exc
+                return sa_mod.Credentials.from_service_account_info(info, scopes=READONLY_SCOPES)
+            sa_path = Path(sa_raw).expanduser()
+            if not sa_path.is_file():
+                raise StorageError(f"Service account file not found: {sa_path}")
+            return sa_mod.Credentials.from_service_account_file(str(sa_path), scopes=READONLY_SCOPES)
+
+        # 3. Local OAuth token file (with safe read-only secret mount refresh)
+        creds = None
+        if self.token_path.exists():
+            creds = Credentials.from_authorized_user_file(str(self.token_path), READONLY_SCOPES)
+            if not creds.valid and creds.expired and creds.refresh_token:
+                creds.refresh(Request())
+                try:
+                    self.token_path.parent.mkdir(parents=True, exist_ok=True)
+                    self.token_path.write_text(creds.to_json(), encoding="utf-8")
+                    os.chmod(self.token_path, 0o600)
+                except OSError as exc:
+                    logger.warning("Could not persist refreshed Drive token to %s: %s", self.token_path, exc)
+            if creds.valid:
+                return creds
+
+        # 4. Application Default Credentials (Cloud Run / GKE Workload Identity / GCE)
+        if self.headless or not self.credentials_path.exists():
+            try:
+                adc_creds, _ = google.auth.default(scopes=READONLY_SCOPES)
+                if adc_creds is not None:
+                    return adc_creds
+            except Exception as adc_exc:
+                if self.headless:
+                    raise StorageError(
+                        "Headless Google Drive auth failed: provide KNOWGRAPH_GDRIVE_TOKEN_JSON, "
+                        "KNOWGRAPH_GDRIVE_SERVICE_ACCOUNT, a mounted token.json, or Cloud ADC."
+                    ) from adc_exc
+
+        # 5. Interactive desktop OAuth flow (local dev only)
+        if not self.credentials_path.exists():
+            raise StorageError(
+                f"OAuth credentials file not found: {self.credentials_path}. "
+                "Run `knowgraph gdrive-auth`, sign in via the GUI, or set "
+                "KNOWGRAPH_GDRIVE_TOKEN_JSON / KNOWGRAPH_GDRIVE_SERVICE_ACCOUNT."
+            )
+        flow = InstalledAppFlow.from_client_secrets_file(
+            str(self.credentials_path), READONLY_SCOPES
+        )
+        creds = flow.run_local_server(port=0)
+        try:
+            self.token_path.parent.mkdir(parents=True, exist_ok=True)
+            self.token_path.write_text(creds.to_json(), encoding="utf-8")
+            os.chmod(self.token_path, 0o600)
+        except OSError as exc:
+            logger.warning("Could not persist Drive token to %s: %s", self.token_path, exc)
+        return creds
 
     def _get_service(self) -> Any:
         if self._service is not None:
@@ -338,43 +437,23 @@ class GDriveBackend:
         if self._access_token_provider is not None:
             self._service = _RestDriveService(self._access_token_provider, http_get=self._http_get)
             return self._service
+        svc = getattr(self._local, "service", None)
+        if svc is not None:
+            return svc
         try:
-            from google.auth.transport.requests import Request
-            from google.oauth2.credentials import Credentials
-            from google_auth_oauthlib.flow import InstalledAppFlow
             from googleapiclient.discovery import build
         except ImportError as exc:
             raise StorageError(
                 "Google Drive extra not installed. Run: uv sync --extra gdrive"
             ) from exc
-
-        creds = None
-        if self.token_path.exists():
-            creds = Credentials.from_authorized_user_file(str(self.token_path), READONLY_SCOPES)
-        if not creds or not creds.valid:
-            if creds and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
-            else:
-                if not self.credentials_path.exists():
-                    raise StorageError(
-                        f"OAuth credentials file not found: {self.credentials_path}. "
-                        "Run `knowgraph gdrive-auth` or sign in via the GUI."
-                    )
-                flow = InstalledAppFlow.from_client_secrets_file(
-                    str(self.credentials_path), READONLY_SCOPES
-                )
-                creds = flow.run_local_server(port=0)
-            self.token_path.parent.mkdir(parents=True, exist_ok=True)
-            self.token_path.write_text(creds.to_json(), encoding="utf-8")
-            try:
-                import os
-
-                os.chmod(self.token_path, 0o600)
-            except OSError:
-                pass
-
-        self._service = build("drive", "v3", credentials=creds, cache_discovery=False)
-        return self._service
+        with self._creds_lock:
+            if self._creds is None:
+                self._creds = self._resolve_credentials()
+            creds = self._creds
+        # googleapiclient httplib2 transport is not thread-safe; build one client per worker thread
+        svc = build("drive", "v3", credentials=creds, cache_discovery=False)
+        self._local.service = svc
+        return svc
 
     def _resolve_root_folder_id(self, service: Any) -> str:
         if self.folder_id:
@@ -464,14 +543,14 @@ class GDriveBackend:
             if prev is None or (item.get("modifiedTime") or "") > (prev.get("modifiedTime") or ""):
                 best_by_relpath[rel] = item
 
-        self._relpath_to_file_id.clear()
-        self._relpath_to_mime.clear()
+        new_file_ids: dict[str, str] = {}
+        new_mimes: dict[str, str] = {}
         stats: list[FileStat] = []
         for rel, item in sorted(best_by_relpath.items()):
             fid = validate_drive_id(str(item["id"]))
             mime = item.get("mimeType", "application/octet-stream")
-            self._relpath_to_file_id[rel] = fid
-            self._relpath_to_mime[rel] = mime
+            new_file_ids[rel] = fid
+            new_mimes[rel] = mime
             stats.append(
                 FileStat(
                     relpath=rel,
@@ -483,6 +562,8 @@ class GDriveBackend:
                     duplicate_count=counts[rel],
                 )
             )
+        self._relpath_to_file_id = new_file_ids
+        self._relpath_to_mime = new_mimes
         return stats
 
     def read_bytes(self, relpath: str) -> bytes:

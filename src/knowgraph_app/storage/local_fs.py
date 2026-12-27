@@ -47,6 +47,15 @@ class LocalFSBackend:
             raise StorageError(f"Resolved path escapes root: {relpath}") from exc
         return candidate
 
+    def _entry_within_root(self, entry: os.DirEntry[str]) -> bool:
+        if not entry.is_symlink():
+            return True
+        try:
+            Path(entry.path).resolve().relative_to(self.root)
+            return True
+        except (OSError, ValueError):
+            return False
+
     def list_files(self) -> list[FileStat]:
         stats: list[FileStat] = []
         # Scan root-level files (schema.json, index.json, etc.)
@@ -54,6 +63,8 @@ class LocalFSBackend:
             with os.scandir(self.root) as entries:
                 for entry in entries:
                     if entry.name.startswith("."):
+                        continue
+                    if not self._entry_within_root(entry):
                         continue
                     if entry.is_file(follow_symlinks=True):
                         st = entry.stat(follow_symlinks=True)
@@ -77,6 +88,8 @@ class LocalFSBackend:
                 with os.scandir(sub_path) as entries:
                     for entry in entries:
                         if entry.name.startswith("."):
+                            continue
+                        if not self._entry_within_root(entry):
                             continue
                         if entry.is_file(follow_symlinks=True):
                             st = entry.stat(follow_symlinks=True)

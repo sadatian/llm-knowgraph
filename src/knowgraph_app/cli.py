@@ -30,7 +30,7 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
 
 
 def _config_from_args(args: argparse.Namespace) -> AppConfig:
-    """Build AppConfig inheriting KNOWGRAPH_* environment defaults for omitted CLI flags."""
+    """Build AppConfig inheriting KNOWGRAPH_* and cloud env defaults for omitted CLI flags."""
     env_cfg = AppConfig.from_env()
     return AppConfig(
         root=args.root if args.root is not None else env_cfg.root,
@@ -44,13 +44,23 @@ def _config_from_args(args: argparse.Namespace) -> AppConfig:
         ),
         gdrive_credentials=args.credentials if args.credentials is not None else env_cfg.gdrive_credentials,
         gdrive_token=args.token if args.token is not None else env_cfg.gdrive_token,
+        gdrive_token_json=env_cfg.gdrive_token_json,
+        gdrive_service_account=env_cfg.gdrive_service_account,
+        headless=env_cfg.headless,
         layout_engine=args.layout_engine if args.layout_engine is not None else env_cfg.layout_engine,
         parallel_workers=(
             args.parallel_workers if args.parallel_workers is not None else env_cfg.parallel_workers
         ),
         watch=bool(getattr(args, "watch", False) or env_cfg.watch),
+        watch_interval_ms=env_cfg.watch_interval_ms,
         host=getattr(args, "host", None) or env_cfg.host,
         port=getattr(args, "port", None) or env_cfg.port,
+        log_level=getattr(args, "log_level", None) or env_cfg.log_level,
+        precompress_gzip=env_cfg.precompress_gzip,
+        cors_origins=env_cfg.cors_origins,
+        reload_token=env_cfg.reload_token,
+        hide_paths=env_cfg.hide_paths,
+        lazy_build=env_cfg.lazy_build,
     )
 
 
@@ -62,6 +72,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
         cfg.resolved_cache_dir(),
         layout_engine=cfg.layout_engine,
         parallel_workers=cfg.parallel_workers,
+        precompress_gzip=cfg.precompress_gzip,
     )
     report = builder.build(force=args.force)
     print(
@@ -88,14 +99,25 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     cfg = _config_from_args(args)
     app = create_app(cfg, auto_build=True)
     report = app.state.last_build_report
-    status_label = "CACHE HIT" if (report and report.cache_hit) else "COMPILED"
+    status_label = (
+        "LAZY BUILD"
+        if cfg.lazy_build and report is None
+        else ("CACHE HIT" if (report and report.cache_hit) else "COMPILED")
+    )
     ms = report.elapsed_ms if report else 0.0
     print(
         f"[knowgraph-app v{__version__}] {status_label} in {ms:.2f} ms "
         f"| backend={cfg.backend} | http://{cfg.host}:{cfg.port}",
         flush=True,
     )
-    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level=args.log_level)
+    uvicorn.run(
+        app,
+        host=cfg.host,
+        port=cfg.port,
+        log_level=cfg.log_level,
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+    )
     return 0
 
 
@@ -107,6 +129,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         cfg.resolved_cache_dir(),
         layout_engine=cfg.layout_engine,
         parallel_workers=cfg.parallel_workers,
+        precompress_gzip=cfg.precompress_gzip,
     )
     builder.build(force=False)
     reader = CacheReader(cfg.resolved_cache_dir())

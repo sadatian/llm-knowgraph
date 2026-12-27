@@ -29,6 +29,7 @@ class RepoInventory:
     graph_files: dict[str, FileStat] = field(default_factory=dict)
     delta_files: dict[str, list[FileStat]] = field(default_factory=dict)
     orphan_deltas: list[FileStat] = field(default_factory=list)
+    malformed_deltas: list[FileStat] = field(default_factory=list)
     archive_files: list[FileStat] = field(default_factory=list)
     other_root_files: list[FileStat] = field(default_factory=list)
 
@@ -97,7 +98,8 @@ def scan_inventory(files: list[FileStat]) -> RepoInventory:
             slug = m.group("slug")
             inv.delta_files.setdefault(slug, []).append(st)
         else:
-            # Fallback: split on "__"
+            inv.malformed_deltas.append(st)
+            # Fallback: split on "__" so data is still discoverable while audit flags the filename
             if "__" in fname:
                 slug = fname.split("__", 1)[0]
                 inv.delta_files.setdefault(slug, []).append(st)

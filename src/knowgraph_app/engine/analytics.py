@@ -116,6 +116,7 @@ def replay_graph_up_to(
     slug: str,
     *,
     up_to_delta: int,
+    layout_engine: str = "auto",
 ) -> dict[str, Any]:
     """Materialize a slim projection at arbitrary historical delta index k (0..N).
 
@@ -154,7 +155,7 @@ def replay_graph_up_to(
     replayed = fold_graph_with_deltas(
         canonical, parsed_deltas, schema=schema, up_to_delta=up_to_delta
     )
-    proj = build_slim_projection(replayed, schema=schema, layout_engine="scipy")
+    proj = build_slim_projection(replayed, schema=schema, layout_engine=layout_engine)
     proj["up_to_delta"] = max(0, min(up_to_delta, len(delta_list)))
     proj["total_deltas"] = len(delta_list)
     return proj

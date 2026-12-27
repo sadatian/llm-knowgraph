@@ -81,12 +81,16 @@ export function clearInspector() {
   }
 }
 
-export function renderHubInspector(hub, onOpenGraph) {
+let _inspectReqSeq = 0;
+
+export async function renderHubInspector(hub, onOpenGraph) {
+  const reqId = ++_inspectReqSeq;
   const title = document.getElementById("inspector-title");
   const body = document.getElementById("inspector-body");
-  title.textContent = "Graph Hub Metadata";
+  title.textContent = "Graph Hub Metadata (_meta)";
   const fc = hub.folded_counts || {};
   const cc = hub.canonical_counts || {};
+  const tags = Array.isArray(hub.tags) && hub.tags.length ? hub.tags : [];
   body.innerHTML = `
     <div class="meta-card">
       <div class="record-id">${esc(hub.id)}</div>
@@ -98,10 +102,46 @@ export function renderHubInspector(hub, onOpenGraph) {
         <span class="pill">Canonical: ${cc.nodes || 0}N / ${cc.edges || 0}E</span>
         <span class="pill pill-${hub.audit_status === "fail" ? "fail" : hub.audit_status === "warn" ? "warn" : "ok"}">Audit: ${esc(hub.audit_status)}</span>
       </div>
-      <button class="btn btn-primary btn-sm" id="btn-open-hub-graph">Open Subgraph</button>
+      ${tags.length ? `<div class="muted-note"><strong>Tags:</strong> ${esc(tags.join(", "))}</div>` : ""}
+      ${hub.index_drift ? `<div class="pill pill-warn">Index drift: ${esc(hub.index_drift_reason || "stale index.json")}</div>` : ""}
+      <div class="btn-row" style="margin-top:6px;">
+        <button class="btn btn-primary btn-sm" id="btn-open-hub-graph">Open Subgraph</button>
+        <button class="btn btn-xs" id="btn-load-hub-raw">View Raw _meta</button>
+      </div>
+      <div id="hub-meta-extra"></div>
+      <div id="hub-raw-slot"></div>
     </div>
   `;
   document.getElementById("btn-open-hub-graph")?.addEventListener("click", () => onOpenGraph(hub.id));
+  document.getElementById("btn-load-hub-raw")?.addEventListener("click", async () => {
+    const slot = document.getElementById("hub-raw-slot");
+    slot.innerHTML = `<div class="muted-note">Loading raw _meta line...</div>`;
+    try {
+      const raw = await api.raw(hub.id, "graph", 1, 1);
+      const text = (raw.lines || []).map((l) => `${l.line}: ${l.text}`).join("\n");
+      slot.innerHTML = `<pre class="code-block">${esc(text || "(unavailable)")}</pre>`;
+    } catch (err) {
+      slot.innerHTML = `<div class="pill pill-fail">${esc(err.message)}</div>`;
+    }
+  });
+  try {
+    const hydrated = await api.record(hub.id, "_meta", "folded");
+    if (reqId !== _inspectReqSeq) return;
+    const m = hydrated.record || {};
+    const extra = document.getElementById("hub-meta-extra");
+    if (extra) {
+      extra.innerHTML = `
+        <table class="kv-table" style="margin-top:8px;">
+          <tr><td>schema_version</td><td>${esc(m.schema_version || "1.1.1")}</td></tr>
+          <tr><td>created_at</td><td>${esc(m.created_at || "—")}</td></tr>
+          <tr><td>updated_at</td><td>${esc(m.updated_at || hub.updated_at || "—")}</td></tr>
+          <tr><td>origin</td><td>${esc(hydrated.origin_file)}:${esc(hydrated.origin_line)}</td></tr>
+        </table>
+      `;
+    }
+  } catch {
+    // Hub summary is already displayed
+  }
 }
 
 export async function inspectRecord(
@@ -111,28 +151,84 @@ export async function inspectRecord(
   slimData,
   { onJumpXref, onSelectLocalRecord } = {}
 ) {
+  const reqId = ++_inspectReqSeq;
   const title = document.getElementById("inspector-title");
   const body = document.getElementById("inspector-body");
   title.textContent = `Inspecting ${recordType}`;
+
+  const previewBadges = [
+    slimData?.type ? `<span class="pill pill-info">${esc(slimData.type)}</span>` : "",
+    slimData?.rel ? `<span class="pill pill-info">${esc(slimData.rel)}</span>` : "",
+    slimData?.status ? `<span class="pill">${esc(slimData.status)}</span>` : "",
+    slimData?.polarity ? `<span class="pill">${esc(slimData.polarity)}</span>` : "",
+    slimData?.delta_state ? `<span class="pill">Δ:${esc(slimData.delta_state)}</span>` : "",
+    typeof slimData?.degree === "number" ? `<span class="pill">deg:${slimData.degree}</span>` : "",
+  ]
+    .filter(Boolean)
+    .join("");
 
   body.innerHTML = `
     <div class="meta-card">
       <div class="record-id">${esc(recordId)}</div>
       <strong>${esc(slimData?.label || recordId)}</strong>
+      ${previewBadges ? `<div class="btn-row">${previewBadges}</div>` : ""}
       <div class="muted-note">Hydrating full metadata from SQLite...</div>
     </div>
   `;
 
   try {
-    const hydrated = await api.record(slug, recordId, appState.mode);
+    const modeToFetch = slimData?._forceMode || appState.mode;
+    const hydrated = await api.record(slug, recordId, modeToFetch);
+    if (reqId !== _inspectReqSeq) return;
     const rec = hydrated.record || {};
     const props = rec.properties || {};
     const xrefs = Array.isArray(props.xrefs) ? props.xrefs : [];
     const aliases = Array.isArray(rec.aliases) ? rec.aliases : [];
     const lineage = Array.isArray(hydrated.lineage) ? hydrated.lineage : [];
     const incidentEdges = Array.isArray(hydrated.incident_edges) ? hydrated.incident_edges : [];
+    const conflictRefs = Array.isArray(rec.refs) ? rec.refs : [];
 
     title.textContent = `Inspecting ${hydrated.record_type || recordType}`;
+
+    const edgeEndpointsHtml =
+      hydrated.record_type === "edge"
+        ? `<div class="meta-card">
+             <div class="section-title">Edge Endpoints</div>
+             <div class="btn-row">
+               <span class="muted-note">src:</span>
+               <button class="btn btn-xs local-jump" data-id="${esc(rec.src || "")}" data-rtype="node">${esc(rec.src || "—")}</button>
+               <span class="muted-note">→ dst:</span>
+               <button class="btn btn-xs local-jump" data-id="${esc(rec.dst || "")}" data-rtype="node">${esc(rec.dst || "—")}</button>
+             </div>
+             ${rec.superseded_by ? `<div class="muted-note" style="margin-top:4px;"><strong>superseded_by:</strong> <button class="btn btn-xs local-jump" data-id="${esc(rec.superseded_by)}" data-rtype="edge">${esc(rec.superseded_by)}</button></div>` : ""}
+           </div>`
+        : "";
+
+    const conflictDetailsHtml =
+      hydrated.record_type === "conflict"
+        ? `<div class="meta-card">
+             <div class="section-title">Conflict References &amp; Resolution</div>
+             ${
+               conflictRefs.length
+                 ? `<div class="btn-row">${conflictRefs
+                     .map(
+                       (r) =>
+                         `<button class="btn btn-xs local-jump" data-id="${esc(r)}" data-rtype="${String(r).startsWith("edge:") ? "edge" : "node"}">${esc(r)}</button>`
+                     )
+                     .join("")}</div>`
+                 : `<div class="muted-note">No refs listed.</div>`
+             }
+             ${
+               rec.resolved_at || rec.resolution_note || rec.resolved_by
+                 ? `<table class="kv-table" style="margin-top:6px;">
+                      <tr><td>resolved_at</td><td>${esc(rec.resolved_at || "—")}</td></tr>
+                      <tr><td>resolved_by</td><td>${esc(rec.resolved_by || "—")}</td></tr>
+                      <tr><td>resolution_note</td><td>${esc(rec.resolution_note || "—")}</td></tr>
+                    </table>`
+                 : ""
+             }
+           </div>`
+        : "";
 
     const xrefHtml = xrefs.length
       ? `<div class="meta-card">
@@ -192,6 +288,9 @@ export async function inspectRecord(
         ${rec.note ? `<p style="margin:4px 0; line-height:1.45;">${esc(rec.note)}</p>` : ""}
         ${aliases.length ? `<div class="muted-note"><strong>Aliases:</strong> ${esc(aliases.join(", "))}</div>` : ""}
       </div>
+
+      ${edgeEndpointsHtml}
+      ${conflictDetailsHtml}
 
       <div class="meta-card">
         <div class="section-title">Provenance &amp; Bitemporal</div>
@@ -268,6 +367,7 @@ export async function inspectRecord(
       }
     });
   } catch (err) {
+    if (reqId !== _inspectReqSeq) return;
     body.innerHTML = `<div class="meta-card"><div class="pill pill-fail">Hydration error: ${esc(err.message)}</div></div>`;
   }
 }

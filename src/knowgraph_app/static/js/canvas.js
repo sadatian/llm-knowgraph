@@ -110,7 +110,7 @@ export function renderMetaGraph(metaData) {
 
   const paintMs = mountCy(elements);
   if (paintMs === null || !cy) return;
-  setHud(`Level 0 Meta-Graph · ${(metaData.hubs || []).length} graph(s) · paint ${paintMs} ms · click hub to open`);
+  setHud(`Level 0 Meta-Graph · ${(metaData.hubs || []).length} graph(s) · paint ${paintMs} ms · click hub to open · right-click for _meta`);
 
   cy.on("mouseover", "node.meta-hub", (evt) => {
     const slug = evt.target.id();
@@ -197,9 +197,26 @@ export function renderOverviewSupergraph(overviewData) {
     `Global Overview · ${overviewData.graph_count} graph(s) · ${(overviewData.nodes || []).length}N · ${(overviewData.edges || []).length - skippedDangling}E${danglingNote} · paint ${paintMs} ms`
   );
 
+  cy.on("mouseover", "node.kg-node, edge", (evt) => {
+    const d = evt.target.data();
+    if (d.graph_id && d.record_id) {
+      scheduleHoverPrefetch(
+        `/api/v1/graphs/${encodeURIComponent(d.graph_id)}/records/${encodeURIComponent(d.record_id)}?mode=folded`,
+        150
+      );
+    }
+  });
+  cy.on("mouseout", "node.kg-node, edge", () => cancelHoverPrefetch());
+
   cy.on("tap", "node.kg-node", (evt) => {
     const d = evt.target.data();
-    callbacks.onInspectRecord(d.graph_id, d.record_id, "node", d);
+    callbacks.onInspectRecord(d.graph_id, d.record_id, "node", { ...d, _forceMode: "folded" });
+  });
+  cy.on("tap", "edge", (evt) => {
+    const d = evt.target.data();
+    if (d.graph_id && d.record_id) {
+      callbacks.onInspectRecord(d.graph_id, d.record_id, "edge", { ...d, _forceMode: "folded" });
+    }
   });
   cy.on("tap", "node.cluster-box", (evt) => {
     const slug = evt.target.data("graph_id");
@@ -210,6 +227,8 @@ export function renderOverviewSupergraph(overviewData) {
 export function renderSubgraph(skeleton) {
   const layoutKey = skeleton.layout || appState.layout || "force";
   const hlClass = appState.highlightDelta ? " delta-hl" : "";
+  const isReplay = typeof skeleton.up_to_delta === "number";
+  const inspectMode = isReplay ? "folded" : skeleton.mode;
   const elements = [];
   const nodeIds = new Set();
 
@@ -259,7 +278,7 @@ export function renderSubgraph(skeleton) {
   const paintMs = mountCy(elements, { hideEdgesOnViewport: (skeleton.edges || []).length > 300 });
   if (paintMs === null || !cy) return;
   const danglingNote = skippedDangling ? ` · ⚠ ${skippedDangling} dangling edge(s) skipped` : "";
-  const replayNote = typeof skeleton.up_to_delta === "number" ? ` · replay Δ${skeleton.up_to_delta}/${skeleton.total_deltas}` : "";
+  const replayNote = isReplay ? ` · replay Δ${skeleton.up_to_delta}/${skeleton.total_deltas}` : "";
   setHud(
     `${skeleton.graph_id} (${skeleton.mode})${replayNote} · ${skeleton.nodes.length}N · ${skeleton.edges.length - skippedDangling}E${danglingNote} · preset:${layoutKey} · paint ${paintMs} ms`
   );
@@ -268,7 +287,7 @@ export function renderSubgraph(skeleton) {
   cy.on("mouseover", "node.kg-node, edge", (evt) => {
     const rid = evt.target.id();
     scheduleHoverPrefetch(
-      `/api/v1/graphs/${encodeURIComponent(skeleton.graph_id)}/records/${encodeURIComponent(rid)}?mode=${skeleton.mode}`,
+      `/api/v1/graphs/${encodeURIComponent(skeleton.graph_id)}/records/${encodeURIComponent(rid)}?mode=${inspectMode}`,
       150
     );
   });
@@ -276,11 +295,11 @@ export function renderSubgraph(skeleton) {
 
   cy.on("tap", "node.kg-node", (evt) => {
     const d = evt.target.data();
-    callbacks.onInspectRecord(skeleton.graph_id, d.id, "node", d);
+    callbacks.onInspectRecord(skeleton.graph_id, d.id, "node", { ...d, _forceMode: inspectMode });
   });
   cy.on("tap", "edge", (evt) => {
     const d = evt.target.data();
-    callbacks.onInspectRecord(skeleton.graph_id, d.id, "edge", d);
+    callbacks.onInspectRecord(skeleton.graph_id, d.id, "edge", { ...d, _forceMode: inspectMode });
   });
 
   applyCanvasFilters();
@@ -289,8 +308,9 @@ export function renderSubgraph(skeleton) {
 export async function switchPresetLayout(layoutKey) {
   if (!cy || !appState.activeSlug) return;
   let skel = appState.currentSkeleton;
-  // Fetch per-layout pre-compiled skeleton when coordinates are split by layout
-  if (!skel || skel.layout !== layoutKey) {
+  const isReplay = skel && typeof skel.up_to_delta === "number";
+  // Replay snapshots already include all 3 preset coordinates in `pos`; avoid clobbering replay with live skeleton
+  if (!isReplay && (!skel || skel.layout !== layoutKey)) {
     try {
       skel = await api.skeleton(appState.activeSlug, appState.mode, layoutKey);
       appState.currentSkeleton = skel;
@@ -317,7 +337,12 @@ export function runDynamicLayout(name) {
     name === "fcose"
       ? { name: "fcose", animate: true, animationDuration: 450, randomize: false, idealEdgeLength: 110 }
       : { name: "dagre", animate: true, animationDuration: 400, rankDir: "TB", nodeSep: 45 };
-  cy.layout(opts).run();
+  try {
+    cy.layout(opts).run();
+  } catch {
+    // Graceful fallback if CDN layout extension is blocked offline
+    cy.layout({ name: "cose", animate: true, animationDuration: 350 }).run();
+  }
 }
 
 export function applyCanvasFilters() {
@@ -375,9 +400,12 @@ export function clearHighlights() {
   });
 }
 
-export function focusElement(recordId) {
+export function focusElement(recordId, slug = null) {
   if (!cy) return;
-  const ele = cy.getElementById(recordId);
+  let ele = cy.getElementById(recordId);
+  if ((!ele || ele.length === 0) && slug) {
+    ele = cy.getElementById(`${slug}::${recordId}`);
+  }
   if (ele && ele.length > 0) {
     cy.elements().unselect();
     ele.select();

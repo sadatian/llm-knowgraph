@@ -209,6 +209,8 @@ def build_slim_projections(
         "graph_id": state.slug,
         "title": m.get("title", state.slug),
         "domain": m.get("domain", ""),
+        "tags": m.get("tags") if isinstance(m.get("tags"), list) else [],
+        "updated_at": m.get("updated_at") or m.get("created_at") or "",
         "node_count": len(state.nodes),
         "edge_count": len(state.edges),
         "conflict_count": len(state.conflicts),

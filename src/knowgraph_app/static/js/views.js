@@ -18,10 +18,11 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
   }
   const tblState = {
     offset: 0,
-    limit: 50,
+    limit: 100,
     sortBy: "record_id",
     sortDir: "asc",
     total: 0,
+    reqSeq: 0,
   };
 
   container.innerHTML = `
@@ -32,10 +33,26 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
         <option value="edge">Edges</option>
         <option value="conflict">Conflicts</option>
       </select>
-      <input id="tbl-q" class="text-input" style="max-width:240px;" placeholder="Filter ID / label / JSON..." />
+      <select id="tbl-status" class="select-input-sm">
+        <option value="">All statuses</option>
+        <option value="active">active</option>
+        <option value="disputed">disputed</option>
+        <option value="superseded">superseded</option>
+        <option value="retracted">retracted</option>
+        <option value="open">open</option>
+        <option value="resolved">resolved</option>
+      </select>
+      <select id="tbl-delta" class="select-input-sm">
+        <option value="">All Δ states</option>
+        <option value="base">base</option>
+        <option value="added">added</option>
+        <option value="updated">updated</option>
+        <option value="status_changed">status_changed</option>
+      </select>
+      <input id="tbl-q" class="text-input" style="max-width:220px;" placeholder="Filter ID / label / JSON..." />
       <select id="tbl-limit" class="select-input-sm">
-        <option value="50" selected>50 / page</option>
-        <option value="100">100 / page</option>
+        <option value="50">50 / page</option>
+        <option value="100" selected>100 / page</option>
         <option value="250">250 / page</option>
       </select>
       <div class="btn-row">
@@ -44,21 +61,27 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
         <button class="btn btn-xs" id="tbl-next" disabled>Next</button>
       </div>
     </div>
-    <div id="tbl-host"></div>
+    <div id="tbl-host" style="max-height:calc(100vh - 150px); overflow-y:auto;"></div>
   `;
 
   const loadRows = async () => {
+    const seq = ++tblState.reqSeq;
     const rtype = document.getElementById("tbl-rtype").value;
+    const status = document.getElementById("tbl-status").value;
+    const delta_state = document.getElementById("tbl-delta").value;
     const q = document.getElementById("tbl-q").value;
     const res = await api.records(slug, {
       mode: appState.mode,
       record_type: rtype,
+      status: status || undefined,
+      delta_state: delta_state || undefined,
       q,
       sort_by: tblState.sortBy,
       sort_dir: tblState.sortDir,
       offset: tblState.offset,
       limit: tblState.limit,
     });
+    if (seq !== tblState.reqSeq) return;
     tblState.total = res.total || 0;
     const startIdx = tblState.total === 0 ? 0 : tblState.offset + 1;
     const endIdx = Math.min(tblState.offset + res.items.length, tblState.total);
@@ -121,16 +144,29 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
     });
   };
 
+  let tblFilterTimer = null;
   document.getElementById("tbl-rtype").addEventListener("change", () => {
+    tblState.offset = 0;
+    if (tblState.sortBy === "node_type" || tblState.sortBy === "edge_rel") {
+      tblState.sortBy = "record_id";
+    }
+    loadRows();
+  });
+  document.getElementById("tbl-status").addEventListener("change", () => {
+    tblState.offset = 0;
+    loadRows();
+  });
+  document.getElementById("tbl-delta").addEventListener("change", () => {
     tblState.offset = 0;
     loadRows();
   });
   document.getElementById("tbl-q").addEventListener("input", () => {
     tblState.offset = 0;
-    loadRows();
+    clearTimeout(tblFilterTimer);
+    tblFilterTimer = setTimeout(loadRows, 150);
   });
   document.getElementById("tbl-limit").addEventListener("change", (e) => {
-    tblState.limit = Number(e.target.value) || 50;
+    tblState.limit = Number(e.target.value) || 100;
     tblState.offset = 0;
     loadRows();
   });
@@ -283,6 +319,7 @@ export function renderSchemaView(container, schemaCompiled) {
   const edgeTypes = Object.entries(raw.edge_types || {});
   const edgeDir = raw.edge_directionality || {};
   const caps = raw.text_style_policy?.char_caps || {};
+  const foldRules = Object.entries(raw.delta_fold_semantics || raw.delta_ops || {});
 
   container.innerHTML = `
     <div class="view-toolbar">
@@ -302,7 +339,7 @@ export function renderSchemaView(container, schemaCompiled) {
           ${edgeTypes
             .map(
               ([k, v]) =>
-                `<tr><td>${esc(k)} <span class="pill">${esc(edgeDir[k]?.dir || "")}</span></td><td>${esc(v)}</td></tr>`
+                `<tr><td>${esc(k)} <span class="pill">${esc(edgeDir[k]?.dir || "")}</span></td><td>${esc(v)}${edgeDir[k]?.pattern ? `<div class="muted-note">${esc(edgeDir[k].pattern)}</div>` : ""}</td></tr>`
             )
             .join("")}
         </table>
@@ -316,6 +353,21 @@ export function renderSchemaView(container, schemaCompiled) {
             .join("")}
         </table>
       </div>
+      ${
+        foldRules.length
+          ? `<div class="meta-card">
+               <div class="section-title">Delta Fold Rules (${foldRules.length})</div>
+               <table class="kv-table">
+                 ${foldRules
+                   .map(
+                     ([k, v]) =>
+                       `<tr><td>${esc(k)}</td><td>${esc(typeof v === "string" ? v : JSON.stringify(v))}</td></tr>`
+                   )
+                   .join("")}
+               </table>
+             </div>`
+          : ""
+      }
     </div>
     <div class="meta-card">
       <div class="section-title">Raw schema.json</div>

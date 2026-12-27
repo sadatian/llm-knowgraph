@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from knowgraph_app._json import dumps_str
@@ -107,7 +107,7 @@ def validate_and_preview_delta(
         else set(edge_dir.keys()) if isinstance(edge_dir, dict) else set()
     )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     iso_now = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     file_ts = now.strftime("%Y%m%dT%H%M%SZ")
     today_date = now.strftime("%Y-%m-%d")

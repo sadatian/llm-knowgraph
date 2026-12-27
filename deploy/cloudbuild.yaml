@@ -1,0 +1,43 @@
+# Google Cloud Build pipeline: build image, push to Artifact Registry, deploy to Cloud Run
+# Run: gcloud builds submit --config deploy/cloudbuild.yaml --substitutions=_REGION=us-central1,_GDRIVE_FOLDER_ID=<ID>
+
+substitutions:
+  _REGION: us-central1
+  _REPO: knowgraph
+  _SERVICE: knowgraph-app
+  _GDRIVE_FOLDER_ID: ""
+
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${SHORT_SHA}"
+      - -t
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:latest"
+      - .
+
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - --all-tags
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}"
+
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - "${_SERVICE}"
+      - --image=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${SHORT_SHA}
+      - --region=${_REGION}
+      - --platform=managed
+      - --port=8080
+      - --memory=512Mi
+      - --cpu=1
+      - --set-env-vars=KNOWGRAPH_ENV=production,KNOWGRAPH_BACKEND=gdrive,KNOWGRAPH_CACHE_DIR=/cache,KNOWGRAPH_LAZY_BUILD=true,KNOWGRAPH_GDRIVE_FOLDER_ID=${_GDRIVE_FOLDER_ID}
+      - --set-secrets=KNOWGRAPH_GDRIVE_TOKEN_JSON=knowgraph-gdrive-token:latest,KNOWGRAPH_RELOAD_TOKEN=knowgraph-reload-token:latest
+
+images:
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${SHORT_SHA}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:latest"

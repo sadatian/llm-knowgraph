@@ -12,12 +12,12 @@ from knowgraph_app.compiler.loader import ParseErrorItem
 from knowgraph_app.models import (
     CROSS_RECORD_ALIAS_RE,
     DEFAULT_ALLOWED_MIMES,
+    DEFAULT_ALLOWED_STATUSES,
     DEFAULT_CHAR_CAPS,
     DEFAULT_EDGE_TYPES,
     DEFAULT_EVIDENCE_TIERS,
     DEFAULT_NODE_TYPES,
     DEFAULT_PARTITION_LIMITS,
-    DEFAULT_ALLOWED_STATUSES,
     DEFAULT_SYMMETRIC_EDGE_TYPES,
     validate_record_model,
 )
@@ -80,20 +80,27 @@ def _finding(
     }
 
 
-def _extract_enum_set(schema: dict[str, Any] | None, key: str, default: frozenset[str]) -> frozenset[str]:
+def _extract_enum_set(
+    schema: dict[str, Any] | None,
+    keys: str | tuple[str, ...],
+    default: frozenset[str] | tuple[str, ...],
+) -> frozenset[str]:
+    default_set = frozenset(default)
     if not schema:
-        return default
-    raw = schema.get(key)
-    if isinstance(raw, dict) and raw:
-        return frozenset(str(k) for k in raw.keys())
-    if isinstance(raw, list) and raw:
-        return frozenset(str(v) for v in raw)
+        return default_set
+    key_list = (keys,) if isinstance(keys, str) else keys
     enums = schema.get("enums")
-    if isinstance(enums, dict):
-        eraw = enums.get(key)
-        if isinstance(eraw, list) and eraw:
-            return frozenset(str(v) for v in eraw)
-    return default
+    for key in key_list:
+        raw = schema.get(key)
+        if isinstance(raw, dict) and raw:
+            return frozenset(str(k) for k in raw.keys())
+        if isinstance(raw, list) and raw:
+            return frozenset(str(v) for v in raw)
+        if isinstance(enums, dict):
+            eraw = enums.get(key)
+            if isinstance(eraw, list) and eraw:
+                return frozenset(str(v) for v in eraw)
+    return default_set
 
 
 def audit_graph_state(
@@ -144,11 +151,17 @@ def audit_graph_state(
 
     allowed_node_types = _extract_enum_set(schema, "node_types", DEFAULT_NODE_TYPES)
     allowed_edge_types = _extract_enum_set(schema, "edge_types", DEFAULT_EDGE_TYPES)
-    allowed_statuses = _extract_enum_set(schema, "status", DEFAULT_ALLOWED_STATUSES)
-    allowed_evidence_tiers = _extract_enum_set(schema, "evidence_tier", DEFAULT_EVIDENCE_TIERS)
-    allowed_polarities = _extract_enum_set(schema, "polarity", DEFAULT_POLARITIES)
-    allowed_conflict_kinds = _extract_enum_set(schema, "conflict_kind", DEFAULT_CONFLICT_KINDS)
-    allowed_conflict_statuses = _extract_enum_set(schema, "conflict_status", DEFAULT_CONFLICT_STATUSES)
+    allowed_statuses = _extract_enum_set(schema, ("allowed_statuses", "status"), DEFAULT_ALLOWED_STATUSES)
+    allowed_evidence_tiers = _extract_enum_set(
+        schema, ("evidence_tiers", "evidence_tier"), DEFAULT_EVIDENCE_TIERS
+    )
+    allowed_polarities = _extract_enum_set(schema, ("allowed_polarity", "polarity"), DEFAULT_POLARITIES)
+    allowed_conflict_kinds = _extract_enum_set(
+        schema, ("allowed_conflict_kinds", "conflict_kind"), DEFAULT_CONFLICT_KINDS
+    )
+    allowed_conflict_statuses = _extract_enum_set(
+        schema, ("allowed_conflict_statuses", "conflict_status"), DEFAULT_CONFLICT_STATUSES
+    )
 
     edge_dir = schema.get("edge_directionality") if schema else None
     symmetric_rels = (
@@ -692,6 +705,23 @@ def audit_graph_state(
                     message=f"Conflict {cid} note contains forbidden '::' alias",
                 )
             )
+        refs = d.get("refs")
+        if isinstance(refs, list):
+            for ref in refs:
+                ref_s = str(ref)
+                if ref_s not in state.nodes and ref_s not in state.edges:
+                    findings.append(
+                        _finding(
+                            code="dangling_conflict_ref",
+                            severity="warn",
+                            graph_id=slug,
+                            target_id=cid,
+                            record_type="conflict",
+                            origin_file=crec.origin_file,
+                            origin_line=crec.origin_line,
+                            message=f"Conflict {cid} references unknown node/edge '{ref_s}'",
+                        )
+                    )
         if cstatus == "open":
             open_conflicts += 1
             findings.append(
@@ -750,6 +780,8 @@ def audit_graph_state(
                 graph_id=slug,
                 target_id="_meta",
                 record_type="_meta",
+                origin_file=state.meta.origin_file,
+                origin_line=state.meta.origin_line,
                 message=(
                     f"Uncompacted delta backlog ({delta_count}) exceeds threshold "
                     f"({limits['compaction_delta_threshold']}); compaction recommended"
@@ -770,6 +802,8 @@ def audit_graph_state(
                 graph_id=slug,
                 target_id="_meta",
                 record_type="_meta",
+                origin_file=state.meta.origin_file,
+                origin_line=state.meta.origin_line,
                 message=(
                     f"Graph {slug} has {total_records} records (ceiling: {limits['soft_max_records']}); "
                     "consider subdomain split w/ xrefs"
@@ -784,6 +818,8 @@ def audit_graph_state(
                 graph_id=slug,
                 target_id="_meta",
                 record_type="_meta",
+                origin_file=state.meta.origin_file,
+                origin_line=state.meta.origin_line,
                 message=(
                     f"Graph {slug} ({state.mode}) size is {effective_size_bytes:,} bytes "
                     f"(ceiling: {limits['soft_max_bytes']:,} bytes)"
@@ -800,6 +836,8 @@ def audit_graph_state(
                 graph_id=slug,
                 target_id="_meta",
                 record_type="_meta",
+                origin_file=state.meta.origin_file,
+                origin_line=state.meta.origin_line,
                 message=f"Graph {slug} is absent from index.json (stale index; graphs/ + deltas/ used as truth)",
             )
         )
@@ -821,6 +859,8 @@ def audit_graph_state(
                     graph_id=slug,
                     target_id="_meta",
                     record_type="_meta",
+                    origin_file=state.meta.origin_file,
+                    origin_line=state.meta.origin_line,
                     message=f"index.json drift for {slug} ({'; '.join(diffs)})",
                 )
             )
@@ -887,14 +927,18 @@ def audit_repository(
                 )
             )
 
-    for orphan_delta in inv.orphan_deltas:
+    seen_malformed: set[str] = set()
+    for bad_delta in [*inv.malformed_deltas, *inv.orphan_deltas]:
+        if bad_delta.relpath in seen_malformed:
+            continue
+        seen_malformed.add(bad_delta.relpath)
         findings.append(
             _finding(
                 code="malformed_delta_filename",
                 severity="warn",
                 graph_id="__repo__",
-                origin_file=orphan_delta.relpath,
-                message=f"Delta filename does not match <slug>__<ts>__<actor>.jsonl: {orphan_delta.relpath}",
+                origin_file=bad_delta.relpath,
+                message=f"Delta filename does not match <slug>__<ts>__<actor>.jsonl: {bad_delta.relpath}",
             )
         )
 

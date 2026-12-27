@@ -28,17 +28,25 @@ class AppConfig:
     session_secret: str | None = None
     session_ttl_seconds: int = 8 * 3600
     cookie_secure: bool | None = None
+    gdrive_token_json: str | None = None
+    gdrive_service_account: str | None = None
+    headless: bool = False
     watch: bool = False
     watch_interval_ms: int = 500
     layout_engine: LayoutEngineType = "auto"
     parallel_workers: int = 0  # 0 = auto (up to min(4, cpu_count))
     host: str = "127.0.0.1"
     port: int = 8420
+    log_level: str = "info"
     precompress_gzip: bool = True
+    cors_origins: tuple[str, ...] = ()
+    reload_token: str | None = None
+    hide_paths: bool = False
+    lazy_build: bool = False
 
     @classmethod
     def from_env(cls) -> AppConfig:
-        """Build configuration from KNOWGRAPH_* environment variables."""
+        """Build configuration from KNOWGRAPH_* and standard cloud (PORT) environment variables."""
         root = Path(os.environ.get("KNOWGRAPH_ROOT", "./knowledge-graphs"))
         cache_dir = Path(os.environ.get("KNOWGRAPH_CACHE_DIR", ".knowgraph_cache"))
         backend_raw = os.environ.get("KNOWGRAPH_BACKEND", "local").strip().lower()
@@ -48,6 +56,29 @@ class AppConfig:
             True if cookie_secure_raw in {"1", "true", "yes"}
             else (False if cookie_secure_raw in {"0", "false", "no"} else None)
         )
+
+        # Standard cloud platforms (Render, Cloud Run, Railway) inject PORT
+        port_raw = os.environ.get("KNOWGRAPH_PORT") or os.environ.get("PORT") or "8420"
+        default_host = "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1"
+        host = os.environ.get("KNOWGRAPH_HOST") or default_host
+
+        cors_raw = os.environ.get("KNOWGRAPH_CORS_ORIGINS", "").strip()
+        cors_origins = tuple(o.strip() for o in cors_raw.split(",") if o.strip()) if cors_raw else ()
+
+        is_prod = os.environ.get("KNOWGRAPH_ENV", "").strip().lower() in {"prod", "production", "cloud"}
+        headless_raw = os.environ.get("KNOWGRAPH_HEADLESS", "")
+        headless = (
+            headless_raw.lower() in {"1", "true", "yes"}
+            if headless_raw
+            else bool(is_prod or os.environ.get("K_SERVICE") or os.environ.get("PORT"))
+        )
+        hide_paths_raw = os.environ.get("KNOWGRAPH_HIDE_PATHS", "")
+        hide_paths = (
+            hide_paths_raw.lower() in {"1", "true", "yes"}
+            if hide_paths_raw
+            else is_prod
+        )
+
         return cls(
             root=root,
             cache_dir=cache_dir,
@@ -62,10 +93,22 @@ class AppConfig:
             session_secret=os.environ.get("KNOWGRAPH_SESSION_SECRET") or None,
             session_ttl_seconds=int(os.environ.get("KNOWGRAPH_SESSION_TTL_SECONDS", str(8 * 3600))),
             cookie_secure=cookie_secure,
+            gdrive_token_json=os.environ.get("KNOWGRAPH_GDRIVE_TOKEN_JSON") or None,
+            gdrive_service_account=os.environ.get("KNOWGRAPH_GDRIVE_SERVICE_ACCOUNT") or None,
+            headless=headless,
             watch=os.environ.get("KNOWGRAPH_WATCH", "false").lower() in {"1", "true", "yes"},
+            watch_interval_ms=int(os.environ.get("KNOWGRAPH_WATCH_INTERVAL_MS", "500")),
             layout_engine=os.environ.get("KNOWGRAPH_LAYOUT_ENGINE", "auto"),  # type: ignore[arg-type]
-            host=os.environ.get("KNOWGRAPH_HOST", "127.0.0.1"),
-            port=int(os.environ.get("KNOWGRAPH_PORT", "8420")),
+            parallel_workers=int(os.environ.get("KNOWGRAPH_PARALLEL_WORKERS", "0")),
+            host=host,
+            port=int(port_raw),
+            log_level=os.environ.get("KNOWGRAPH_LOG_LEVEL", "info"),
+            precompress_gzip=os.environ.get("KNOWGRAPH_PRECOMPRESS_GZIP", "true").lower()
+            not in {"0", "false", "no"},
+            cors_origins=cors_origins,
+            reload_token=os.environ.get("KNOWGRAPH_RELOAD_TOKEN") or None,
+            hide_paths=hide_paths,
+            lazy_build=os.environ.get("KNOWGRAPH_LAZY_BUILD", "false").lower() in {"1", "true", "yes"},
         )
 
     def resolved_cache_dir(self) -> Path:

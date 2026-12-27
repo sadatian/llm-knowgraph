@@ -153,7 +153,7 @@ export function buildCytoscapeStyle(schemaCompiled) {
       style: { "border-width": 3.5, "border-color": "#22d3ee" },
     },
     {
-      selector: "node.delta-hl[delta_state = 'updated']",
+      selector: "node.delta-hl[delta_state = 'updated'], node.delta-hl[delta_state = 'status_changed']",
       style: { "border-width": 3.5, "border-color": "#facc15" },
     },
     {
@@ -176,6 +176,10 @@ export function buildCytoscapeStyle(schemaCompiled) {
     {
       selector: "edge.delta-hl[delta_state = 'added']",
       style: { "line-color": "#22d3ee", "target-arrow-color": "#22d3ee", width: 2.6 },
+    },
+    {
+      selector: "edge.delta-hl[delta_state = 'updated'], edge.delta-hl[delta_state = 'status_changed']",
+      style: { "line-color": "#facc15", "target-arrow-color": "#facc15", width: 2.6 },
     },
     {
       selector: "edge.xref-edge",

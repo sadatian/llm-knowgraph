@@ -17,6 +17,9 @@ def create_storage_backend(config: AppConfig) -> StorageBackend:
             folder_name=config.gdrive_folder_name,
             credentials_path=config.gdrive_credentials,
             token_path=config.gdrive_token,
+            token_json=config.gdrive_token_json,
+            service_account=config.gdrive_service_account,
+            headless=config.headless,
         )
     return LocalFSBackend(config.resolved_root())
 

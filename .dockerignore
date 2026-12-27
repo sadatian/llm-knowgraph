@@ -1,0 +1,33 @@
+# Git & local dev artifacts
+.git/
+.github/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.benchmarks/
+.knowgraph_cache/
+.prev_revisions/
+dist/
+build/
+*.egg-info/
+
+# Tests, scripts & local docs
+tests/
+scripts/
+deploy/
+implementation-plan-v2.md
+docker-compose.yml
+render.yaml
+
+# Secrets (NEVER bake into container images)
+credentials.json
+client_secret*.json
+token.json
+.secrets/
+.env
+.env.*
+!.env.example

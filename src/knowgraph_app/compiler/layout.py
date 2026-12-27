@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict, deque
-from typing import Any
 
 import numpy as np
 
@@ -73,7 +72,7 @@ def _force_layout_scipy(
     iterations = 75 if n <= 400 else 40
     temp = math.sqrt(area) * 0.12
 
-    for it in range(iterations):
+    for _it in range(iterations):
         # Pairwise repulsion (full vectorized for n <= 512, chunked blockwise for n > 512 to cap RAM)
         if n <= 512:
             delta = pos[:, None, :] - pos[None, :, :]

@@ -100,7 +100,7 @@ def _records_equivalent(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 
 def _make_collision_id(slug: str, target_id: str, suffix: str) -> str:
-    digest = hashlib.sha256(f"{slug}:{target_id}:{suffix}".encode("utf-8")).hexdigest()[:10]
+    digest = hashlib.sha256(f"{slug}:{target_id}:{suffix}".encode()).hexdigest()[:10]
     safe = "".join(c if c.isalnum() or c == "_" else "_" for c in target_id.lower())[:36]
     return f"conflict:delta_collision_{safe}_{digest}"
 

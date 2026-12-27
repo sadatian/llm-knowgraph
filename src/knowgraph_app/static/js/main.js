@@ -136,8 +136,11 @@ async function handleInspectRecord(slug, recordId, recordType, slimData) {
   await inspectRecord(slug, recordId, recordType, slimData, {
     onJumpXref: (targetGraph, targetNode) => openGraph(targetGraph, { focusId: targetNode, recordType: "node" }),
     onSelectLocalRecord: (targetSlug, targetId, targetType) => {
-      focusElement(targetId);
-      handleInspectRecord(targetSlug, targetId, targetType, { label: targetId });
+      focusElement(targetId, targetSlug);
+      handleInspectRecord(targetSlug, targetId, targetType, {
+        label: targetId,
+        _forceMode: appState.view === "overview" ? "folded" : undefined,
+      });
     },
   });
 }
@@ -155,85 +158,105 @@ async function switchView(viewName) {
   secondary.classList.toggle("hidden", isCanvas);
   syncHash();
 
-  if (viewName === "meta") {
-    appState.meta = await api.meta();
-    updateDriftBanner(appState.meta);
-    renderMetaGraph(appState.meta);
-  } else if (viewName === "overview") {
-    const ov = await api.overview();
-    renderOverviewSupergraph(ov);
-  } else if (viewName === "graph") {
-    if (!appState.activeSlug) return switchView("meta");
-    const skel = await api.skeleton(appState.activeSlug, appState.mode, appState.layout);
-    appState.currentSkeleton = skel;
-    updateGraphKpis(skel);
-    renderSubgraph(skel);
-  } else if (viewName === "table") {
-    await renderTableView(secondary, appState.activeSlug, {
-      onInspectRecord: handleInspectRecord,
-    });
-  } else if (viewName === "deltas") {
-    await renderDeltasView(secondary, appState.activeSlug, {
-      onOpenReplay: (snapshotProj) => {
-        appState.currentSkeleton = snapshotProj;
-        appState.view = "graph";
-        document.querySelectorAll(".nav-btn").forEach((b) => {
-          b.classList.toggle("active", b.dataset.view === "graph");
-        });
-        canvasStage.classList.remove("hidden");
-        secondary.classList.add("hidden");
-        syncHash();
-        updateGraphKpis(snapshotProj);
-        renderSubgraph(snapshotProj);
-      },
-    });
-  } else if (viewName === "audit") {
-    await renderAuditView(secondary, {
-      onFocusFinding: (finding) =>
-        openGraph(finding.graph_id, {
-          focusId: finding.target_id,
-          recordType: finding.record_type || "node",
-        }),
-    });
-  } else if (viewName === "schema") {
-    renderSchemaView(secondary, appState.schema);
-  } else if (viewName === "archive") {
-    await renderArchiveView(secondary);
-  } else if (viewName === "delta-studio") {
-    renderDeltaStudioView(secondary);
+  try {
+    if (viewName === "meta") {
+      appState.meta = await api.meta();
+      updateDriftBanner(appState.meta);
+      renderMetaGraph(appState.meta);
+    } else if (viewName === "overview") {
+      const ov = await api.overview();
+      renderOverviewSupergraph(ov);
+    } else if (viewName === "graph") {
+      if (!appState.activeSlug) return switchView("meta");
+      const skel = await api.skeleton(appState.activeSlug, appState.mode, appState.layout);
+      appState.currentSkeleton = skel;
+      updateGraphKpis(skel);
+      renderSubgraph(skel);
+    } else if (viewName === "table") {
+      await renderTableView(secondary, appState.activeSlug, {
+        onInspectRecord: handleInspectRecord,
+      });
+    } else if (viewName === "deltas") {
+      await renderDeltasView(secondary, appState.activeSlug, {
+        onOpenReplay: (snapshotProj) => {
+          appState.currentSkeleton = snapshotProj;
+          appState.view = "graph";
+          document.querySelectorAll(".nav-btn").forEach((b) => {
+            b.classList.toggle("active", b.dataset.view === "graph");
+          });
+          canvasStage.classList.remove("hidden");
+          secondary.classList.add("hidden");
+          syncHash();
+          updateGraphKpis(snapshotProj);
+          renderSubgraph(snapshotProj);
+        },
+      });
+    } else if (viewName === "audit") {
+      await renderAuditView(secondary, {
+        onFocusFinding: (finding) =>
+          openGraph(finding.graph_id, {
+            focusId: finding.target_id,
+            recordType: finding.record_type || "node",
+          }),
+      });
+    } else if (viewName === "schema") {
+      renderSchemaView(secondary, appState.schema);
+    } else if (viewName === "archive") {
+      await renderArchiveView(secondary);
+    } else if (viewName === "delta-studio") {
+      renderDeltaStudioView(secondary);
+    }
+  } catch (err) {
+    console.error(`Failed switching to view '${viewName}':`, err);
+    if (!isCanvas) {
+      secondary.innerHTML = `<div class="meta-card"><div class="pill pill-fail">View error: ${esc(err.message)}</div></div>`;
+    } else {
+      const hud = document.getElementById("canvas-hud");
+      if (hud) hud.textContent = `Error loading view: ${err.message}`;
+    }
   }
 }
 
+let _searchTimer = null;
 async function runGlobalSearch() {
   const q = document.getElementById("global-search-input").value;
   const record_type = document.getElementById("search-type-filter").value;
   const status = document.getElementById("search-status-filter").value;
-  const t0 = performance.now();
-  const res = await api.search({ q, record_type, status, limit: 40 });
-  const ms = (performance.now() - t0).toFixed(1);
-  document.getElementById("search-latency").textContent = `${res.count} hit(s) in ${ms} ms`;
-
   const host = document.getElementById("search-results");
-  host.innerHTML =
-    (res.hits || [])
-      .map(
-        (h) => `<div class="search-hit" data-graph="${esc(h.graph_id)}" data-id="${esc(h.record_id)}" data-rtype="${esc(h.record_type)}">
-          <div class="btn-row" style="justify-content:space-between;">
-            <strong>${esc(h.label || h.record_id)}</strong>
-            <span class="pill pill-info">${esc(h.graph_id)}</span>
-          </div>
-          <div class="record-id">${esc(h.record_id)} · ${esc(h.node_type || h.edge_rel || h.record_type)} · ${esc(h.status || "")}</div>
-          ${h.summary_snippet ? `<div class="muted-note">${esc(h.summary_snippet)}</div>` : ""}
-        </div>`
-      )
-      .join("") || `<div class="empty-state">No matches found.</div>`;
+  const t0 = performance.now();
+  try {
+    const res = await api.search({ q, record_type, status, limit: 40 });
+    const ms = (performance.now() - t0).toFixed(1);
+    document.getElementById("search-latency").textContent = `${res.count} hit(s) in ${ms} ms`;
 
-  host.querySelectorAll(".search-hit").forEach((el) => {
-    el.addEventListener("click", () => {
-      document.getElementById("search-modal").classList.add("hidden");
-      openGraph(el.dataset.graph, { focusId: el.dataset.id, recordType: el.dataset.rtype || "node" });
+    host.innerHTML =
+      (res.hits || [])
+        .map(
+          (h) => `<div class="search-hit" data-graph="${esc(h.graph_id)}" data-id="${esc(h.record_id)}" data-rtype="${esc(h.record_type)}">
+            <div class="btn-row" style="justify-content:space-between;">
+              <strong>${esc(h.label || h.record_id)}</strong>
+              <span class="pill pill-info">${esc(h.graph_id)}</span>
+            </div>
+            <div class="record-id">${esc(h.record_id)} · ${esc(h.node_type || h.edge_rel || h.record_type)} · ${esc(h.status || "")}</div>
+            ${h.summary_snippet ? `<div class="muted-note">${esc(h.summary_snippet)}</div>` : ""}
+          </div>`
+        )
+        .join("") || `<div class="empty-state">No matches found.</div>`;
+
+    host.querySelectorAll(".search-hit").forEach((el) => {
+      el.addEventListener("click", () => {
+        document.getElementById("search-modal").classList.add("hidden");
+        // FTS5 indexes folded state; ensure folded mode so delta-added hits hydrate cleanly
+        if (appState.mode !== "folded") {
+          appState.mode = "folded";
+          syncModeToggleUI();
+        }
+        openGraph(el.dataset.graph, { focusId: el.dataset.id, recordType: el.dataset.rtype || "node" });
+      });
     });
-  });
+  } catch (err) {
+    host.innerHTML = `<div class="meta-card"><div class="pill pill-fail">Search error: ${esc(err.message)}</div></div>`;
+  }
 }
 
 function bindEvents() {
@@ -296,9 +319,14 @@ function bindEvents() {
   document.getElementById("btn-fit")?.addEventListener("click", () => getCy()?.fit(undefined, 36));
 
   const runEgo = async (hops) => {
-    if (!appState.activeSlug || !appState.selectedRecordId) return;
-    const ego = await api.ego(appState.activeSlug, appState.selectedRecordId, hops, appState.mode);
-    highlightSubset(ego.node_ids, ego.edge_ids, "highlighted");
+    if (appState.view !== "graph" || !appState.activeSlug || !appState.selectedRecordId) return;
+    if (appState.selectedRecordType && appState.selectedRecordType !== "node") return;
+    try {
+      const ego = await api.ego(appState.activeSlug, appState.selectedRecordId, hops, appState.mode);
+      highlightSubset(ego.node_ids, ego.edge_ids, "highlighted");
+    } catch (err) {
+      console.error("Ego query failed:", err);
+    }
   };
   document.getElementById("btn-ego-1")?.addEventListener("click", () => runEgo(1));
   document.getElementById("btn-ego-2")?.addEventListener("click", () => runEgo(2));
@@ -314,20 +342,26 @@ function bindEvents() {
       out.textContent = "Select a source node first and enter a target node ID.";
       return;
     }
-    const res = await api.shortestPath(appState.activeSlug, appState.selectedRecordId, dst, appState.mode);
-    if (!res.found) {
-      out.textContent = "No path found between selected nodes.";
-      return;
+    try {
+      const res = await api.shortestPath(appState.activeSlug, appState.selectedRecordId, dst, appState.mode);
+      if (!res.found) {
+        out.textContent = "No path found between selected nodes.";
+        return;
+      }
+      highlightSubset(res.node_ids, res.edge_ids, "path-hl");
+      out.textContent = `Shortest path: ${res.length} hop(s) (${res.node_ids.join(" → ")})`;
+    } catch (err) {
+      out.textContent = `Path query failed: ${err.message}`;
     }
-    highlightSubset(res.node_ids, res.edge_ids, "path-hl");
-    out.textContent = `Shortest path: ${res.length} hop(s) (${res.node_ids.join(" → ")})`;
   });
 
-  document.getElementById("reload-btn")?.addEventListener("click", async () => {
-    const btn = document.getElementById("reload-btn");
-    btn.textContent = "Checking...";
+  const reloadBtn = document.getElementById("reload-btn");
+  if (reloadBtn) reloadBtn.title = "Check for changes & incrementally recompile (Shift+Click to force full rebuild)";
+  reloadBtn?.addEventListener("click", async (e) => {
+    const force = Boolean(e.shiftKey);
+    reloadBtn.textContent = force ? "Rebuilding..." : "Checking...";
     try {
-      await api.reload(false);
+      await api.reload(force);
       clearClientCache();
       const [health, meta] = await Promise.all([api.health(), api.meta()]);
       appState.meta = meta;
@@ -335,8 +369,11 @@ function bindEvents() {
       updateDriftBanner(meta);
       populateGraphSelector(meta);
       await switchView(appState.view);
+    } catch (err) {
+      const pill = document.getElementById("cache-telemetry");
+      if (pill) pill.textContent = `Reload error: ${err.message}`;
     } finally {
-      btn.textContent = "Refresh";
+      reloadBtn.textContent = "Refresh";
     }
   });
 
@@ -354,7 +391,10 @@ function bindEvents() {
   document.getElementById("search-modal")?.addEventListener("click", (e) => {
     if (e.target.id === "search-modal") closeModal();
   });
-  document.getElementById("global-search-input")?.addEventListener("input", runGlobalSearch);
+  document.getElementById("global-search-input")?.addEventListener("input", () => {
+    clearTimeout(_searchTimer);
+    _searchTimer = setTimeout(runGlobalSearch, 120);
+  });
   document.getElementById("search-type-filter")?.addEventListener("change", runGlobalSearch);
   document.getElementById("search-status-filter")?.addEventListener("change", runGlobalSearch);
 
@@ -365,9 +405,24 @@ function bindEvents() {
     } else if (e.key === "Escape") {
       closeModal();
       clearHighlights();
-    } else if (document.activeElement?.tagName !== "INPUT" && document.activeElement?.tagName !== "TEXTAREA") {
-      if (e.key === "1") runEgo(1);
-      else if (e.key === "2") runEgo(2);
+    } else {
+      const tag = document.activeElement?.tagName;
+      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+        if (e.key === "1") runEgo(1);
+        else if (e.key === "2") runEgo(2);
+      }
+    }
+  });
+
+  window.addEventListener("hashchange", async () => {
+    parseInitialHash();
+    syncModeToggleUI();
+    await switchView(appState.view);
+    if (appState.view === "graph" && appState.selectedRecordId && appState.activeSlug) {
+      focusElement(appState.selectedRecordId, appState.activeSlug);
+      await handleInspectRecord(appState.activeSlug, appState.selectedRecordId, "node", {
+        label: appState.selectedRecordId,
+      });
     }
   });
 }
@@ -436,7 +491,7 @@ async function bootstrap() {
 
     await switchView(appState.view);
     if (appState.view === "graph" && appState.selectedRecordId && appState.activeSlug) {
-      focusElement(appState.selectedRecordId);
+      focusElement(appState.selectedRecordId, appState.activeSlug);
       await handleInspectRecord(appState.activeSlug, appState.selectedRecordId, "node", {
         label: appState.selectedRecordId,
       });

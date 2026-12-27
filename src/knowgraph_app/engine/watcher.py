@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from knowgraph_app.compiler.builder import BuildReport, CompilerBuilder
 
@@ -43,7 +43,7 @@ async def watch_and_recompile(
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=interval_s)
                 break
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
             try:
                 report = await asyncio.to_thread(builder.build, force=False)

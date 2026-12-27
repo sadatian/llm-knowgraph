@@ -8,11 +8,22 @@ services:
     ports:
       - "${KNOWGRAPH_PORT:-8420}:8420"
     environment:
+      - KNOWGRAPH_ENV=${KNOWGRAPH_ENV:-development}
+      - KNOWGRAPH_PORT=8420
+      - KNOWGRAPH_HOST=0.0.0.0
       - KNOWGRAPH_BACKEND=${KNOWGRAPH_BACKEND:-local}
+      - KNOWGRAPH_ROOT=/data/knowledge-graphs
+      - KNOWGRAPH_CACHE_DIR=/cache
+      - KNOWGRAPH_WATCH=${KNOWGRAPH_WATCH:-true}
+      - KNOWGRAPH_LAZY_BUILD=${KNOWGRAPH_LAZY_BUILD:-false}
       - KNOWGRAPH_GDRIVE_FOLDER_ID=${KNOWGRAPH_GDRIVE_FOLDER_ID:-}
       - KNOWGRAPH_GDRIVE_CREDENTIALS=/secrets/credentials.json
       # Store OAuth token in writable /cache volume so token refresh succeeds
       - KNOWGRAPH_GDRIVE_TOKEN=/cache/token.json
+      - KNOWGRAPH_GDRIVE_TOKEN_JSON=${KNOWGRAPH_GDRIVE_TOKEN_JSON:-}
+      - KNOWGRAPH_GDRIVE_SERVICE_ACCOUNT=${KNOWGRAPH_GDRIVE_SERVICE_ACCOUNT:-}
+      - KNOWGRAPH_RELOAD_TOKEN=${KNOWGRAPH_RELOAD_TOKEN:-}
+      - KNOWGRAPH_CORS_ORIGINS=${KNOWGRAPH_CORS_ORIGINS:-}
     volumes:
       # Mount your local knowledge-graphs/ folder strictly read-only
       - "${KNOWGRAPH_ROOT:-./tests/fixtures/sample_kg}:/data/knowledge-graphs:ro"
@@ -20,19 +31,6 @@ services:
       - knowgraph_cache:/cache
       # Optional: mount OAuth credentials directory strictly read-only
       - "${KNOWGRAPH_SECRETS_DIR:-./.secrets}:/secrets:ro"
-    command:
-      - serve
-      - --root
-      - /data/knowledge-graphs
-      - --cache-dir
-      - /cache
-      - --backend
-      - "${KNOWGRAPH_BACKEND:-local}"
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8420"
-      - --watch
     restart: unless-stopped
 
 volumes:

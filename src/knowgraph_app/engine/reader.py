@@ -33,12 +33,43 @@ def _sanitize_fts_query(raw: str) -> str:
     return " AND ".join(f'"{t}"*' for t in tokens[:12])
 
 
+def _accepts_encoding(accept_encoding: str, encoding: str) -> bool:
+    """Parse HTTP Accept-Encoding header respecting q=0 exclusions."""
+    if not accept_encoding:
+        return False
+    target = encoding.lower()
+    for part in accept_encoding.split(","):
+        pieces = [p.strip().lower() for p in part.split(";") if p.strip()]
+        if not pieces:
+            continue
+        name = pieces[0]
+        if name != target:
+            continue
+        q = 1.0
+        for param in pieces[1:]:
+            if param.startswith("q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 0.0
+        return q > 0.0
+    return False
+
+
 class CacheReader:
-    """Thread-safe read-only reader over .knowgraph_cache/."""
+    """Thread-safe read-only reader over .knowgraph_cache/ with in-memory hot artifact cache."""
+
+    _MAX_MEM_ARTIFACTS: int = 128
 
     def __init__(self, cache_dir: Path | str) -> None:
         self.cache_dir = Path(cache_dir).expanduser().resolve()
         self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._all_conns: set[sqlite3.Connection] = set()
+        self._mem_lock = threading.Lock()
+        self._manifest_sig: tuple[int, int] | None = None
+        self._manifest_cache: dict[str, Any] = {}
+        self._artifact_cache: dict[str, bytes] = {}
 
     def _conn(self) -> sqlite3.Connection:
         db_path = self.cache_dir / "store.sqlite"
@@ -48,6 +79,8 @@ class CacheReader:
         if conn is not None and bound_inode == cur_inode:
             return conn
         if conn is not None:
+            with self._conns_lock:
+                self._all_conns.discard(conn)
             try:
                 conn.close()
             except Exception:
@@ -57,6 +90,8 @@ class CacheReader:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA mmap_size = 268435456")
         conn.execute("PRAGMA query_only = ON")
+        with self._conns_lock:
+            self._all_conns.add(conn)
         self._local.conn = conn
         self._local.inode = cur_inode
         return conn
@@ -64,6 +99,8 @@ class CacheReader:
     def close_thread_conn(self) -> None:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
         if conn is not None:
+            with self._conns_lock:
+                self._all_conns.discard(conn)
             try:
                 conn.close()
             except Exception:
@@ -71,11 +108,46 @@ class CacheReader:
             self._local.conn = None
             self._local.inode = None
 
-    def get_manifest(self) -> dict[str, Any]:
+    def invalidate_memory_cache(self) -> None:
+        """Clear in-memory manifest and precompressed artifact caches."""
+        with self._mem_lock:
+            self._manifest_sig = None
+            self._manifest_cache = {}
+            self._artifact_cache.clear()
+
+    def close_all_conns(self) -> None:
+        """Close all tracked SQLite connections across worker threads and clear RAM caches."""
+        self.invalidate_memory_cache()
+        with self._conns_lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._local.conn = None
+        self._local.inode = None
+
+    def _sync_manifest_locked(self) -> dict[str, Any]:
         mpath = self.cache_dir / "manifest.json"
-        if not mpath.is_file():
+        try:
+            st = mpath.stat()
+        except OSError:
+            self._manifest_sig = None
+            self._manifest_cache = {}
+            self._artifact_cache.clear()
             return {}
-        return loads(mpath.read_bytes())
+        sig = (st.st_mtime_ns, st.st_size)
+        if sig != self._manifest_sig:
+            self._manifest_cache = loads(mpath.read_bytes())
+            self._artifact_cache.clear()
+            self._manifest_sig = sig
+        return self._manifest_cache
+
+    def get_manifest(self) -> dict[str, Any]:
+        with self._mem_lock:
+            return self._sync_manifest_locked()
 
     def get_etag(
         self,
@@ -94,7 +166,7 @@ class CacheReader:
             opaque = hashlib.sha256(f"{tenant_salt}|{base}|{suffix or ''}".encode()).hexdigest()[:32]
             return f'"{opaque}"'
         if suffix:
-            sh = hashlib.sha256(suffix.encode("utf-8")).hexdigest()[:16]
+            sh = hashlib.sha256(suffix.encode()).hexdigest()[:16]
             return f'"{base}:{sh}"'
         return f'"{base}"'
 
@@ -111,28 +183,36 @@ class CacheReader:
 
     def read_raw_artifact(self, relpath: str) -> bytes | None:
         target = self._safe_artifact_path(relpath)
-        if target is None or not target.is_file():
+        if target is None:
             return None
-        return target.read_bytes()
+        with self._mem_lock:
+            self._sync_manifest_locked()
+            cached = self._artifact_cache.get(relpath)
+            if cached is not None:
+                return cached
+        if not target.is_file():
+            return None
+        data = target.read_bytes()
+        with self._mem_lock:
+            if len(self._artifact_cache) < self._MAX_MEM_ARTIFACTS:
+                self._artifact_cache[relpath] = data
+        return data
 
     def get_precompressed_artifact(
         self, relpath: str, accept_encoding: str = ""
     ) -> tuple[bytes | None, str | None]:
-        """Return (raw_or_compressed_bytes, content_encoding) from pre-compiled files."""
-        ae = (accept_encoding or "").lower()
-        base = self._safe_artifact_path(relpath)
-        if base is None:
-            return None, None
-        if "br" in ae:
-            br = base.with_name(base.name + ".br")
-            if br.is_file():
-                return br.read_bytes(), "br"
-        if "gzip" in ae:
-            gz = base.with_name(base.name + ".gz")
-            if gz.is_file():
-                return gz.read_bytes(), "gzip"
-        if base.is_file():
-            return base.read_bytes(), None
+        """Return (raw_or_compressed_bytes, content_encoding) from RAM-cached pre-compiled files."""
+        if _accepts_encoding(accept_encoding, "br"):
+            br_bytes = self.read_raw_artifact(relpath + ".br")
+            if br_bytes is not None:
+                return br_bytes, "br"
+        if _accepts_encoding(accept_encoding, "gzip"):
+            gz_bytes = self.read_raw_artifact(relpath + ".gz")
+            if gz_bytes is not None:
+                return gz_bytes, "gzip"
+        raw = self.read_raw_artifact(relpath)
+        if raw is not None:
+            return raw, None
         return None, None
 
     @staticmethod
@@ -196,36 +276,35 @@ class CacheReader:
     def get_incident_edges(
         self, slug: str, node_id: str, mode: str = "folded"
     ) -> list[dict[str, Any]]:
-        """Return all incident edges (incoming and outgoing) for a node."""
+        """Return all incident edges (incoming and outgoing) for a node using indexed edge_src/edge_dst."""
         safe_mode = "canonical" if mode == "canonical" else "folded"
         rows = self._conn().execute(
             """
-            SELECT record_id, edge_rel, status, polarity, confidence, delta_state, payload_json
+            SELECT record_id, edge_rel, edge_src, edge_dst, status, polarity, confidence, delta_state
             FROM records
             WHERE graph_id = ? AND mode = ? AND record_type = 'edge'
+              AND (edge_src = ? OR edge_dst = ?)
             """,
-            (slug, safe_mode),
+            (slug, safe_mode, node_id, node_id),
         ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
-            p = loads(r["payload_json"])
-            src = str(p.get("src") or "")
-            dst = str(p.get("dst") or "")
-            if src == node_id or dst == node_id:
-                out.append(
-                    {
-                        "id": r["record_id"],
-                        "src": src,
-                        "dst": dst,
-                        "rel": r["edge_rel"] or p.get("rel", ""),
-                        "direction": "out" if src == node_id else "in",
-                        "other_id": dst if src == node_id else src,
-                        "status": r["status"] or "active",
-                        "polarity": r["polarity"] or "asserted",
-                        "confidence": r["confidence"],
-                        "delta_state": r["delta_state"] or "base",
-                    }
-                )
+            src = str(r["edge_src"] or "")
+            dst = str(r["edge_dst"] or "")
+            out.append(
+                {
+                    "id": r["record_id"],
+                    "src": src,
+                    "dst": dst,
+                    "rel": r["edge_rel"] or "",
+                    "direction": "out" if src == node_id else "in",
+                    "other_id": dst if src == node_id else src,
+                    "status": r["status"] or "active",
+                    "polarity": r["polarity"] or "asserted",
+                    "confidence": r["confidence"],
+                    "delta_state": r["delta_state"] or "base",
+                }
+            )
         out.sort(key=lambda e: (e["direction"], e["rel"], e["other_id"]))
         return out
 

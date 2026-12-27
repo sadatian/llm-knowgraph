@@ -7,7 +7,12 @@ from pathlib import Path
 
 from knowgraph_app.compiler.builder import CompilerBuilder
 from knowgraph_app.compiler.fold import build_canonical_state, fold_graph_with_deltas
-from knowgraph_app.compiler.loader import ParsedDeltaFile, ParsedRecord, parse_delta_jsonl, parse_graph_jsonl
+from knowgraph_app.compiler.loader import (
+    ParsedDeltaFile,
+    ParsedRecord,
+    parse_delta_jsonl,
+    parse_graph_jsonl,
+)
 from knowgraph_app.engine.analytics import replay_graph_up_to
 from knowgraph_app.engine.reader import CacheReader
 from knowgraph_app.storage.local_fs import LocalFSBackend

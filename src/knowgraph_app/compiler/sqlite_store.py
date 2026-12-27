@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS records (
     record_type TEXT NOT NULL,
     node_type TEXT,
     edge_rel TEXT,
+    edge_src TEXT,
+    edge_dst TEXT,
     label TEXT,
     status TEXT,
     polarity TEXT,
@@ -39,6 +41,10 @@ CREATE INDEX IF NOT EXISTS idx_records_graph_mode_type
     ON records (graph_id, mode, record_type);
 CREATE INDEX IF NOT EXISTS idx_records_filters
     ON records (graph_id, mode, node_type, status, evidence_tier);
+CREATE INDEX IF NOT EXISTS idx_records_edge_src
+    ON records (graph_id, mode, edge_src) WHERE record_type = 'edge';
+CREATE INDEX IF NOT EXISTS idx_records_edge_dst
+    ON records (graph_id, mode, edge_dst) WHERE record_type = 'edge';
 
 CREATE TABLE IF NOT EXISTS deltas (
     graph_id TEXT NOT NULL,
@@ -135,6 +141,8 @@ def write_graph_state_rows(conn: sqlite3.Connection, state: GraphState) -> None:
             "_meta",
             None,
             None,
+            None,
+            None,
             str(m.data.get("title") or slug),
             "active",
             None,
@@ -160,6 +168,8 @@ def write_graph_state_rows(conn: sqlite3.Connection, state: GraphState) -> None:
                 nid,
                 "node",
                 d.get("type"),
+                None,
+                None,
                 None,
                 d.get("label") or nid,
                 d.get("status"),
@@ -202,6 +212,8 @@ def write_graph_state_rows(conn: sqlite3.Connection, state: GraphState) -> None:
                 "edge",
                 None,
                 d.get("rel"),
+                str(d.get("src") or ""),
+                str(d.get("dst") or ""),
                 edge_label,
                 d.get("status"),
                 d.get("polarity"),
@@ -239,6 +251,8 @@ def write_graph_state_rows(conn: sqlite3.Connection, state: GraphState) -> None:
                 "conflict",
                 d.get("kind"),
                 None,
+                None,
+                None,
                 cid,
                 d.get("status"),
                 None,
@@ -268,10 +282,11 @@ def write_graph_state_rows(conn: sqlite3.Connection, state: GraphState) -> None:
     conn.executemany(
         """
         INSERT OR REPLACE INTO records (
-            graph_id, mode, record_id, record_type, node_type, edge_rel, label,
+            graph_id, mode, record_id, record_type, node_type, edge_rel,
+            edge_src, edge_dst, label,
             status, polarity, evidence_tier, confidence, delta_state,
             origin_file, origin_line, payload_json, lineage_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         rows,
     )
