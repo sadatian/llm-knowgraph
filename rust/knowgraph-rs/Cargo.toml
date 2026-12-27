@@ -1,0 +1,66 @@
+[package]
+name = "knowgraph-rs"
+version = "3.0.0"
+edition = "2021"
+description = "High-performance read-only AOT explorer, auditor, and Delta Draft Studio for knowledge-graphs/ (Rust pico runtime)"
+publish = false
+
+[features]
+default = ["watch"]
+watch = ["dep:notify"]
+
+[dependencies]
+# Async runtime & HTTP server
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs"] }
+axum = { version = "0.8", features = ["query", "json"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "compression-br", "compression-gzip", "set-header"] }
+http = "1"
+bytes = "1"
+
+# Lock-free state & concurrency
+arc-swap = "1"
+parking_lot = "0.12"
+async-trait = "0.1"
+
+# Serialization, regex, time
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+url = "2"
+
+# Crypto & encoding (pure Rust, zero OpenSSL)
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+getrandom = "0.3"
+subtle = "2"
+
+# Pre-compression (pure Rust)
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+brotli = { version = "7", default-features = false, features = ["std"] }
+
+# Async HTTP/2 Google Drive & RS256 Service Account JWT (pure Rustls)
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json"] }
+jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+
+# CLI & logging
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Optional local file watcher
+notify = { version = "7", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+http-body-util = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

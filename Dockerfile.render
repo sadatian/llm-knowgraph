@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1.7
+# Ultra-slim Pico Rust Dockerfile for Render Free Tier (512MB RAM, 0.1 CPU, 15m spin-down)
+
+FROM rust:1-slim-bookworm AS builder
+
+WORKDIR /build
+
+# Cache dependencies first
+COPY rust/knowgraph-rs/Cargo.toml rust/knowgraph-rs/Cargo.lock* ./
+RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && echo '' > src/lib.rs \
+    && cargo build --release --no-default-features \
+    && rm -rf src
+
+# Build real pico binary (opt-level=z, fat LTO, panic=abort, stripped, zero C/OpenSSL deps)
+COPY rust/knowgraph-rs/src ./src
+RUN touch src/main.rs src/lib.rs \
+    && cargo build --release --no-default-features \
+    && strip target/release/knowgraph-rs || true
+
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+
+ENV KNOWGRAPH_ENV=production \
+    KNOWGRAPH_HEADLESS=true \
+    KNOWGRAPH_HOST=0.0.0.0 \
+    KNOWGRAPH_STATIC_DIR=/app/static \
+    KNOWGRAPH_ROOT=/data/knowledge-graphs \
+    KNOWGRAPH_LAZY_BUILD=true \
+    KNOWGRAPH_HIDE_PATHS=true \
+    KNOWGRAPH_PRECOMPRESS_GZIP=true \
+    PORT=8080
+
+WORKDIR /app
+
+COPY --from=builder /build/target/release/knowgraph-rs /app/knowgraph-rs
+COPY src/knowgraph_app/static /app/static
+
+EXPOSE 8080
+
+ENTRYPOINT ["/app/knowgraph-rs", "serve"]

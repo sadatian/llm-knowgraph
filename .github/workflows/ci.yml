@@ -34,3 +34,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build Docker image
         run: docker build -t knowgraph-app:ci .
+
+  rust-test-and-pico-docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Rust clippy & tests
+        working-directory: rust/knowgraph-rs
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+      - name: Build Pico Rust Docker image
+        run: docker build -f Dockerfile.render -t knowgraph-rs:pico-ci .

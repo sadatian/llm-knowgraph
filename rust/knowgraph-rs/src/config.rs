@@ -1,0 +1,267 @@
+//! Runtime and compiler configuration for knowgraph-rs.
+
+use std::env;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendType {
+    Local,
+    GDrive,
+}
+
+impl BackendType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BackendType::Local => "local",
+            BackendType::GDrive => "gdrive",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("gdrive") {
+            BackendType::GDrive
+        } else {
+            BackendType::Local
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub root: PathBuf,
+    pub cache_dir: PathBuf,
+    pub static_dir: Option<PathBuf>,
+    pub backend: BackendType,
+    pub gdrive_folder_id: Option<String>,
+    pub gdrive_folder_name: String,
+    pub gdrive_credentials: PathBuf,
+    pub gdrive_token: PathBuf,
+    pub gdrive_client_id: Option<String>,
+    pub gdrive_client_secret: Option<String>,
+    pub gdrive_redirect_uri: Option<String>,
+    pub session_secret: Option<String>,
+    pub session_ttl_seconds: u64,
+    pub cookie_secure: Option<bool>,
+    pub gdrive_token_json: Option<String>,
+    pub gdrive_service_account: Option<String>,
+    pub headless: bool,
+    pub watch: bool,
+    pub watch_interval_ms: u64,
+    pub layout_engine: String,
+    pub parallel_workers: usize,
+    pub host: String,
+    pub port: u16,
+    pub log_level: String,
+    pub precompress_gzip: bool,
+    pub cors_origins: Vec<String>,
+    pub reload_token: Option<String>,
+    pub hide_paths: bool,
+    pub lazy_build: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            root: PathBuf::from("./knowledge-graphs"),
+            cache_dir: PathBuf::from(".knowgraph_cache"),
+            static_dir: None,
+            backend: BackendType::Local,
+            gdrive_folder_id: None,
+            gdrive_folder_name: "knowledge-graphs".to_string(),
+            gdrive_credentials: PathBuf::from("credentials.json"),
+            gdrive_token: PathBuf::from("token.json"),
+            gdrive_client_id: None,
+            gdrive_client_secret: None,
+            gdrive_redirect_uri: None,
+            session_secret: None,
+            session_ttl_seconds: 8 * 3600,
+            cookie_secure: None,
+            gdrive_token_json: None,
+            gdrive_service_account: None,
+            headless: false,
+            watch: false,
+            watch_interval_ms: 500,
+            layout_engine: "auto".to_string(),
+            parallel_workers: 0,
+            host: "127.0.0.1".to_string(),
+            port: 8420,
+            log_level: "info".to_string(),
+            precompress_gzip: true,
+            cors_origins: Vec::new(),
+            reload_token: None,
+            hide_paths: false,
+            lazy_build: false,
+        }
+    }
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_bool_str(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+impl AppConfig {
+    /// Build configuration from KNOWGRAPH_* and standard cloud (PORT) environment variables.
+    pub fn from_env() -> Self {
+        let root = env_non_empty("KNOWGRAPH_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("./knowledge-graphs"));
+        let cache_dir = env_non_empty("KNOWGRAPH_CACHE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".knowgraph_cache"));
+        let static_dir = env_non_empty("KNOWGRAPH_STATIC_DIR").map(PathBuf::from);
+        let backend = env_non_empty("KNOWGRAPH_BACKEND")
+            .map(|v| BackendType::parse(&v))
+            .unwrap_or(BackendType::Local);
+
+        let cookie_secure = env_non_empty("KNOWGRAPH_COOKIE_SECURE")
+            .and_then(|v| parse_bool_str(&v));
+
+        let cloud_port = env_non_empty("PORT");
+        let port = env_non_empty("KNOWGRAPH_PORT")
+            .or_else(|| cloud_port.clone())
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(8420);
+
+        let default_host = if cloud_port.is_some() {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        };
+        let host = env_non_empty("KNOWGRAPH_HOST").unwrap_or_else(|| default_host.to_string());
+
+        let cors_origins = env_non_empty("KNOWGRAPH_CORS_ORIGINS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let is_prod = env_non_empty("KNOWGRAPH_ENV")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "prod" | "production" | "cloud"))
+            .unwrap_or(false);
+
+        let headless = env_non_empty("KNOWGRAPH_HEADLESS")
+            .and_then(|v| parse_bool_str(&v))
+            .unwrap_or_else(|| {
+                is_prod || env_non_empty("K_SERVICE").is_some() || cloud_port.is_some()
+            });
+
+        let hide_paths = env_non_empty("KNOWGRAPH_HIDE_PATHS")
+            .and_then(|v| parse_bool_str(&v))
+            .unwrap_or(is_prod);
+
+        let session_ttl_seconds = env_non_empty("KNOWGRAPH_SESSION_TTL_SECONDS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(8 * 3600);
+
+        let watch = env_non_empty("KNOWGRAPH_WATCH")
+            .and_then(|v| parse_bool_str(&v))
+            .unwrap_or(false);
+
+        let watch_interval_ms = env_non_empty("KNOWGRAPH_WATCH_INTERVAL_MS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(500);
+
+        let layout_engine = env_non_empty("KNOWGRAPH_LAYOUT_ENGINE")
+            .unwrap_or_else(|| "auto".to_string());
+
+        let parallel_workers = env_non_empty("KNOWGRAPH_PARALLEL_WORKERS")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+
+        let log_level = env_non_empty("KNOWGRAPH_LOG_LEVEL")
+            .unwrap_or_else(|| "info".to_string());
+
+        let precompress_gzip = env_non_empty("KNOWGRAPH_PRECOMPRESS_GZIP")
+            .and_then(|v| parse_bool_str(&v))
+            .unwrap_or(true);
+
+        let lazy_build = env_non_empty("KNOWGRAPH_LAZY_BUILD")
+            .and_then(|v| parse_bool_str(&v))
+            .unwrap_or(false);
+
+        Self {
+            root,
+            cache_dir,
+            static_dir,
+            backend,
+            gdrive_folder_id: env_non_empty("KNOWGRAPH_GDRIVE_FOLDER_ID"),
+            gdrive_folder_name: env_non_empty("KNOWGRAPH_GDRIVE_FOLDER_NAME")
+                .unwrap_or_else(|| "knowledge-graphs".to_string()),
+            gdrive_credentials: env_non_empty("KNOWGRAPH_GDRIVE_CREDENTIALS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("credentials.json")),
+            gdrive_token: env_non_empty("KNOWGRAPH_GDRIVE_TOKEN")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("token.json")),
+            gdrive_client_id: env_non_empty("KNOWGRAPH_GDRIVE_CLIENT_ID"),
+            gdrive_client_secret: env_non_empty("KNOWGRAPH_GDRIVE_CLIENT_SECRET"),
+            gdrive_redirect_uri: env_non_empty("KNOWGRAPH_GDRIVE_REDIRECT_URI"),
+            session_secret: env_non_empty("KNOWGRAPH_SESSION_SECRET"),
+            session_ttl_seconds,
+            cookie_secure,
+            gdrive_token_json: env_non_empty("KNOWGRAPH_GDRIVE_TOKEN_JSON"),
+            gdrive_service_account: env_non_empty("KNOWGRAPH_GDRIVE_SERVICE_ACCOUNT"),
+            headless,
+            watch,
+            watch_interval_ms,
+            layout_engine,
+            parallel_workers,
+            host,
+            port,
+            log_level,
+            precompress_gzip,
+            cors_origins,
+            reload_token: env_non_empty("KNOWGRAPH_RELOAD_TOKEN"),
+            hide_paths,
+            lazy_build,
+        }
+    }
+
+    pub fn resolved_root(&self) -> PathBuf {
+        expand_tilde(&self.root)
+    }
+
+    pub fn resolved_static_dir(&self) -> Option<PathBuf> {
+        if let Some(ref p) = self.static_dir {
+            let expanded = expand_tilde(p);
+            if expanded.is_dir() {
+                return Some(expanded);
+            }
+        }
+        // Standard fallback locations: Docker /app/static, repo root, or crate dir
+        for candidate in [
+            Path::new("/app/static"),
+            Path::new("src/knowgraph_app/static"),
+            Path::new("../../src/knowgraph_app/static"),
+        ] {
+            if candidate.is_dir() {
+                return Some(candidate.to_path_buf());
+            }
+        }
+        None
+    }
+}
+
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    path.to_path_buf()
+}

@@ -10,7 +10,9 @@ __pycache__/
 .mypy_cache/
 .benchmarks/
 .knowgraph_cache/
+.codegraph/
 .prev_revisions/
+rust/knowgraph-rs/target/
 dist/
 build/
 *.egg-info/

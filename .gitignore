@@ -27,6 +27,9 @@ token.json
 .env.*
 !.env.example
 
+# Rust build artifacts
+rust/knowgraph-rs/target/
+
 # OS / IDE
 .DS_Store
 Thumbs.db

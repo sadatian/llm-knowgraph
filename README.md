@@ -28,6 +28,7 @@ A strictly **read-only**, high-performance Ahead-of-Time (AOT) explorer, hygiene
 - [Web Explorer & Keyboard Shortcuts](#web-explorer--keyboard-shortcuts)
 - [Project Structure](#project-structure)
 - [Development, Testing & Benchmarks](#development-testing--benchmarks)
+- [Deployment](#deployment) (dev · Python · Rust)
 - [Design Principles & Non-Goals](#design-principles--non-goals)
 - [License](#license)
 
@@ -317,6 +318,104 @@ uv run pytest tests/test_benchmarks.py --benchmark-only
 # Lint & check formatting with Ruff
 uv run ruff check src tests
 ```
+
+---
+
+## Deployment
+
+Two interchangeable runtimes serve the same 26-endpoint API and the same static UI (`src/knowgraph_app/static/`): the **Python** app (FastAPI) and the **Rust** "pico" build (`rust/knowgraph-rs`). Both are strictly read-only against `knowledge-graphs/`.
+
+### Shared configuration
+
+| Variable | Purpose |
+| :--- | :--- |
+| `KNOWGRAPH_ROOT` | Knowledge-graph folder (default for local backend) |
+| `KNOWGRAPH_BACKEND` | `local` or `gdrive` |
+| `PORT` / `KNOWGRAPH_PORT`, `KNOWGRAPH_HOST` | Bind port/host (host defaults to `0.0.0.0` when `PORT` is set) |
+| `KNOWGRAPH_ENV=production` | Implies headless + hidden filesystem paths |
+| `KNOWGRAPH_LAZY_BUILD`, `KNOWGRAPH_PRECOMPRESS_GZIP`, `KNOWGRAPH_HIDE_PATHS` | Build/serving behaviour |
+| `KNOWGRAPH_RELOAD_TOKEN` | Bearer / `X-Knowgraph-Reload-Token` secret for `POST /api/v1/reload` |
+| `KNOWGRAPH_GDRIVE_FOLDER_ID`, `KNOWGRAPH_GDRIVE_TOKEN_JSON` / `_SERVICE_ACCOUNT` | Drive access (headless) |
+| `KNOWGRAPH_GDRIVE_CLIENT_ID`, `_CLIENT_SECRET`, `_REDIRECT_URI`, `KNOWGRAPH_SESSION_SECRET`, `KNOWGRAPH_COOKIE_SECURE` | Browser OAuth (redirect URI must be `<public-url>/api/v1/auth/gdrive/callback`) |
+
+Health probes for both runtimes: `/healthz` (liveness) and `/readyz` (readiness). See [`.env.example`](.env.example) for the full list.
+
+### 1. Dev deployment (local)
+
+```bash
+# Python (hot reload of data via --watch)
+uv sync --extra dev --extra gdrive
+uv run knowgraph serve --root tests/fixtures/sample_kg --watch     # http://127.0.0.1:8420
+
+# Python tests / lint
+uv run pytest -m "not benchmark" -v
+uv run ruff check src tests
+
+# Rust (from repo root)
+cd rust/knowgraph-rs
+cargo build --release          # includes the `watch` feature
+KNOWGRAPH_ROOT=../../tests/fixtures/sample_kg \
+KNOWGRAPH_STATIC_DIR=../../src/knowgraph_app/static \
+  ./target/release/knowgraph-rs serve --port 8420 --watch
+cargo test && cargo clippy --all-targets -- -D warnings
+cd ../.. && uv run pytest tests/test_rust_parity.py              # Python vs Rust parity (needs built binary)
+
+# Containerized dev (read-only mount of a local folder)
+KNOWGRAPH_ROOT=./tests/fixtures/sample_kg docker compose up --build
+```
+
+For Google Drive locally, run `uv run python scripts/gdrive-auth-setup.py` once (see [Google Drive Setup](#google-drive-setup---backend-gdrive)).
+
+### 2. Python deployment
+
+**Docker** (non-root, honors `$PORT`, healthcheck on `/healthz`):
+
+```bash
+docker build -t knowgraph-app .
+docker run -p 8080:8080 -e PORT=8080 -e KNOWGRAPH_ENV=production \
+  -v /path/to/knowledge-graphs:/data/knowledge-graphs:ro \
+  -v knowgraph-cache:/cache knowgraph-app
+```
+
+**Docker Compose:** `docker compose up -d` (mounts `${KNOWGRAPH_ROOT}` read-only, cache volume at `/cache`, secrets at `/secrets:ro`).
+
+**Google Cloud Run:** `gcloud builds submit --config deploy/cloudbuild.yaml`, then deploy with `deploy/cloud-run.yaml`. Provide secrets `knowgraph-gdrive-token` and `knowgraph-reload-token` via Secret Manager.
+
+**Render (Python):** in [`render.yaml`](render.yaml) set `dockerfilePath: ./Dockerfile` and add the Python-only vars `KNOWGRAPH_CACHE_DIR=/tmp/knowgraph_cache`, `KNOWGRAPH_LAYOUT_ENGINE=igraph`, `KNOWGRAPH_PARALLEL_WORKERS=1`, `MALLOC_ARENA_MAX=2`.
+
+### 3. Rust deployment (`knowgraph-rs`)
+
+The Rust runtime keeps the compiled graph in memory (no disk cache), so it ignores `KNOWGRAPH_CACHE_DIR`, `KNOWGRAPH_LAYOUT_ENGINE` and `KNOWGRAPH_PARALLEL_WORKERS`. It needs the static UI directory via `KNOWGRAPH_STATIC_DIR` (fallbacks: `/app/static`, `src/knowgraph_app/static`).
+
+**Bare binary:**
+
+```bash
+cd rust/knowgraph-rs
+cargo build --release --no-default-features    # pico cloud binary (no file watcher; `--watch` unavailable)
+# cargo build --release                        # with --watch support
+KNOWGRAPH_ROOT=/data/kg KNOWGRAPH_STATIC_DIR=/srv/static ./target/release/knowgraph-rs serve --host 0.0.0.0 --port 8080
+./target/release/knowgraph-rs build --root /data/kg     # compile + print telemetry
+./target/release/knowgraph-rs audit --root /data/kg     # hygiene audit
+```
+
+**Docker (distroless, non-root):**
+
+```bash
+docker build -f Dockerfile.render -t knowgraph-rs:pico .
+docker run -p 8080:8080 -e KNOWGRAPH_BACKEND=local \
+  -v /path/to/knowledge-graphs:/data/knowledge-graphs:ro knowgraph-rs:pico
+```
+
+**Render (default `render.yaml`):** builds `Dockerfile.render` as a free-tier web service with `KNOWGRAPH_BACKEND=gdrive`, `LAZY_BUILD`, `PRECOMPRESS_GZIP`, `HIDE_PATHS`. In the Render dashboard set the secrets `KNOWGRAPH_GDRIVE_FOLDER_ID` and `KNOWGRAPH_GDRIVE_TOKEN_JSON` (`KNOWGRAPH_RELOAD_TOKEN` is auto-generated). For browser OAuth instead, also set the client id/secret/redirect URI and `KNOWGRAPH_SESSION_SECRET`.
+
+Measured on the sample graph (release, `--no-default-features`): 6.4 MB binary, ~9 MB RSS, ~7 ms AOT compile, ~0.5 ms median skeleton response over loopback. (Container image size has not been measured.)
+
+| | Python | Rust |
+| :--- | :--- | :--- |
+| Store | SQLite cache on disk | In-memory |
+| `--watch` | yes | only with default `watch` feature |
+| Image base | `python:3.12-slim` | `distroless/cc-debian12` |
+| Default port | 8420 (local) / `$PORT` | 8420 (local) / `$PORT` (8080 in image) |
 
 ---
 

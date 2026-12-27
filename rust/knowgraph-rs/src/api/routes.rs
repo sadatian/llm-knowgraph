@@ -1,0 +1,925 @@
+//! Versioned read-only REST API (/api/v1) with lock-free ArcSwap reads, precompressed Bytes, and ETag/304.
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use subtle::ConstantTimeEq;
+
+use crate::api::{
+    accept_encoding_str, enforce_csrf_if_authenticated, error_response, etag_matches,
+    json_bytes_response, json_obj_response, resolve_context, AppState,
+};
+use crate::engine::analytics::{
+    compute_archive_diff, extract_ego, find_shortest_path, replay_graph_up_to,
+};
+use crate::engine::delta_studio::validate_and_preview_delta;
+use crate::models::{slug_re, DeltaDraftRequest};
+use crate::store::compiled::{compiler_version, CompiledStore, ListRecordsParams};
+use crate::store::search::SearchQuery;
+use crate::VERSION;
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/v1/health", get(get_health))
+        .route("/api/v1/schema", get(get_schema))
+        .route("/api/v1/meta", get(get_meta))
+        .route("/api/v1/overview", get(get_overview))
+        .route("/api/v1/graphs/{slug}/skeleton", get(get_graph_skeleton))
+        .route("/api/v1/graphs/{slug}/records", get(list_graph_records))
+        .route(
+            "/api/v1/graphs/{slug}/records/{*record_id}",
+            get(get_graph_record),
+        )
+        .route("/api/v1/graphs/{slug}/replay", get(replay_graph))
+        .route("/api/v1/graphs/{slug}/ego/{*node_id}", get(get_graph_ego))
+        .route("/api/v1/graphs/{slug}/path", get(get_shortest_path))
+        .route("/api/v1/graphs/{slug}/deltas", get(get_graph_deltas))
+        .route("/api/v1/graphs/{slug}/raw", get(get_graph_raw))
+        .route("/api/v1/audit", get(get_audit))
+        .route("/api/v1/search", get(search_records))
+        .route("/api/v1/archive", get(list_archive))
+        .route("/api/v1/archive/{filename}", get(get_archive_file))
+        .route("/api/v1/reload", post(post_reload))
+        .route("/api/v1/delta-studio/validate", post(post_delta_studio_validate))
+}
+
+fn validate_slug(slug: &str) -> Result<(), Response> {
+    if !slug_re().is_match(slug) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid graph slug '{slug}'"),
+        ));
+    }
+    Ok(())
+}
+
+fn require_store(ctx: &crate::auth::tenant::TenantContext) -> Result<Arc<CompiledStore>, Response> {
+    ctx.store_handle
+        .load()
+        .ok_or_else(|| error_response(StatusCode::SERVICE_UNAVAILABLE, "Cache is still warming"))
+}
+
+async fn get_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let ctx_opt = match resolve_context(&state, &headers, false).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let Some(ctx) = ctx_opt else {
+        let payload = json!({
+            "status": "auth_required",
+            "version": VERSION,
+            "read_only": true,
+            "ready": state.ready.load(Ordering::Relaxed),
+            "backend": { "backend": "gdrive", "read_only": true, "selected": false },
+            "schema_version": "1.1.1",
+            "compiler_version": compiler_version(),
+            "slug_count": 0,
+            "slugs": [],
+            "built_at": "",
+            "last_build_ms": 0.0,
+            "cache_hit": false,
+            "dirty_slugs": [],
+            "global_hash": "",
+        });
+        return json_obj_response(&headers, &payload, None, true);
+    };
+
+    let mut backend_info = ctx.storage.describe();
+    if state.config.hide_paths {
+        if let Some(obj) = backend_info.as_object_mut() {
+            obj.remove("root");
+            if obj.get("folder_id").and_then(|v| v.as_str()).is_some() {
+                obj.insert("folder_id".to_string(), json!("<redacted>"));
+            }
+        }
+    }
+
+    let store_opt = ctx.store_handle.load();
+    let (schema_ver, slugs, built_at, last_ms, cache_hit, dirty, ghash) = match store_opt {
+        Some(ref s) => (
+            s.schema_version.clone(),
+            s.fingerprint.slug_hashes.keys().cloned().collect::<Vec<_>>(),
+            s.built_at.clone(),
+            s.last_report.elapsed_ms,
+            s.last_report.cache_hit,
+            s.last_report.dirty_slugs.clone(),
+            s.fingerprint.global_hash.clone(),
+        ),
+        None => (
+            "1.1.1".to_string(),
+            Vec::new(),
+            String::new(),
+            0.0,
+            false,
+            Vec::new(),
+            String::new(),
+        ),
+    };
+
+    let payload = json!({
+        "status": "ok",
+        "version": VERSION,
+        "read_only": true,
+        "ready": state.ready.load(Ordering::Relaxed) || store_opt.is_some(),
+        "backend": backend_info,
+        "schema_version": schema_ver,
+        "compiler_version": compiler_version(),
+        "slug_count": slugs.len(),
+        "slugs": slugs,
+        "built_at": built_at,
+        "last_build_ms": last_ms,
+        "cache_hit": cache_hit,
+        "dirty_slugs": dirty,
+        "global_hash": ghash,
+    });
+    json_obj_response(&headers, &payload, None, ctx.is_private)
+}
+
+async fn get_schema(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let (bytes, enc) = store.schema_compiled.select(accept_encoding_str(&headers));
+    let etag = store.get_etag(
+        None,
+        Some(&format!("schema:{}", enc.unwrap_or("raw"))),
+        Some(&ctx.tenant_key),
+    );
+    json_bytes_response(&headers, bytes, Some(&etag), enc, ctx.is_private)
+}
+
+async fn get_meta(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let (bytes, enc) = store.meta_graph.select(accept_encoding_str(&headers));
+    let etag = store.get_etag(
+        None,
+        Some(&format!("meta:{}", enc.unwrap_or("raw"))),
+        Some(&ctx.tenant_key),
+    );
+    json_bytes_response(&headers, bytes, Some(&etag), enc, ctx.is_private)
+}
+
+async fn get_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let (bytes, enc) = store.overview_supergraph.select(accept_encoding_str(&headers));
+    let etag = store.get_etag(
+        None,
+        Some(&format!("overview:{}", enc.unwrap_or("raw"))),
+        Some(&ctx.tenant_key),
+    );
+    json_bytes_response(&headers, bytes, Some(&etag), enc, ctx.is_private)
+}
+
+#[derive(Deserialize)]
+struct SkeletonQuery {
+    #[serde(default = "default_folded")]
+    mode: String,
+    #[serde(default = "default_force")]
+    layout: String,
+}
+
+fn default_folded() -> String {
+    "folded".to_string()
+}
+fn default_force() -> String {
+    "force".to_string()
+}
+
+async fn get_graph_skeleton(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    Query(q): Query<SkeletonQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = validate_slug(&slug) {
+        return r;
+    }
+    if q.mode != "folded" && q.mode != "canonical" {
+        return error_response(StatusCode::UNPROCESSABLE_ENTITY, "Invalid mode");
+    }
+    if !matches!(q.layout.as_str(), "force" | "hierarchical" | "concentric") {
+        return error_response(StatusCode::UNPROCESSABLE_ENTITY, "Invalid layout");
+    }
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(sdata) = store.slugs.get(&slug) else {
+        return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
+    };
+    let mdata = if q.mode == "canonical" {
+        &sdata.canonical
+    } else {
+        &sdata.folded
+    };
+    let Some(art) = mdata.skeletons.get(q.layout.as_str()) else {
+        return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
+    };
+    let (bytes, enc) = art.select(accept_encoding_str(&headers));
+    let etag = store.get_etag(
+        Some(&slug),
+        Some(&format!("skel:{}:{}:{}", q.mode, q.layout, enc.unwrap_or("raw"))),
+        Some(&ctx.tenant_key),
+    );
+    json_bytes_response(&headers, bytes, Some(&etag), enc, ctx.is_private)
+}
+
+#[derive(Deserialize)]
+struct ListRecordsQuery {
+    #[serde(default = "default_folded")]
+    mode: String,
+    record_type: Option<String>,
+    node_type: Option<String>,
+    edge_rel: Option<String>,
+    status: Option<String>,
+    polarity: Option<String>,
+    evidence_tier: Option<String>,
+    delta_state: Option<String>,
+    min_confidence: Option<f64>,
+    q: Option<String>,
+    #[serde(default = "default_sort_by")]
+    sort_by: String,
+    #[serde(default = "default_sort_dir")]
+    sort_dir: String,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "default_limit_100")]
+    limit: usize,
+}
+
+fn default_sort_by() -> String {
+    "record_id".to_string()
+}
+fn default_sort_dir() -> String {
+    "asc".to_string()
+}
+fn default_limit_100() -> usize {
+    100
+}
+
+async fn list_graph_records(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    Query(q): Query<ListRecordsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = validate_slug(&slug) {
+        return r;
+    }
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let etag = store.get_etag(
+        Some(&slug),
+        Some(&format!(
+            "recs:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{}:{}:{}:{}",
+            q.mode,
+            q.record_type,
+            q.node_type,
+            q.edge_rel,
+            q.status,
+            q.polarity,
+            q.evidence_tier,
+            q.delta_state,
+            q.min_confidence,
+            q.q,
+            q.sort_by,
+            q.sort_dir,
+            q.offset,
+            q.limit
+        )),
+        Some(&ctx.tenant_key),
+    );
+    if etag_matches(
+        headers.get("if-none-match").and_then(|v| v.to_str().ok()),
+        Some(&etag),
+    ) {
+        return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
+    }
+    let res = store.list_records(
+        &slug,
+        &ListRecordsParams {
+            mode: &q.mode,
+            record_type: q.record_type.as_deref(),
+            node_type: q.node_type.as_deref(),
+            edge_rel: q.edge_rel.as_deref(),
+            status: q.status.as_deref(),
+            polarity: q.polarity.as_deref(),
+            evidence_tier: q.evidence_tier.as_deref(),
+            delta_state: q.delta_state.as_deref(),
+            min_confidence: q.min_confidence,
+            q: q.q.as_deref(),
+            sort_by: &q.sort_by,
+            sort_dir: &q.sort_dir,
+            offset: q.offset,
+            limit: q.limit,
+        },
+    );
+    json_obj_response(&headers, &res, Some(&etag), ctx.is_private)
+}
+
+#[derive(Deserialize)]
+struct ModeQuery {
+    #[serde(default = "default_folded")]
+    mode: String,
+}
+
+async fn get_graph_record(
+    State(state): State<Arc<AppState>>,
+    Path((slug, record_id)): Path<(String, String)>,
+    Query(q): Query<ModeQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = validate_slug(&slug) {
+        return r;
+    }
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let etag = store.get_etag(
+        Some(&slug),
+        Some(&format!("rec:{}:{record_id}", q.mode)),
+        Some(&ctx.tenant_key),
+    );
+    if etag_matches(
+        headers.get("if-none-match").and_then(|v| v.to_str().ok()),
+        Some(&etag),
+    ) {
+        return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
+    }
+    let Some(rec) = store.get_record(&slug, &record_id, &q.mode) else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            format!("Record '{record_id}' not found in '{slug}'"),
+        );
+    };
+    json_obj_response(&headers, &rec, Some(&etag), ctx.is_private)
+}
+
+#[derive(Deserialize)]
+struct ReplayQuery {
+    #[serde(default)]
+    up_to_delta: usize,
+}
+
+async fn replay_graph(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    Query(q): Query<ReplayQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = validate_slug(&slug) {
+        return r;
+    }
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let etag = store.get_etag(
+        Some(&slug),
+        Some(&format!("replay:{}", q.up_to_delta)),
+        Some(&ctx.tenant_key),
+    );
+    let Some(sdata) = store.slugs.get(&slug) else {
+        return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
+    };
+    let proj = replay_graph_up_to(&store, sdata, q.up_to_delta);
+    json_obj_response(&headers, &proj, Some(&etag), ctx.is_private)
+}
+
+#[derive(Deserialize)]
+struct EgoQuery {
+    #[serde(default = "default_hops")]
+    hops: usize,
+    #[serde(default = "default_folded")]
+    mode: String,
+}
+
+fn default_hops() -> usize {
+    1
+}
+
+async fn get_graph_ego(
+    State(state): State<Arc<AppState>>,
+    Path((slug, node_id)): Path<(String, String)>,
+    Query(q): Query<EgoQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = validate_slug(&slug) {
+        return r;
+    }
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(sdata) = store.slugs.get(&slug) else {
+        return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
+    };
+    let mdata = if q.mode == "canonical" {
+        &sdata.canonical
+    } else {
+        &sdata.folded
+    };
+    let etag = store.get_etag(
+        Some(&slug),
+        Some(&format!("ego:{}:{}:{node_id}", q.mode, q.hops)),
+        Some(&ctx.tenant_key),
+    );
+    let res = extract_ego(mdata, &node_id, q.hops);
+    json_obj_response(&headers, &res, Some(&etag), ctx.is_private)
+}
+
+#[derive(Deserialize)]
+struct PathQuery {
+    src: String,
+    dst: String,
+    #[serde(default = "default_folded")]
+    mode: String,
+}
+
+async fn get_shortest_path(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    Query(q): Query<PathQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = validate_slug(&slug) {
+        return r;
+    }
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(sdata) = store.slugs.get(&slug) else {
+        return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
+    };
+    let mdata = if q.mode == "canonical" {
+        &sdata.canonical
+    } else {
+        &sdata.folded
+    };
+    let etag = store.get_etag(
+        Some(&slug),
+        Some(&format!("path:{}:{}:{}", q.mode, q.src, q.dst)),
+        Some(&ctx.tenant_key),
+    );
+    let res = find_shortest_path(mdata, &q.src, &q.dst);
+    json_obj_response(&headers, &res, Some(&etag), ctx.is_private)
+}
+
+async fn get_graph_deltas(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = validate_slug(&slug) {
+        return r;
+    }
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let etag = store.get_etag(Some(&slug), Some("deltas"), Some(&ctx.tenant_key));
+    let deltas: Vec<Value> = store
+        .slugs
+        .get(&slug)
+        .map(|s| s.processed_deltas.iter().map(|d| d.to_json()).collect())
+        .unwrap_or_default();
+    json_obj_response(
+        &headers,
+        &json!({ "graph_id": slug, "deltas": deltas }),
+        Some(&etag),
+        ctx.is_private,
+    )
+}
+
+#[derive(Deserialize)]
+struct RawQuery {
+    #[serde(default = "default_graph_file")]
+    file: String,
+    #[serde(default = "default_line_start")]
+    line_start: usize,
+    line_end: Option<usize>,
+}
+
+fn default_graph_file() -> String {
+    "graph".to_string()
+}
+fn default_line_start() -> usize {
+    1
+}
+
+async fn get_graph_raw(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    Query(q): Query<RawQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = validate_slug(&slug) {
+        return r;
+    }
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+
+    let raw_file = q.file.trim();
+    if raw_file.contains("..") || raw_file.contains('\\') || raw_file.starts_with('/') {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid raw file path");
+    }
+
+    let relpath = if raw_file == "graph" || raw_file == format!("graphs/{slug}.jsonl") {
+        format!("graphs/{slug}.jsonl")
+    } else if raw_file == "schema.json" || raw_file == "index.json" {
+        raw_file.to_string()
+    } else if let Some(dname) = raw_file.strip_prefix("deltas/") {
+        if dname.contains('/') || !dname.starts_with(&format!("{slug}__")) || !dname.ends_with(".jsonl") {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid delta file for requested graph slug",
+            );
+        }
+        raw_file.to_string()
+    } else if !raw_file.contains('/')
+        && raw_file.starts_with(&format!("{slug}__"))
+        && raw_file.ends_with(".jsonl")
+    {
+        format!("deltas/{raw_file}")
+    } else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Requested raw file is not associated with this graph slug",
+        );
+    };
+
+    let etag = store.get_etag(
+        Some(&slug),
+        Some(&format!("raw:{relpath}:{}:{:?}", q.line_start, q.line_end)),
+        Some(&ctx.tenant_key),
+    );
+    let (sliced, total) = match ctx
+        .storage
+        .read_lines(&relpath, q.line_start.max(1), q.line_end)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return error_response(StatusCode::NOT_FOUND, e.0),
+    };
+    let clamped_end = match q.line_end {
+        Some(e) => total.min(q.line_start.max(1).max(e)),
+        None => total,
+    };
+    let lines: Vec<Value> = sliced
+        .into_iter()
+        .map(|(ln, txt)| json!({ "line": ln, "text": txt }))
+        .collect();
+    json_obj_response(
+        &headers,
+        &json!({
+            "relpath": relpath,
+            "total_lines": total,
+            "line_start": q.line_start.max(1),
+            "line_end": clamped_end,
+            "lines": lines,
+        }),
+        Some(&etag),
+        ctx.is_private,
+    )
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    slug: Option<String>,
+    #[serde(default = "default_folded")]
+    mode: String,
+}
+
+async fn get_audit(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AuditQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(ref s) = q.slug {
+        if let Err(r) = validate_slug(s) {
+            return r;
+        }
+    }
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let etag = store.get_etag(
+        q.slug.as_deref(),
+        Some(&format!("audit:{}", q.mode)),
+        Some(&ctx.tenant_key),
+    );
+    let data = store.get_audit(q.slug.as_deref(), &q.mode);
+    json_obj_response(&headers, &data, Some(&etag), ctx.is_private)
+}
+
+#[derive(Deserialize)]
+struct SearchParams {
+    #[serde(default)]
+    q: String,
+    graph: Option<String>,
+    record_type: Option<String>,
+    node_type: Option<String>,
+    status: Option<String>,
+    polarity: Option<String>,
+    evidence_tier: Option<String>,
+    min_confidence: Option<f64>,
+    #[serde(default = "default_limit_40")]
+    limit: usize,
+}
+
+fn default_limit_40() -> usize {
+    40
+}
+
+async fn search_records(
+    State(state): State<Arc<AppState>>,
+    Query(p): Query<SearchParams>,
+    headers: HeaderMap,
+) -> Response {
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let etag = store.get_etag(
+        p.graph.as_deref(),
+        Some(&format!(
+            "search:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{}",
+            p.q,
+            p.graph,
+            p.record_type,
+            p.node_type,
+            p.status,
+            p.polarity,
+            p.evidence_tier,
+            p.min_confidence,
+            p.limit
+        )),
+        Some(&ctx.tenant_key),
+    );
+    let hits = store.search_index.search(&SearchQuery {
+        q: &p.q,
+        graph: p.graph.as_deref(),
+        record_type: p.record_type.as_deref(),
+        node_type: p.node_type.as_deref(),
+        status: p.status.as_deref(),
+        polarity: p.polarity.as_deref(),
+        evidence_tier: p.evidence_tier.as_deref(),
+        min_confidence: p.min_confidence,
+        limit: p.limit,
+    });
+    json_obj_response(
+        &headers,
+        &json!({ "q": p.q, "count": hits.len(), "hits": hits }),
+        Some(&etag),
+        ctx.is_private,
+    )
+}
+
+async fn list_archive(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let etag = store.get_etag(None, Some("archive"), Some(&ctx.tenant_key));
+    let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for item in &store.archive_index {
+        let stem = item["stem"].as_str().unwrap_or("").to_string();
+        grouped.entry(stem).or_default().push(item.clone());
+    }
+    let grouped_map: Map<String, Value> = grouped
+        .into_iter()
+        .map(|(k, v)| (k, Value::Array(v)))
+        .collect();
+    json_obj_response(
+        &headers,
+        &json!({
+            "total": store.archive_index.len(),
+            "items": store.archive_index,
+            "grouped": Value::Object(grouped_map),
+        }),
+        Some(&etag),
+        ctx.is_private,
+    )
+}
+
+#[derive(Deserialize)]
+struct ArchiveFileQuery {
+    #[serde(default = "default_true")]
+    diff_with_live: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn get_archive_file(
+    State(state): State<Arc<AppState>>,
+    Path(filename): Path<String>,
+    Query(q): Query<ArchiveFileQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid archive filename");
+    }
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let etag = store.get_etag(
+        None,
+        Some(&format!("archive:{filename}:{}", q.diff_with_live)),
+        Some(&ctx.tenant_key),
+    );
+    match compute_archive_diff(ctx.storage.as_ref(), &store, &filename, q.diff_with_live).await {
+        Ok(res) => json_obj_response(&headers, &res, Some(&etag), ctx.is_private),
+        Err(e) => error_response(StatusCode::NOT_FOUND, e.0),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReloadQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn post_reload(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ReloadQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = enforce_csrf_if_authenticated(&state, &headers).await {
+        return r;
+    }
+    if let Some(ref expected) = state.config.reload_token {
+        let auth_hdr = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let bearer = auth_hdr
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_hdr.strip_prefix("bearer "))
+            .map(str::trim)
+            .unwrap_or("");
+        let provided = if !bearer.is_empty() {
+            bearer
+        } else {
+            headers
+                .get("x-knowgraph-reload-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+        };
+        if provided.is_empty() || !bool::from(provided.as_bytes().ct_eq(expected.as_bytes())) {
+            return error_response(StatusCode::UNAUTHORIZED, "Invalid or missing reload token");
+        }
+    }
+
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+
+    match ctx.store_handle.build(q.force).await {
+        Ok(rep) => {
+            state.ready.store(true, Ordering::Relaxed);
+            json_obj_response(
+                &headers,
+                &json!({
+                    "status": "ok",
+                    "cache_hit": rep.cache_hit,
+                    "full_rebuild": rep.full_rebuild,
+                    "dirty_slugs": rep.dirty_slugs,
+                    "deleted_slugs": rep.deleted_slugs,
+                    "total_slugs": rep.total_slugs,
+                    "elapsed_ms": rep.elapsed_ms,
+                    "global_hash": rep.global_hash,
+                    "built_at": rep.built_at,
+                }),
+                None,
+                ctx.is_private,
+            )
+        }
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e.0),
+    }
+}
+
+async fn post_delta_studio_validate(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(draft): Json<DeltaDraftRequest>,
+) -> Response {
+    if let Err(r) = enforce_csrf_if_authenticated(&state, &headers).await {
+        return r;
+    }
+    let ctx = match resolve_context(&state, &headers, true).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
+        Err(r) => return r,
+    };
+    let store = match require_store(&ctx) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let res = validate_and_preview_delta(&draft, &store);
+    json_obj_response(&headers, &res, None, ctx.is_private)
+}
