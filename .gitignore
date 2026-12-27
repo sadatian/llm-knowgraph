@@ -1,5 +1,6 @@
-# Compiled AOT cache (rebuildable, never committed)
+# Compiled AOT cache & local CodeGraph index (rebuildable, never committed)
 .knowgraph_cache/
+.codegraph/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
