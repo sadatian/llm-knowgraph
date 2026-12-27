@@ -15,6 +15,7 @@ import {
   switchPresetLayout,
 } from "./canvas.js";
 import { renderDeltaStudioView } from "./delta_studio.js";
+import { initGDriveModal, openGDriveModal, refreshGDriveStatus } from "./gdrive_modal.js";
 import { clearInspector, inspectRecord, renderHubInspector } from "./inspector.js";
 import { appState, parseInitialHash, syncHash } from "./state.js";
 import {
@@ -371,7 +372,42 @@ function bindEvents() {
   });
 }
 
+async function loadWorkspaceData() {
+  clearInspector();
+  appState.selectedRecordId = null;
+  appState.activeSlug = null;
+  appState.currentSkeleton = null;
+
+  const health = await api.health();
+  updateCacheTelemetry(health);
+  if (health.status === "auth_required") {
+    appState.meta = { hubs: [], edges: [], kpis: { graph_count: 0 } };
+    appState.schema = null;
+    getCy()?.elements().remove();
+    const secondary = document.getElementById("secondary-view");
+    if (secondary) secondary.innerHTML = "";
+    populateGraphSelector(appState.meta);
+    openGDriveModal();
+    return;
+  }
+
+  const [schema, meta] = await Promise.all([api.schema(), api.meta()]);
+  appState.schema = schema;
+  appState.meta = meta;
+  updateDriftBanner(meta);
+  populateGraphSelector(meta);
+  renderNodeTypeChips();
+  await switchView("meta");
+}
+
 async function bootstrap() {
+  const rawHash = window.location.hash || "";
+  const openPickerOnLoad = rawHash === "#gdrive-picker";
+  const gdriveErrMatch = rawHash.match(/^#gdrive-error=([a-z0-9_-]+)$/i);
+  if (openPickerOnLoad || gdriveErrMatch) {
+    window.history.replaceState(null, "", "#/meta");
+  }
+
   parseInitialHash();
   syncModeToggleUI();
   initCanvas({
@@ -380,21 +416,44 @@ async function bootstrap() {
     onInspectHub: (hub) => renderHubInspector(hub, (slug) => openGraph(slug)),
   });
   bindEvents();
+  initGDriveModal({
+    onSourceChanged: async () => {
+      await loadWorkspaceData();
+    },
+  });
 
-  const [health, schema, meta] = await Promise.all([api.health(), api.schema(), api.meta()]);
-  appState.schema = schema;
-  appState.meta = meta;
+  await refreshGDriveStatus();
+  const health = await api.health();
   updateCacheTelemetry(health);
-  updateDriftBanner(meta);
-  populateGraphSelector(meta);
-  renderNodeTypeChips();
 
-  await switchView(appState.view);
-  if (appState.view === "graph" && appState.selectedRecordId && appState.activeSlug) {
-    focusElement(appState.selectedRecordId);
-    await handleInspectRecord(appState.activeSlug, appState.selectedRecordId, "node", {
-      label: appState.selectedRecordId,
-    });
+  if (health.status !== "auth_required") {
+    const [schema, meta] = await Promise.all([api.schema(), api.meta()]);
+    appState.schema = schema;
+    appState.meta = meta;
+    updateDriftBanner(meta);
+    populateGraphSelector(meta);
+    renderNodeTypeChips();
+
+    await switchView(appState.view);
+    if (appState.view === "graph" && appState.selectedRecordId && appState.activeSlug) {
+      focusElement(appState.selectedRecordId);
+      await handleInspectRecord(appState.activeSlug, appState.selectedRecordId, "node", {
+        label: appState.selectedRecordId,
+      });
+    }
+  } else {
+    populateGraphSelector({ hubs: [] });
+  }
+
+  if (gdriveErrMatch) {
+    const code = gdriveErrMatch[1];
+    const msg =
+      code === "access_denied"
+        ? "Google Drive sign-in was cancelled."
+        : "Google Drive sign-in failed. Please try again.";
+    await openGDriveModal({ errorMessage: msg });
+  } else if (openPickerOnLoad || health.status === "auth_required") {
+    await openGDriveModal();
   }
 }
 

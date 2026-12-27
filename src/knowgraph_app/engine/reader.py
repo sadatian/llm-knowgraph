@@ -77,21 +77,41 @@ class CacheReader:
             return {}
         return loads(mpath.read_bytes())
 
-    def get_etag(self, slug: str | None = None, *, suffix: str | None = None) -> str:
-        """Build a safe, RFC-compliant quoted ETag (hashes any dynamic suffix via SHA-256)."""
+    def get_etag(
+        self,
+        slug: str | None = None,
+        *,
+        suffix: str | None = None,
+        tenant_salt: str | None = None,
+    ) -> str:
+        """Build a safe, RFC-compliant quoted ETag scoped to optional tenant_salt + suffix."""
         m = self.get_manifest()
         if slug:
             base = str((m.get("slug_hashes") or {}).get(slug) or m.get("global_hash", ""))[:24]
         else:
             base = str(m.get("global_hash", ""))[:24]
+        if tenant_salt:
+            opaque = hashlib.sha256(f"{tenant_salt}|{base}|{suffix or ''}".encode()).hexdigest()[:32]
+            return f'"{opaque}"'
         if suffix:
             sh = hashlib.sha256(suffix.encode("utf-8")).hexdigest()[:16]
             return f'"{base}:{sh}"'
         return f'"{base}"'
 
+    def _safe_artifact_path(self, relpath: str) -> Path | None:
+        norm = relpath.replace("\\", "/").lstrip("/")
+        if ".." in norm.split("/"):
+            return None
+        target = (self.cache_dir / norm).resolve()
+        try:
+            target.relative_to(self.cache_dir)
+        except ValueError:
+            return None
+        return target
+
     def read_raw_artifact(self, relpath: str) -> bytes | None:
-        target = self.cache_dir / relpath
-        if not target.is_file():
+        target = self._safe_artifact_path(relpath)
+        if target is None or not target.is_file():
             return None
         return target.read_bytes()
 
@@ -100,7 +120,9 @@ class CacheReader:
     ) -> tuple[bytes | None, str | None]:
         """Return (raw_or_compressed_bytes, content_encoding) from pre-compiled files."""
         ae = (accept_encoding or "").lower()
-        base = self.cache_dir / relpath
+        base = self._safe_artifact_path(relpath)
+        if base is None:
+            return None, None
         if "br" in ae:
             br = base.with_name(base.name + ".br")
             if br.is_file():

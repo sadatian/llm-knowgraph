@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import multiprocessing
 import os
 import shutil
 import sqlite3
@@ -341,12 +342,14 @@ class CompilerBuilder:
         layout_engine: str = "auto",
         parallel_workers: int = 0,
         precompress_gzip: bool = True,
+        restrict_permissions: bool = False,
     ) -> None:
         self.storage = storage
         self.cache_dir = Path(cache_dir).expanduser().resolve()
         self.layout_engine = layout_engine
         self.parallel_workers = parallel_workers
         self.precompress_gzip = precompress_gzip
+        self.restrict_permissions = restrict_permissions
         self._build_lock = threading.RLock()
 
     def _read_cached_manifest(self) -> dict[str, Any] | None:
@@ -494,11 +497,13 @@ class CompilerBuilder:
                     )
                 )
 
-            # Compile dirty slugs (parallel pool when >= 4 dirty slugs)
+            # Compile dirty slugs (parallel pool when >= 4 dirty slugs; use 'spawn' so workers
+            # never fork-inherit in-memory user OAuth tokens or multi-threaded locks)
             compiled_results: list[dict[str, Any]] = []
             if len(work_args) >= 4:
                 max_workers = self.parallel_workers or min(4, os.cpu_count() or 2)
-                with ProcessPoolExecutor(max_workers=max_workers) as pool:
+                mp_ctx = multiprocessing.get_context("spawn")
+                with ProcessPoolExecutor(max_workers=max_workers, mp_context=mp_ctx) as pool:
                     futures = [pool.submit(_compile_single_slug_payload, *args) for args in work_args]
                     compiled_results = [f.result() for f in futures]
             else:
@@ -680,7 +685,12 @@ class CompilerBuilder:
                     dumps_bytes(overview),
                     precompress_gzip=self.precompress_gzip,
                 )
-                _atomic_write_bytes(self.cache_dir / "manifest.json", dumps_bytes(manifest, indent=True))
+                _atomic_write_bytes(
+                    self.cache_dir / "manifest.json", dumps_bytes(manifest, indent=True)
+                )
+
+            if self.restrict_permissions:
+                self._apply_restricted_permissions()
 
             return BuildReport(
                 cache_hit=False,
@@ -696,3 +706,22 @@ class CompilerBuilder:
             if stage_dir is not None and stage_dir.exists():
                 shutil.rmtree(stage_dir, ignore_errors=True)
             raise
+
+    def _apply_restricted_permissions(self) -> None:
+        """Enforce 0700 on dirs and 0600 on all compiled artifacts in private tenant caches."""
+        for root, dirs, files in os.walk(self.cache_dir):
+            root_path = Path(root)
+            try:
+                os.chmod(root_path, 0o700)
+            except OSError:
+                pass
+            for d in dirs:
+                try:
+                    os.chmod(root_path / d, 0o700)
+                except OSError:
+                    pass
+            for f in files:
+                try:
+                    os.chmod(root_path / f, 0o600)
+                except OSError:
+                    pass

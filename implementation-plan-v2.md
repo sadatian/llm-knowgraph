@@ -329,9 +329,26 @@ All endpoints are read-only `GET` (plus `POST /api/v1/reload` to trigger an incr
 * [REVISION COMPLETED] Build Virtualized Table Explorer, Deltas Scrubber, Hygiene Audit, Schema Explorer, and Archive Browser.
 * [NEEDS REVISION] **Exit Criteria:** End-to-end browser verification against `knowledge-graphs/`: clicking the graph hub opens `invoice_forecasting_pipeline` in `< 25 ms` with zero JS layout stutter; toggling Canonical (`22`/`35`) vs. Folded (`28`/`52`/`2` conflicts) switches instantaneously; clicking nodes lazily hydrates full properties & raw JSONL. <!-- AUDIT: API contracts, 22/22 tests, real KG mirror, and ES module syntax verified; live browser paint telemetry requires Chromium/Playwright -->
 
+### Phase 4.5 — GUI Google Drive OAuth Login, Directory Picker & Multi-User Cache Isolation (`auth/`, `storage/gdrive.py`, `api/`, `static/`)
+* **Browser-Based Google Drive OAuth2 Login (PKCE + Strictly Read-Only):**
+  * Add `GET /api/v1/auth/gdrive/status`, `GET /api/v1/auth/gdrive/login`, `GET /api/v1/auth/gdrive/callback`, and `POST /api/v1/auth/gdrive/logout` using OAuth2 Authorization Code + PKCE (`S256`) and cryptographic `state` nonce bound to the user's session cookie (`drive.readonly` + `openid email profile` scopes only; zero write scopes).
+  * Support OAuth client configuration via `KNOWGRAPH_GDRIVE_CLIENT_ID` / `KNOWGRAPH_GDRIVE_CLIENT_SECRET` env vars or `credentials.json` (`web` or `installed` client JSON), with validated `redirect_uri` (never trusting unvalidated `Host`/`X-Forwarded-Host` headers).
+  * Add a top-bar **Google Drive** button and native `<dialog>` modal (`static/js/gdrive_modal.js`) allowing users to sign in, inspect their active Drive identity, switch back to local mode (when enabled), or sign out.
+* **Interactive Google Drive Directory Picker:**
+  * Add `GET /api/v1/gdrive/folders` (breadcrumb parent navigation, folder search, and `knowledge-graphs` structure detection) and `POST /api/v1/gdrive/select` (validates Drive folder ID & ownership/readability via user's token, compiles/loads that folder's graphs, and binds it to the caller's session).
+  * Allow users to browse **My Drive** and **Shared with me**, inspect whether a folder contains `schema.json` / `graphs/`, and switch target Drive directories on the fly without restarting the server.
+* **Multi-User Session & Cache Isolation (Zero Cross-User Leakage):**
+  * **Session Cookies:** Opaque high-entropy session ID (`knowgraph_sid`) signed with HMAC-SHA256, `HttpOnly`, `SameSite=Lax`, `Secure` (when HTTPS/configured), with server-side TTL expiry and explicit logout revocation. OAuth access/refresh tokens never leave server memory (never exposed to browser JS, cookies, or logs).
+  * **Per-User + Per-Folder Cache Isolation:** Partition AOT compiled caches under `.knowgraph_cache/users/<sha256(user_sub)>/<sha256(folder_id)>/` with `0700` directory permissions and dedicated per-tenant `(CompilerBuilder, CacheReader)` instances. Never mutate shared `app.state.storage`, `app.state.reader`, or `app.state.builder` for an authenticated Drive user.
+  * **HTTP & Client Cache Isolation:** Emit `Cache-Control: private, no-store` and `Vary: Cookie, Accept-Encoding` on user-scoped/auth responses; bind `ETag`s to `(tenant_key, folder_hash)` so `If-None-Match` / `304` cannot leak across users or folders; clear the client-side LRU `Map` on login, logout, or directory switch.
+  * **CSRF & Input Hardening:** Enforce `Origin`/`Referer` + `X-Requested-With` / CSRF token checks on state-changing `POST` endpoints, validate Drive folder IDs strictly (`^[A-Za-z0-9_-]{1,128}$`) before constructing Drive `q` queries (preventing Drive query injection), and sanitize all rendered Drive metadata against DOM XSS.
+* **Exit Criteria:**
+  * Users can log into Google Drive from the GUI, browse folders, select a `knowledge-graphs` directory, and explore its graphs in an isolated session.
+  * Red-team security audit & automated isolation tests (`tests/test_security_isolation.py`, `tests/test_gdrive_auth.py`) verify zero cross-user data leakage across disk caches, SQLite connections, in-memory readers, ETags, `304` responses, `/reload`, `/raw`, `/archive`, and `/search`.
+
 ---
 
 ## 11. Explicit Non-Goals (Scope Guardrails for v2.0)
-* [COMPLETED] **No write-back to `knowledge-graphs/`:** Cache writes stay strictly inside `knowgraph-app/.knowgraph_cache/`; the knowledge-graph database itself remains 100% read-only.
+* [COMPLETED] **No write-back to `knowledge-graphs/`:** Cache writes stay strictly inside `knowgraph-app/.knowgraph_cache/` (including per-user isolated subdirectories under `.knowgraph_cache/users/`); the knowledge-graph database itself remains 100% read-only.
 * [COMPLETED] **No external database daemon (Neo4j / Postgres):** Embedded WAL SQLite + pre-serialized slim JSON gives sub-millisecond reads with zero server operations.
 * [COMPLETED] **No Node/npm build pipeline:** Plain ES modules + pinned CDN Cytoscape bundles keep `uv run knowgraph serve` a single-command Python workflow.

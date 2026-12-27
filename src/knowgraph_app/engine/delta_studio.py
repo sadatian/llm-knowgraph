@@ -34,6 +34,7 @@ from knowgraph_app.models import (
     DEFAULT_SYMMETRIC_EDGE_TYPES,
     EDGE_ID_RE,
     NODE_ID_RE,
+    SLUG_RE,
     DeltaDraftRequest,
 )
 from knowgraph_app.storage.base import StorageBackend
@@ -116,6 +117,8 @@ def validate_and_preview_delta(
 
     if not draft.target_graph.strip():
         errors.append({"index": -1, "field": "target_graph", "message": "target_graph is required"})
+    elif not SLUG_RE.match(draft.target_graph.strip()):
+        errors.append({"index": -1, "field": "target_graph", "message": "target_graph must be a valid snake_case slug"})
 
     if not draft.summary.strip():
         errors.append({"index": -1, "field": "summary", "message": "_delta_meta.summary is required"})
@@ -386,7 +389,7 @@ def validate_and_preview_delta(
 
     # Dry-run fold against SQLite cache (zero storage reads when cached)
     dry_run: dict[str, Any] | None = None
-    if reader is not None and draft.target_graph.strip():
+    if reader is not None and draft.target_graph.strip() and SLUG_RE.match(draft.target_graph.strip()):
         slug = draft.target_graph.strip()
         canon_rows = reader.get_all_canonical_records(slug)
         delta_rows = reader.get_deltas(slug)

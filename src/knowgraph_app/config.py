@@ -22,6 +22,12 @@ class AppConfig:
     gdrive_folder_name: str = "knowledge-graphs"
     gdrive_credentials: Path = field(default_factory=lambda: Path("credentials.json"))
     gdrive_token: Path = field(default_factory=lambda: Path("token.json"))
+    gdrive_client_id: str | None = None
+    gdrive_client_secret: str | None = None
+    gdrive_redirect_uri: str | None = None
+    session_secret: str | None = None
+    session_ttl_seconds: int = 8 * 3600
+    cookie_secure: bool | None = None
     watch: bool = False
     watch_interval_ms: int = 500
     layout_engine: LayoutEngineType = "auto"
@@ -37,6 +43,11 @@ class AppConfig:
         cache_dir = Path(os.environ.get("KNOWGRAPH_CACHE_DIR", ".knowgraph_cache"))
         backend_raw = os.environ.get("KNOWGRAPH_BACKEND", "local").strip().lower()
         backend: BackendType = "gdrive" if backend_raw == "gdrive" else "local"
+        cookie_secure_raw = os.environ.get("KNOWGRAPH_COOKIE_SECURE", "").strip().lower()
+        cookie_secure: bool | None = (
+            True if cookie_secure_raw in {"1", "true", "yes"}
+            else (False if cookie_secure_raw in {"0", "false", "no"} else None)
+        )
         return cls(
             root=root,
             cache_dir=cache_dir,
@@ -45,6 +56,12 @@ class AppConfig:
             gdrive_folder_name=os.environ.get("KNOWGRAPH_GDRIVE_FOLDER_NAME", "knowledge-graphs"),
             gdrive_credentials=Path(os.environ.get("KNOWGRAPH_GDRIVE_CREDENTIALS", "credentials.json")),
             gdrive_token=Path(os.environ.get("KNOWGRAPH_GDRIVE_TOKEN", "token.json")),
+            gdrive_client_id=os.environ.get("KNOWGRAPH_GDRIVE_CLIENT_ID") or None,
+            gdrive_client_secret=os.environ.get("KNOWGRAPH_GDRIVE_CLIENT_SECRET") or None,
+            gdrive_redirect_uri=os.environ.get("KNOWGRAPH_GDRIVE_REDIRECT_URI") or None,
+            session_secret=os.environ.get("KNOWGRAPH_SESSION_SECRET") or None,
+            session_ttl_seconds=int(os.environ.get("KNOWGRAPH_SESSION_TTL_SECONDS", str(8 * 3600))),
+            cookie_secure=cookie_secure,
             watch=os.environ.get("KNOWGRAPH_WATCH", "false").lower() in {"1", "true", "yes"},
             layout_engine=os.environ.get("KNOWGRAPH_LAYOUT_ENGINE", "auto"),  # type: ignore[arg-type]
             host=os.environ.get("KNOWGRAPH_HOST", "127.0.0.1"),

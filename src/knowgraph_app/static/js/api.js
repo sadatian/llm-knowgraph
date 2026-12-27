@@ -1,8 +1,9 @@
-// Fetch wrapper with client LRU Map cache + 150ms hover-intent prefetcher
+// Fetch wrapper with client LRU Map cache + 150ms hover-intent prefetcher + CSRF token support
 
 const MAX_LRU = 256;
 const lruCache = new Map();
 let hoverTimer = null;
+let csrfToken = null;
 
 function lruGet(key) {
   if (!lruCache.has(key)) return null;
@@ -25,15 +26,24 @@ export function clearClientCache() {
   lruCache.clear();
 }
 
+export function setCsrfToken(token) {
+  csrfToken = token || null;
+}
+
 export async function apiGet(path, { useCache = true } = {}) {
   if (useCache) {
     const cached = lruGet(path);
     if (cached !== null) return cached;
   }
-  const resp = await fetch(path, { headers: { Accept: "application/json" } });
+  const resp = await fetch(path, {
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+  });
   if (!resp.ok) {
     const txt = await resp.text();
-    throw new Error(`HTTP ${resp.status}: ${txt}`);
+    const err = new Error(`HTTP ${resp.status}: ${txt}`);
+    err.status = resp.status;
+    throw err;
   }
   const data = await resp.json();
   if (useCache) lruSet(path, data);
@@ -41,9 +51,14 @@ export async function apiGet(path, { useCache = true } = {}) {
 }
 
 export async function apiPost(path, body = null) {
+  const headers = { Accept: "application/json" };
+  if (csrfToken) {
+    headers["X-CSRF-Token"] = csrfToken;
+  }
   const opts = {
     method: "POST",
-    headers: { Accept: "application/json" },
+    credentials: "same-origin",
+    headers,
   };
   if (body !== null) {
     opts.headers["Content-Type"] = "application/json";
@@ -52,7 +67,9 @@ export async function apiPost(path, body = null) {
   const resp = await fetch(path, opts);
   if (!resp.ok) {
     const txt = await resp.text();
-    throw new Error(`HTTP ${resp.status}: ${txt}`);
+    const err = new Error(`HTTP ${resp.status}: ${txt}`);
+    err.status = resp.status;
+    throw err;
   }
   return resp.json();
 }
@@ -112,4 +129,23 @@ export const api = {
     apiGet(`/api/v1/archive/${encodeURIComponent(filename)}?diff_with_live=${diffWithLive}`, { useCache: false }),
   reload: (force = false) => apiPost(`/api/v1/reload?force=${force}`),
   validateDeltaDraft: (draft) => apiPost("/api/v1/delta-studio/validate", draft),
+
+  // Google Drive OAuth & Directory Picker endpoints
+  gdriveStatus: () => apiGet("/api/v1/auth/gdrive/status", { useCache: false }),
+  gdriveFolders: (params = {}) => {
+    const qs = new URLSearchParams(
+      Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== "")
+    ).toString();
+    return apiGet(`/api/v1/gdrive/folders?${qs}`, { useCache: false });
+  },
+  gdriveInspectFolder: (folderId) =>
+    apiGet(`/api/v1/gdrive/folders/${encodeURIComponent(folderId)}/inspect`, { useCache: false }),
+  gdriveSelectFolder: (folderId, folderName = null, forceRebuild = false) =>
+    apiPost("/api/v1/gdrive/select", {
+      folder_id: folderId,
+      folder_name: folderName,
+      force_rebuild: forceRebuild,
+    }),
+  gdriveUseLocal: () => apiPost("/api/v1/gdrive/use-local"),
+  gdriveLogout: (clearCache = true) => apiPost(`/api/v1/auth/gdrive/logout?clear_cache=${clearCache}`),
 };

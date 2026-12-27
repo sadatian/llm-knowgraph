@@ -40,6 +40,9 @@
         <span>Search all graphs...</span>
         <kbd>Ctrl+K</kbd>
       </button>
+      <button type="button" class="btn btn-sm gdrive-btn" id="gdrive-btn" title="Sign in to Google Drive &amp; pick a knowledge-graphs directory">
+        Google Drive
+      </button>
       <div class="cache-pill" id="cache-telemetry" title="AOT Cache Status">
         Cache: loading...
       </div>
@@ -163,5 +166,65 @@
       <div id="search-results" class="search-results"></div>
     </div>
   </div>
+
+  <!-- Google Drive OAuth Login & Directory Picker Modal -->
+  <dialog id="gdrive-dialog" class="gdrive-dialog" closedby="any" aria-labelledby="gdrive-dialog-title">
+    <div class="gdrive-dialog-header">
+      <h1 id="gdrive-dialog-title">Google Drive — Read-Only Directory Source</h1>
+      <button type="button" class="btn btn-xs" id="gdrive-close-btn" aria-label="Close Google Drive dialog">Close</button>
+    </div>
+
+    <div class="gdrive-dialog-body">
+      <div id="gdrive-status-banner" class="gdrive-banner hidden"></div>
+
+      <!-- Unauthenticated Pane -->
+      <div id="gdrive-unauth-pane" class="meta-card">
+        <div>
+          <strong>Sign in to browse your Google Drive directories</strong>
+          <p class="muted-note" style="margin:6px 0 0;">
+            Uses strictly read-only <code>drive.readonly</code> OAuth2 PKCE authentication.
+            Your session and compiled AOT cache are completely isolated per user and per directory.
+          </p>
+        </div>
+        <div class="btn-row" style="margin-top:6px;">
+          <button type="button" class="btn btn-primary" id="gdrive-login-btn" autofocus>
+            Sign in with Google Drive
+          </button>
+        </div>
+        <div id="gdrive-unconfigured-note" class="gdrive-banner gdrive-banner-warn hidden">
+          Google Drive OAuth is not configured on this server yet. Set
+          <code>KNOWGRAPH_GDRIVE_CLIENT_ID</code> &amp; <code>KNOWGRAPH_GDRIVE_CLIENT_SECRET</code>
+          (or place a Google OAuth <code>credentials.json</code> file) and restart the server.
+        </div>
+      </div>
+
+      <!-- Authenticated Directory Picker Pane -->
+      <div id="gdrive-auth-pane" class="gdrive-auth-pane hidden">
+        <div class="gdrive-user-bar">
+          <span id="gdrive-user-label">Signed in</span>
+          <div class="btn-row">
+            <button type="button" class="btn btn-xs hidden" id="gdrive-use-local-btn">Switch to Local</button>
+            <button type="button" class="btn btn-xs" id="gdrive-logout-btn">Sign Out</button>
+          </div>
+        </div>
+
+        <div class="gdrive-toolbar">
+          <button type="button" class="btn btn-xs" id="gdrive-tab-mydrive">My Drive</button>
+          <button type="button" class="btn btn-xs" id="gdrive-tab-shared">Shared with me</button>
+          <input type="search" id="gdrive-search-input" class="text-input" style="flex:1; min-width:160px;" placeholder="Search Drive folders by name..." aria-label="Search Google Drive folders" />
+          <button type="button" class="btn btn-xs" id="gdrive-search-btn">Search</button>
+          <button type="button" class="btn btn-xs btn-primary" id="gdrive-use-current-btn" disabled>Select Current Folder</button>
+        </div>
+
+        <div id="gdrive-breadcrumbs" class="gdrive-breadcrumbs"></div>
+        <div id="gdrive-folder-list" class="gdrive-folder-list"></div>
+
+        <div class="gdrive-manual-row">
+          <input type="text" id="gdrive-manual-id-input" class="text-input" style="flex:1;" placeholder="Or paste a Google Drive folder ID directly..." aria-label="Google Drive folder ID" />
+          <button type="button" class="btn btn-xs" id="gdrive-manual-select-btn">Open Folder ID</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
 </body>
 </html>
