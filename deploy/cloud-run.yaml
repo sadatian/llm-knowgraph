@@ -1,4 +1,4 @@
-# Google Cloud Run Service Manifest for knowgraph-app v2.0
+# Google Cloud Run Service Manifest for knowgraph-rs v3.0 (Rust Pico Build)
 # Deploy: gcloud run services replace deploy/cloud-run.yaml --region=us-central1
 apiVersion: serving.knative.dev/v1
 kind: Service
@@ -13,13 +13,12 @@ spec:
         autoscaling.knative.dev/minScale: "0"
         # Pinned to 1 because sessions/rate-limits are in-memory; lift after Phase 10.3.1 (stateless/Redis sessions)
         autoscaling.knative.dev/maxScale: "1"
-        run.googleapis.com/cpu-throttling: "false"
         run.googleapis.com/startup-cpu-boost: "true"
     spec:
       containerConcurrency: 80
       timeoutSeconds: 60
       containers:
-        - image: REGION-docker.pkg.dev/PROJECT_ID/knowgraph/knowgraph-app:2.0.0
+        - image: REGION-docker.pkg.dev/PROJECT_ID/knowgraph/knowgraph-app:3.0.0
           ports:
             - containerPort: 8080
           resources:
@@ -29,17 +28,25 @@ spec:
           env:
             - name: KNOWGRAPH_ENV
               value: "production"
+            - name: KNOWGRAPH_HEADLESS
+              value: "true"
             - name: KNOWGRAPH_BACKEND
               value: "gdrive"
-            - name: KNOWGRAPH_CACHE_DIR
-              value: "/cache"
             - name: KNOWGRAPH_LAZY_BUILD
+              value: "true"
+            - name: KNOWGRAPH_PRECOMPRESS_GZIP
+              value: "true"
+            - name: KNOWGRAPH_HIDE_PATHS
               value: "true"
             - name: KNOWGRAPH_COOKIE_SECURE
               value: "true"
             # Recommended "true" for multi-tenant cloud deployments so server-wide Drive tokens are not exposed unauthenticated
             - name: KNOWGRAPH_REQUIRE_AUTH
               value: "true"
+            - name: KNOWGRAPH_MAX_TENANTS
+              value: "8"
+            - name: KNOWGRAPH_TENANT_IDLE_TTL_SECONDS
+              value: "1800"
             - name: KNOWGRAPH_GDRIVE_FOLDER_ID
               value: "REPLACE_WITH_GDRIVE_FOLDER_ID"
             - name: KNOWGRAPH_GDRIVE_TOKEN_JSON
@@ -57,9 +64,6 @@ spec:
                 secretKeyRef:
                   name: knowgraph-reload-token
                   key: latest
-          volumeMounts:
-            - name: cache-vol
-              mountPath: /cache
           startupProbe:
             httpGet:
               path: /healthz
@@ -67,13 +71,14 @@ spec:
             initialDelaySeconds: 2
             periodSeconds: 3
             failureThreshold: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            periodSeconds: 10
+            failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /healthz
               port: 8080
             periodSeconds: 30
-      volumes:
-        - name: cache-vol
-          emptyDir:
-            medium: Memory
-            sizeLimit: 256Mi

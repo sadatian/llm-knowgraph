@@ -36,6 +36,17 @@ function esc(s) {
 
 let _reloadRequiresToken = false;
 
+function updateVersionBadge(health) {
+  const raw = health?.version;
+  if (!raw) return;
+  const ver = String(raw).replace(/^v/i, "");
+  const badge = document.getElementById("app-version");
+  if (badge) {
+    badge.textContent = `READ-ONLY v${ver}`;
+  }
+  document.title = `knowgraph-app v${ver} — Read-Only Knowledge Graph Explorer`;
+}
+
 function updateCacheTelemetry(health) {
   const pill = document.getElementById("cache-telemetry");
   if (!pill || !health) return;
@@ -113,6 +124,7 @@ async function waitForReady(initialHealth, { maxTotalMs = 60_000 } = {}) {
       // Transient fetch hiccup during warmup; keep retrying until timeout.
       continue;
     }
+    updateVersionBadge(health);
     updateCacheTelemetry(health);
     updateBuildErrorBanner(health);
     updateReloadButton(health);
@@ -459,6 +471,7 @@ function bindEvents() {
       clearClientCache();
       const [health, meta] = await Promise.all([api.health(), api.meta()]);
       appState.meta = meta;
+      updateVersionBadge(health);
       updateCacheTelemetry(health);
       updateBuildErrorBanner(health);
       updateReloadButton(health);
@@ -530,6 +543,7 @@ async function loadWorkspaceData() {
   appState.currentSkeleton = null;
 
   let health = await api.health();
+  updateVersionBadge(health);
   updateCacheTelemetry(health);
   updateBuildErrorBanner(health);
   updateReloadButton(health);
@@ -583,6 +597,7 @@ async function bootstrap() {
   });
 
   let [, health] = await Promise.all([refreshGDriveStatus(), api.health()]);
+  updateVersionBadge(health);
   updateCacheTelemetry(health);
   updateBuildErrorBanner(health);
   updateReloadButton(health);

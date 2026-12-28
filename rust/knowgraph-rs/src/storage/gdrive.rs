@@ -342,34 +342,49 @@ pub async fn drive_http_get(
     if !url.starts_with("https://www.googleapis.com/drive/v3/") {
         return Err(StorageError("Blocked non-Drive API URL".to_string()));
     }
+    let m = crate::metrics::global();
+    m.inc_gdrive_request();
     let resp = client
         .get(url)
         .bearer_auth(access_token)
         .header("Accept", "application/json")
         .send()
         .await
-        .map_err(|e| StorageError(format!("Google Drive network request failed: {e}")))?;
+        .map_err(|e| {
+            m.inc_gdrive_error();
+            StorageError(format!("Google Drive network request failed: {e}"))
+        })?;
     let status = resp.status();
+    if status.as_u16() == 429 {
+        m.inc_gdrive_rate_limit();
+        m.inc_gdrive_error();
+        return Err(StorageError(
+            "Google Drive API rate limit exceeded (HTTP 429)".to_string(),
+        ));
+    }
     if status.as_u16() == 401 || status.as_u16() == 403 {
+        m.inc_gdrive_error();
         return Err(StorageError(
             "Google Drive authorization failed or access denied".to_string(),
         ));
     }
     if status.as_u16() == 404 {
+        m.inc_gdrive_error();
         return Err(StorageError(
             "Google Drive resource not found".to_string(),
         ));
     }
     if !status.is_success() {
+        m.inc_gdrive_error();
         return Err(StorageError(format!(
             "Google Drive API error (HTTP {})",
             status.as_u16()
         )));
     }
-    resp.bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| StorageError(format!("Failed reading Drive response body: {e}")))
+    resp.bytes().await.map(|b| b.to_vec()).map_err(|e| {
+        m.inc_gdrive_error();
+        StorageError(format!("Failed reading Drive response body: {e}"))
+    })
 }
 
 #[derive(Debug, Clone)]

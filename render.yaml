@@ -13,6 +13,8 @@ services:
     envVars:
       - key: KNOWGRAPH_ENV
         value: production
+      - key: KNOWGRAPH_HEADLESS
+        value: "true"
       - key: KNOWGRAPH_BACKEND
         value: gdrive
       - key: KNOWGRAPH_LAZY_BUILD
@@ -26,6 +28,10 @@ services:
       # Recommended "true" for multi-tenant cloud deployments so server-wide Drive tokens are not exposed unauthenticated
       - key: KNOWGRAPH_REQUIRE_AUTH
         value: "true"
+      - key: KNOWGRAPH_MAX_TENANTS
+        value: "8"
+      - key: KNOWGRAPH_TENANT_IDLE_TTL_SECONDS
+        value: "1800"
       - key: KNOWGRAPH_GDRIVE_FOLDER_ID
         sync: false
       - key: KNOWGRAPH_GDRIVE_TOKEN_JSON

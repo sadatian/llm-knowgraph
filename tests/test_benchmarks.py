@@ -341,8 +341,8 @@ def test_bench_rust_loopback_meta_latency(benchmark, compiled_sample_kg) -> None
     proc = subprocess.Popen(
         [str(bin_path), "serve"],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     base_url = f"http://127.0.0.1:{port}"
     try:

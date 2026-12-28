@@ -17,10 +17,11 @@ use axum::Router;
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tower::ServiceBuilder;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
@@ -297,6 +298,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     }
 
     app.layer(middleware::from_fn(security_headers_middleware))
+        .layer(middleware::from_fn(request_id_and_log_middleware))
         .with_state(state)
 }
 
@@ -375,6 +377,85 @@ async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response
     headers
         .entry(HeaderName::from_static("content-security-policy"))
         .or_insert_with(|| HeaderValue::from_static(CSP_HEADER_VALUE));
+    resp
+}
+
+static REQUEST_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn is_valid_request_id(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 128
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn generate_request_id() -> String {
+    let mut buf = [0u8; 16];
+    if getrandom::fill(&mut buf).is_ok() {
+        hex::encode(buf)
+    } else {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = REQUEST_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("{ts:016x}{seq:016x}")
+    }
+}
+
+pub fn resolve_request_id(headers: &HeaderMap) -> String {
+    if let Some(raw) = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if is_valid_request_id(raw) {
+            return raw.to_string();
+        }
+    }
+    generate_request_id()
+}
+
+pub fn tenant_key_hash(headers: &HeaderMap) -> String {
+    if let Some(sid) = extract_cookie(headers, SESSION_COOKIE).filter(|s| !s.is_empty()) {
+        let mut hasher = Sha256::new();
+        hasher.update(b"sid:");
+        hasher.update(sid.as_bytes());
+        let digest = hasher.finalize();
+        hex::encode(&digest[..6])
+    } else {
+        "anonymous".to_string()
+    }
+}
+
+async fn request_id_and_log_middleware(req: Request<Body>, next: Next) -> Response {
+    let request_id = resolve_request_id(req.headers());
+    let method = req.method().as_str().to_string();
+    // Log path only — never query strings which may contain sensitive params
+    let path = req.uri().path().to_string();
+    let tenant_hash = tenant_key_hash(req.headers());
+    let started = Instant::now();
+
+    let mut resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    if let Ok(hv) = HeaderValue::from_str(&request_id) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), hv);
+    }
+
+    tracing::info!(
+        request_id = %request_id,
+        method = %method,
+        path = %path,
+        status = status,
+        latency_ms = latency_ms,
+        tenant_key_hash = %tenant_hash,
+        "http_request"
+    );
+
     resp
 }
 
@@ -826,6 +907,75 @@ mod tests {
         assert_eq!(
             static_resp.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
             Some("public, max-age=3600")
+        );
+    }
+
+    #[test]
+    fn request_id_validation_and_tenant_hash() {
+        let mut h = HeaderMap::new();
+        let gen = resolve_request_id(&h);
+        assert_eq!(gen.len(), 32);
+        assert!(gen.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(tenant_key_hash(&h), "anonymous");
+
+        h.insert("x-request-id", HeaderValue::from_static("req_abc-123"));
+        assert_eq!(resolve_request_id(&h), "req_abc-123");
+
+        h.insert("x-request-id", HeaderValue::from_static("bad id with spaces"));
+        let replaced = resolve_request_id(&h);
+        assert_ne!(replaced, "bad id with spaces");
+        assert_eq!(replaced.len(), 32);
+
+        let too_long = "a".repeat(129);
+        h.insert("x-request-id", HeaderValue::from_str(&too_long).unwrap());
+        let replaced2 = resolve_request_id(&h);
+        assert_ne!(replaced2, too_long);
+        assert_eq!(replaced2.len(), 32);
+
+        h.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}=super-secret-cookie-val")).unwrap(),
+        );
+        let th = tenant_key_hash(&h);
+        assert_eq!(th.len(), 12);
+        assert!(!th.contains("super-secret"));
+        assert!(th.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[tokio::test]
+    async fn request_id_header_echoed_and_generated_on_responses() {
+        let cfg = AppConfig {
+            root: std::path::PathBuf::from("/nonexistent-reqid-test-root"),
+            ..AppConfig::default()
+        };
+        let state = init_app_state(cfg, false).await;
+        let app = create_router(state);
+
+        let resp_gen = app
+            .clone()
+            .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let gen_id = resp_gen
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert_eq!(gen_id.len(), 32);
+
+        let resp_echo = app
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header("x-request-id", "trace-42_ok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_echo.headers().get("x-request-id").and_then(|v| v.to_str().ok()),
+            Some("trace-42_ok")
         );
     }
 }

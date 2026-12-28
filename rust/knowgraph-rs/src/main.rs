@@ -1,4 +1,4 @@
-//! CLI entrypoint for knowgraph-rs (`serve`, `audit`, `build`).
+//! CLI entrypoint for knowgraph-rs (`serve`, `audit`, `build`, `validate-delta`).
 
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
@@ -9,7 +9,10 @@ use tokio::net::TcpListener;
 use tracing::{error, info};
 
 use knowgraph_rs::api::{build_http_client, create_router, init_app_state};
+use knowgraph_rs::compiler::loader::parse_delta_jsonl;
 use knowgraph_rs::config::{AppConfig, BackendType};
+use knowgraph_rs::engine::delta_studio::validate_and_preview_delta;
+use knowgraph_rs::models::{DeltaActor, DeltaDraftRequest};
 use knowgraph_rs::storage::create_storage_backend;
 use knowgraph_rs::store::compiled::StoreHandle;
 
@@ -45,6 +48,12 @@ enum Commands {
         root: Option<PathBuf>,
         #[arg(long)]
         backend: Option<String>,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        force: bool,
     },
     /// Run Section 7 hygiene audit and print JSON summary
     Audit {
@@ -54,19 +63,75 @@ enum Commands {
         backend: Option<String>,
         #[arg(long, default_value = "folded")]
         mode: String,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        force: bool,
     },
+    /// Validate a local delta JSONL file against a compiled graph without starting HTTP
+    ValidateDelta {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long, alias = "delta")]
+        file: PathBuf,
+    },
+}
+
+fn init_tracing(cfg: &AppConfig) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(cfg.log_level.clone()));
+    let log_format = std::env::var("KNOWGRAPH_LOG_FORMAT")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            if cfg.headless {
+                "json".to_string()
+            } else {
+                "pretty".to_string()
+            }
+        });
+    if log_format == "json" {
+        tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(filter)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .pretty()
+            .with_env_filter(filter)
+            .init();
+    }
+}
+
+fn audit_fail_count(report: &serde_json::Value, has_slug: bool) -> u64 {
+    if has_slug {
+        report["summary"]["fail_count"].as_u64().unwrap_or(0)
+    } else {
+        report["fail_count"].as_u64().unwrap_or(0)
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cfg = AppConfig::from_env();
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(cfg.log_level.clone()));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    init_tracing(&cfg);
 
     let cli = Cli::parse();
     match cli.command {
-        Some(Commands::Build { root, backend }) => {
+        Some(Commands::Build {
+            root,
+            backend,
+            slug,
+            strict,
+            force,
+        }) => {
             if let Some(r) = root {
                 cfg.root = r;
             }
@@ -75,22 +140,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let storage = create_storage_backend(&cfg, build_http_client())?;
             let handle = StoreHandle::new(storage, cfg.precompress_gzip);
-            let rep = handle.build(true).await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "status": "ok",
-                    "total_slugs": rep.total_slugs,
-                    "elapsed_ms": rep.elapsed_ms,
-                    "global_hash": rep.global_hash,
-                    "built_at": rep.built_at,
-                }))?
-            );
+            let rep = handle.build(force).await?;
+            let store = handle.load().expect("Store built");
+            if let Some(ref s) = slug {
+                if !store.slugs.contains_key(s) {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "error",
+                            "detail": format!("Slug '{s}' not found in compiled store"),
+                        }))?
+                    );
+                    std::process::exit(1);
+                }
+            }
+            let mut out = serde_json::json!({
+                "status": "ok",
+                "total_slugs": rep.total_slugs,
+                "elapsed_ms": rep.elapsed_ms,
+                "global_hash": rep.global_hash,
+                "built_at": rep.built_at,
+                "slug": slug,
+                "force": force,
+            });
+            let mut fail_count = 0u64;
+            if strict {
+                let audit = store.get_audit(slug.as_deref(), "folded");
+                fail_count = audit_fail_count(&audit, slug.is_some());
+                out["strict_fail_count"] = serde_json::json!(fail_count);
+                if fail_count > 0 {
+                    out["status"] = serde_json::json!("fail");
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            if strict && fail_count > 0 {
+                std::process::exit(1);
+            }
         }
         Some(Commands::Audit {
             root,
             backend,
             mode,
+            slug,
+            strict,
+            force,
         }) => {
             if let Some(r) = root {
                 cfg.root = r;
@@ -100,10 +193,125 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let storage = create_storage_backend(&cfg, build_http_client())?;
             let handle = StoreHandle::new(storage, false);
-            handle.build(true).await?;
+            handle.build(force).await?;
             let store = handle.load().expect("Store built");
-            let report = store.get_audit(None, &mode);
+            let report = store.get_audit(slug.as_deref(), &mode);
             println!("{}", serde_json::to_string_pretty(&report)?);
+            if slug.is_some() && report["summary"].is_null() {
+                std::process::exit(1);
+            }
+            if strict && audit_fail_count(&report, slug.is_some()) > 0 {
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::ValidateDelta {
+            root,
+            backend,
+            slug,
+            file,
+        }) => {
+            if let Some(r) = root {
+                cfg.root = r;
+            }
+            if let Some(b) = backend {
+                cfg.backend = BackendType::parse(&b);
+            }
+            let raw = std::fs::read(&file)?;
+            let file_display = file.display().to_string();
+            let slug_hint = slug.as_deref().unwrap_or("");
+            let parsed = parse_delta_jsonl(slug_hint, &file_display, &raw);
+
+            let storage = create_storage_backend(&cfg, build_http_client())?;
+            let handle = StoreHandle::new(storage, false);
+            handle.build(false).await?;
+            let store = handle.load().expect("Store built");
+
+            let meta = parsed.meta.as_ref().map(|m| &m.data);
+            let target_graph = slug
+                .clone()
+                .or_else(|| {
+                    meta.and_then(|m| m.get("target_graph"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
+            let actor = match meta
+                .and_then(|m| m.get("actor"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("user")
+            {
+                "gemini" => DeltaActor::Gemini,
+                "script" => DeltaActor::Script,
+                _ => DeltaActor::User,
+            };
+            let source_chat = meta
+                .and_then(|m| m.get("source_chat"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("knowgraph-rs:cli")
+                .to_string();
+            let summary = meta
+                .and_then(|m| m.get("summary"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            let ops: Vec<serde_json::Value> = parsed
+                .ops
+                .iter()
+                .map(|r| serde_json::Value::Object(r.data.clone()))
+                .collect();
+
+            let draft = DeltaDraftRequest {
+                target_graph: target_graph.clone(),
+                actor,
+                source_chat,
+                summary,
+                ops,
+                auto_canonicalize_symmetric: false,
+            };
+
+            let result = validate_and_preview_delta(&draft, &store);
+            let mut errors: Vec<serde_json::Value> = parsed
+                .parse_errors
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "index": -1,
+                        "line": e.line_no,
+                        "field": "jsonl",
+                        "message": e.error,
+                    })
+                })
+                .collect();
+            if parsed.meta.is_none() {
+                errors.push(serde_json::json!({
+                    "index": -1,
+                    "line": 1,
+                    "field": "_delta_meta",
+                    "message": "Missing _delta_meta header record",
+                }));
+            }
+            if let Some(arr) = result["errors"].as_array() {
+                errors.extend(arr.iter().cloned());
+            }
+            let warnings = result["warnings"].as_array().cloned().unwrap_or_default();
+            let valid = errors.is_empty();
+
+            let output = serde_json::json!({
+                "valid": valid,
+                "file": file_display,
+                "target_graph": target_graph,
+                "op_count": parsed.ops.len(),
+                "error_count": errors.len(),
+                "warning_count": warnings.len(),
+                "errors": errors,
+                "warnings": warnings,
+                "dry_run": result["dry_run"],
+            });
+            println!("{}", serde_json::to_string_pretty(&output)?);
+            if !valid {
+                std::process::exit(1);
+            }
         }
         Some(Commands::Serve {
             root,

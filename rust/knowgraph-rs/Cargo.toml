@@ -48,7 +48,7 @@ jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"]
 # CLI & logging
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Optional local file watcher
 notify = { version = "7", optional = true }

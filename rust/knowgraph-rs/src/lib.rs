@@ -5,6 +5,7 @@ pub mod auth;
 pub mod compiler;
 pub mod config;
 pub mod engine;
+pub mod metrics;
 pub mod models;
 pub mod storage;
 pub mod store;

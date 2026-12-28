@@ -989,6 +989,7 @@ impl StoreHandle {
         .map_err(|e| StorageError(format!("Compiler worker failed: {e}")))?;
 
         self.current.store(Some(Arc::new(store)));
+        crate::metrics::global().record_compile_duration(t0.elapsed());
         Ok(report)
     }
 }

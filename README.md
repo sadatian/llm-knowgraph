@@ -208,6 +208,15 @@ knowgraph validate-delta ./path/to/delta.jsonl
 knowgraph gdrive-auth --gdrive-folder-id "<YOUR_GDRIVE_FOLDER_ID>"
 ```
 
+The canonical Rust runtime (`knowgraph-rs`) supports the same core subcommands and Phase 8 flags:
+
+```bash
+knowgraph-rs build --root ./knowledge-graphs [--force]
+knowgraph-rs serve --root ./knowledge-graphs --host 0.0.0.0 --port 8420
+knowgraph-rs audit --root ./knowledge-graphs [--slug <slug>] [--mode folded|canonical] [--strict]
+knowgraph-rs validate-delta ./path/to/delta.jsonl [--slug <slug>] [--strict]
+```
+
 ---
 
 ## Configuration (Environment Variables)
@@ -224,6 +233,7 @@ knowgraph gdrive-auth --gdrive-folder-id "<YOUR_GDRIVE_FOLDER_ID>"
 | `KNOWGRAPH_HOST` | `127.0.0.1` | Server bind address (`0.0.0.0` when `PORT` is set) |
 | `KNOWGRAPH_PORT` / `PORT` | `8420` | Server port (`KNOWGRAPH_PORT` takes precedence over `PORT`) |
 | `KNOWGRAPH_LOG_LEVEL` | `info` | Server log level |
+| `KNOWGRAPH_LOG_FORMAT` | `pretty` | Log output format: `json` (structured logs for cloud collectors) or `pretty` |
 | `KNOWGRAPH_LAZY_BUILD` | `false` | Bind port immediately and compile AOT cache in the background (`/readyz` → `200`) |
 | `KNOWGRAPH_PRECOMPRESS_GZIP` | `true` | Emit `.gz` / `.br` precompressed cache artifacts |
 | `KNOWGRAPH_WATCH` | `false` | Enable background incremental recompilation on file change (`local` backend) |
@@ -243,6 +253,7 @@ knowgraph gdrive-auth --gdrive-folder-id "<YOUR_GDRIVE_FOLDER_ID>"
 | `KNOWGRAPH_SESSION_TTL_SECONDS` | `28800` | Browser session lifetime in seconds (default: 8 hours) |
 | `KNOWGRAPH_COOKIE_SECURE` | *(auto)* | Force `Secure` cookie flag (`true`/`false`; defaults to HTTPS check) |
 | `KNOWGRAPH_RELOAD_TOKEN` | *(unset)* | Bearer / `X-Knowgraph-Reload-Token` secret protecting `POST /api/v1/reload` |
+| `KNOWGRAPH_METRICS_TOKEN` | *(unset)* | Optional Bearer secret protecting `GET /metrics` (when unset, `/metrics` is open) |
 | `KNOWGRAPH_CORS_ORIGINS` | *(empty)* | Comma-separated allowed browser origins (empty = same-origin only) |
 | `KNOWGRAPH_REQUIRE_AUTH` | `false` | Require an authenticated `knowgraph_sid` session on all `/api/v1/*` data routes (recommended `true` for cloud multi-tenant deploys) |
 | `KNOWGRAPH_MAX_TENANTS` | `8` | Maximum concurrent cached `(user_sub, folder_id)` tenant contexts (LRU eviction above cap) |
@@ -252,14 +263,15 @@ knowgraph gdrive-auth --gdrive-folder-id "<YOUR_GDRIVE_FOLDER_ID>"
 
 ## REST API Reference (`/api/v1`)
 
-Both runtimes expose 2 probe endpoints (`/healthz`, `/readyz`), 18 core `/api/v1` endpoints, and 8 Google Drive OAuth / directory-picker endpoints (26 `/api/v1` endpoints total). All endpoints are strictly read-only (`POST /reload` only refreshes `.knowgraph_cache/`; `POST /delta-studio/validate` runs in memory). Cache-backed endpoints emit `ETag` headers (`304 Not Modified` on match) and negotiate `Content-Encoding: br` / `gzip` from pre-compressed artifacts.
+Both runtimes expose health/observability probes (`/healthz`, `/readyz`, `/metrics` on `knowgraph-rs`), 18 core `/api/v1` endpoints, and 8 Google Drive OAuth / directory-picker endpoints (26 `/api/v1` endpoints total). All endpoints are strictly read-only (`POST /reload` only refreshes `.knowgraph_cache/`; `POST /delta-studio/validate` runs in memory). Cache-backed endpoints emit `ETag` headers (`304 Not Modified` on match) and negotiate `Content-Encoding: br` / `gzip` from pre-compressed artifacts.
 
-### Health Probes
+### Health & Observability Probes
 
 | Method & Endpoint | Query / Body | Description |
 |---|---|---|
 | `GET /healthz` | — | Liveness probe (`{"status": "ok", "version": ...}`) |
 | `GET /readyz` | — | Readiness probe (`200` when AOT cache is ready, `503` while warming) |
+| `GET /metrics` | — | Prometheus-format runtime metrics (optional Bearer auth via `KNOWGRAPH_METRICS_TOKEN`) |
 
 ### Core API (18 endpoints)
 
@@ -367,7 +379,14 @@ uv run ruff check src tests
 
 ## Deployment
 
-Two interchangeable runtimes serve the same 26-endpoint API and the same static UI (`src/knowgraph_app/static/`): the **Python** app (FastAPI) and the **Rust** "pico" build (`rust/knowgraph-rs`). Both are strictly read-only against `knowledge-graphs/`.
+> **Canonical Production Runtime:** `knowgraph-rs` (`rust/knowgraph-rs`, built via [`Dockerfile.render`](Dockerfile.render)) is the **sole canonical production HTTP server and cloud runtime** (`<20 MB` container image, `<15 MB` RSS, `<20 ms` cold start).
+>
+> **Python HTTP Server Deprecation:** The Python FastAPI HTTP server (`src/knowgraph_app/api/`) is **deprecated** and frozen for bugfixes only, with a target removal milestone of **v3.2 / post-Phase 9**. Both runtimes currently serve the same 26-endpoint `/api/v1` API and the same static UI (`src/knowgraph_app/static/`), and both are strictly read-only against `knowledge-graphs/`.
+
+### Runtime Consolidation & Migration Path
+
+- **Static Asset Consolidation:** During the transition, `src/knowgraph_app/static/` remains in place as the shared single source of truth so existing Python tests and local fallback continue to work unchanged. Once the Python HTTP server is removed in **v3.2 / post-Phase 9**, the UI assets will move to a top-level `web/` or `static/` directory.
+- **Optional Python Library Extraction (`PyO3` / `maturin`):** If Python scripting or notebook users later need native-speed `fold()`, `audit()`, or `validate_delta()` without running the HTTP server, the Rust compiler/validator core can be exposed as an optional Python extension module via `PyO3` and `maturin`.
 
 ### Shared configuration
 
@@ -410,7 +429,7 @@ KNOWGRAPH_ROOT=./tests/fixtures/sample_kg docker compose up --build
 
 For Google Drive locally, run `uv run python scripts/gdrive-auth-setup.py` once (see [Google Drive Setup](#google-drive-setup---backend-gdrive)).
 
-### 2. Python deployment
+### 2. Python deployment *(Deprecated — bugfixes only, removal target: v3.2 / post-Phase 9)*
 
 **Docker** (non-root, honors `$PORT`, healthcheck on `/healthz`):
 
@@ -427,7 +446,7 @@ docker run -p 8080:8080 -e PORT=8080 -e KNOWGRAPH_ENV=production \
 
 **Render (Python):** in [`render.yaml`](render.yaml) set `dockerfilePath: ./Dockerfile` and add the Python-only vars `KNOWGRAPH_CACHE_DIR=/tmp/knowgraph_cache`, `KNOWGRAPH_LAYOUT_ENGINE=igraph`, `KNOWGRAPH_PARALLEL_WORKERS=1`, `MALLOC_ARENA_MAX=2`.
 
-### 3. Rust deployment (`knowgraph-rs`)
+### 3. Rust deployment (`knowgraph-rs`) *(Canonical)*
 
 The Rust runtime keeps the compiled graph in memory (no disk cache), so it ignores `KNOWGRAPH_CACHE_DIR`, `KNOWGRAPH_LAYOUT_ENGINE` and `KNOWGRAPH_PARALLEL_WORKERS`. It needs the static UI directory via `KNOWGRAPH_STATIC_DIR` (fallbacks: `/app/static`, `src/knowgraph_app/static`).
 
@@ -438,8 +457,9 @@ cd rust/knowgraph-rs
 cargo build --release --no-default-features    # pico cloud binary (no file watcher; `--watch` unavailable)
 # cargo build --release                        # with --watch support
 KNOWGRAPH_ROOT=/data/kg KNOWGRAPH_STATIC_DIR=/srv/static ./target/release/knowgraph-rs serve --host 0.0.0.0 --port 8080
-./target/release/knowgraph-rs build --root /data/kg     # compile + print telemetry
-./target/release/knowgraph-rs audit --root /data/kg     # hygiene audit
+./target/release/knowgraph-rs build --root /data/kg [--force]                  # compile + print telemetry
+./target/release/knowgraph-rs audit --root /data/kg [--slug <slug>] [--strict] # hygiene audit
+./target/release/knowgraph-rs validate-delta ./delta.jsonl [--slug <slug>] [--strict] # validate delta
 ```
 
 **Docker (distroless, non-root):**

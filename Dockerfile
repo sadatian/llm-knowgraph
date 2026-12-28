@@ -5,18 +5,24 @@ FROM python:3.12-slim AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PYTHONOPTIMIZE=1 \
     UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy
+    UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/opt/venv
 
 WORKDIR /build
 
-RUN pip install --no-cache-dir uv && uv venv /opt/venv
+RUN pip install --no-cache-dir uv
 
-COPY pyproject.toml README.md ./
+# Cache dependencies before copying source code
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+COPY README.md ./
 COPY src ./src
 
-# Install core + gdrive extras into isolated venv (no uv/pip needed in runtime image)
-RUN uv pip install --python /opt/venv/bin/python ".[gdrive]"
+# Install project into isolated venv (no uv/pip needed in runtime image; _RestDriveService handles read-only Drive)
+RUN uv sync --frozen --no-dev
 
 
 FROM python:3.12-slim AS runtime

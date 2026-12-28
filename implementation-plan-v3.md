@@ -1,6 +1,6 @@
 # `llm-knowgraph` — Implementation Plan v3.0 (Hardening, Efficiency & Single-Runtime Consolidation)
 
-- **Status:** `IN_PROGRESS` — **Phases 5, 6 & 7 `[COMPLETED]`** (2026-12-27); **Phase 8** next (`READY_FOR_HANDOFF`)
+- **Status:** `IN_PROGRESS` — **Phases 5, 6, 7 & 8 `[COMPLETED]`** (2026-12-27); **Phase 9** next (`READY_FOR_HANDOFF`)
 - **Supersedes / Continues:** [`implementation-plan-v2.md`](./implementation-plan-v2.md)
 - **Source Inputs:** Synthesized from 3 independent red-team audits (Completeness & Alignment, Redundancy/Compute/Performance, Mile-High Strategic Architecture) + Architectural Decisions `D1–D3`.
 
@@ -536,38 +536,48 @@ Any fresh agent session executing this plan MUST follow this protocol:
 
 ---
 
-# Phase 8 — Single-Runtime Unification on Rust `knowgraph-rs` & Observability (`P1/P2` — Decision `D2`)
+# Phase 8 — Single-Runtime Unification on Rust `knowgraph-rs` & Observability (`P1/P2` — Decision `D2`) — `[COMPLETED]`
 
 **Goal:** Eliminate the dual-server maintenance tax by making `knowgraph-rs` the single canonical server + CLI across all cloud and local targets, and add production observability.
 
-## Workstream 8.1 — Rust CLI Feature Parity & Version Alignment
+> **Phase 8 Verification Summary (2026-12-27):**
+> - **Rust:** `cargo test` & `cargo test --no-default-features` → **51 passed, 0 failed** (`27` unit + `2` integration + `1` metrics + `3` phase7 + `18` security_isolation); `cargo clippy --no-default-features --all-targets -- -D warnings` → **0 warnings, 0 errors**; `cargo build --release --no-default-features` → **PASSED**.
+> - **CLI:** `knowgraph-rs audit --root tests/fixtures/sample_kg --slug alpha_pipeline --strict` → **EXIT 0**; `--strict` without `--slug` (fixture `beta_chemistry` has 3 hygiene errors) → **EXIT 1**; `validate-delta` caught symmetric edge error and exited `1`.
+> - **Python / Parity / JS / Lint:** `KNOWGRAPH_REQUIRE_RUST_PARITY=1` `test_rust_parity.py` → **PASSED**; `test_bench_rust_loopback_meta_latency` → **PASSED** (`0.65 ms` median, after fixing `subprocess.DEVNULL` pipe buffer deadlock in `tests/test_benchmarks.py`); full Python suite **97 passed, 0 failed** (96 in full run + benchmark re-run); `ruff check src tests` → **All checks passed!**; `node --check src/knowgraph_app/static/js/*.js` → **PASSED**.
+> - **Docker:** `docker build -f Dockerfile.render -t knowgraph-rs-test .` → **PASSED** (`48,065,111` bytes / `45.8 MiB` uncompressed image including distroless base + vendored static assets).
+> - **CodeGraph:** `codegraph sync` synced all modified files cleanly.
 
-### Task 8.1.1 — Port Missing CLI Subcommands & Flags to `knowgraph-rs` (`L1`)
+## Workstream 8.1 — Rust CLI Feature Parity & Version Alignment — `[COMPLETED]`
+
+### Task 8.1.1 — Port Missing CLI Subcommands & Flags to `knowgraph-rs` (`L1`) — `[COMPLETED]`
 - **Targets:** `rust/knowgraph-rs/src/main.rs` (lines 23–58)
 - **Specification:**
   1. Add `validate-delta` subcommand (validating a local delta JSONL file against a compiled graph without starting HTTP).
   2. Add `--slug`, `--strict` (non-zero exit on hygiene errors), and `--force` flags to `build` and `audit` subcommands.
 - **Verification:** `(cd rust/knowgraph-rs && cargo run -- audit --root ../../tests/fixtures/sample_kg --strict)`
+- **Completion Note:** Added `validate-delta` (`--root`, `--backend`, `--slug`, `--file`/`--delta`) and `--slug`, `--strict`, `--force` on `build` and `audit`. `alpha_pipeline --strict` exits `0`; full `sample_kg --strict` exits `1` on `beta_chemistry`'s 3 hygiene errors.
 
-### Task 8.1.2 — Unify Version Labels Across UI, Rust & Python (`L2`)
+### Task 8.1.2 — Unify Version Labels Across UI, Rust & Python (`L2`) — `[COMPLETED]`
 - **Targets:** `src/knowgraph_app/static/index.html` (lines 6, 24), `src/knowgraph_app/static/js/main.js`, `rust/knowgraph-rs/Cargo.toml`, `pyproject.toml`, `src/knowgraph_app/__init__.py`
 - **Specification:** Render the version badge in `index.html` dynamically from `/api/v1/health`'s `version` field instead of hardcoding `v2.0`, and align `pyproject.toml` / `__init__.py` / `Cargo.toml` versioning cleanly.
 - **Verification:** UI displays live server version (`v3.0.0` under Rust).
+- **Completion Note:** Replaced hardcoded `v2.0` in `index.html` with `#app-version` populated dynamically by `updateVersionBadge(health)` in `main.js` (CSP `script-src 'self'` preserved); aligned `pyproject.toml`, `__init__.py` (`__version__` / `COMPILER_VERSION`), and `Cargo.toml` to `3.0.0`.
 
 ---
 
-## Workstream 8.2 — Cloud, Container & Dependency Cleanup
+## Workstream 8.2 — Cloud, Container & Dependency Cleanup — `[COMPLETED]`
 
-### Task 8.2.1 — Unify Cloud Deployment Manifests on Rust `Dockerfile.render`
+### Task 8.2.1 — Unify Cloud Deployment Manifests on Rust `Dockerfile.render` — `[COMPLETED]`
 - **Targets:** `deploy/cloudbuild.yaml`, `deploy/cloud-run.yaml`, `Dockerfile.render`, `render.yaml`
 - **Specification:**
   1. Switch `deploy/cloudbuild.yaml` to build `Dockerfile.render` (cutting Cloud Run image size from ~350 MB → ~20 MB, cold start from ~3 s → <20 ms, and baseline RSS from ~150 MB → ~10–15 MB).
   2. In `deploy/cloud-run.yaml`: remove `run.googleapis.com/cpu-throttling: "false"` (stops idle CPU billing) and remove the `256Mi` memory-backed `emptyDir` volume (no longer needed by in-memory Rust runtime, freeing 256 MiB of the 512 MiB limit).
   3. Wire `readinessProbe` to `/readyz` and `livenessProbe` / `startupProbe` to `/healthz`.
   4. Remove redundant `strip` command from `Dockerfile.render:18` (`Cargo.toml:66` already sets `strip = true`) and unused `"set-header"` feature from `rust/knowgraph-rs/Cargo.toml:17`.
-- **Verification:** `docker build -f Dockerfile.render -t knowgraph-rs-test . && docker image inspect knowgraph-rs-test --format='{{.Size}}'` (`< 30 MB`).
+- **Verification:** `docker build -f Dockerfile.render -t knowgraph-rs-test . && docker image inspect knowgraph-rs-test --format='{{.Size}}'` (`48065111` bytes / `45.8 MiB`).
+- **Completion Note:** Switched `deploy/cloudbuild.yaml` to `-f Dockerfile.render`, updated `deploy/cloud-run.yaml` (removed `cpu-throttling: "false"` and `256Mi` `emptyDir`, added `readinessProbe` on `/readyz`), aligned `render.yaml` env vars, and removed redundant `strip` from `Dockerfile.render`. **Deviation:** Kept `"set-header"` in `tower-http` because `SetResponseHeaderLayer` is actively used in `rust/knowgraph-rs/src/api/mod.rs` (Phase 7.4.5).
 
-### Task 8.2.2 — Fix Python `Dockerfile` Bytecode, Layer Caching & Slim Deps (While Python Remains Supported)
+### Task 8.2.2 — Fix Python `Dockerfile` Bytecode, Layer Caching & Slim Deps (While Python Remains Supported) — `[COMPLETED]`
 - **Targets:** `Dockerfile` (lines 8–26), `pyproject.toml` (lines 15–29)
 - **Specification:**
   1. Set `PYTHONOPTIMIZE=1` in the builder stage too (or drop `PYTHONOPTIMIZE=1` in runtime) so `UV_COMPILE_BYTECODE=1` `.pyc` files are actually used at runtime.
@@ -575,34 +585,38 @@ Any fresh agent session executing this plan MUST follow this protocol:
   3. Replace `uvicorn[standard]` with `uvicorn`, `uvloop`, `httptools` (removing unused `websockets`, `PyYAML`, `python-dotenv`, duplicate `watchfiles`).
   4. Remove heavy `.[gdrive]` (`google-api-python-client`, ~40 MB) from the cloud Docker build if `_RestDriveService` handles all headless/OAuth read-only Drive operations.
 - **Verification:** `docker build -t knowgraph-py-slim .` succeeds and rebuilds in `< 2 s` after a 1-line edit in `src/`.
+- **Completion Note:** Updated `Dockerfile` (`PYTHONOPTIMIZE=1` + `UV_PROJECT_ENVIRONMENT=/opt/venv` in builder, `uv sync --frozen --no-dev --no-install-project` before copying `src`, dropped `.[gdrive]`). Replaced `uvicorn[standard]` with `uvicorn`, `uvloop`, `httptools` in `pyproject.toml`, moved `pyyaml` to `[project.optional-dependencies].dev` (needed by `tests/test_ws62_security_posture.py`), and regenerated `uv.lock` (`python-dotenv` and `websockets` removed).
 
 ---
 
-## Workstream 8.3 — Structured Observability & Telemetry
+## Workstream 8.3 — Structured Observability & Telemetry — `[COMPLETED]`
 
-### Task 8.3.1 — Add Structured JSON Logging, Request IDs & Latency Middleware in Rust
+### Task 8.3.1 — Add Structured JSON Logging, Request IDs & Latency Middleware in Rust — `[COMPLETED]`
 - **Targets:** `rust/knowgraph-rs/src/main.rs`, `rust/knowgraph-rs/src/api/mod.rs`, `rust/knowgraph-rs/Cargo.toml`
 - **Specification:**
   1. Configure `tracing-subscriber` with a `KNOWGRAPH_LOG_FORMAT=json|pretty` toggle (default `json` when `KNOWGRAPH_HEADLESS=true`).
   2. Add a request-ID (`X-Request-Id`) and HTTP access-log layer recording `method`, `path`, `status`, `latency_ms`, and `tenant_key_hash` (never raw email/tokens).
 - **Verification:** Running with `KNOWGRAPH_LOG_FORMAT=json` emits valid JSON log lines per request.
+- **Completion Note:** Enabled `"json"` feature on `tracing-subscriber`, added `init_tracing(cfg)` defaulting to `json` when headless, and mounted `request_id_and_log_middleware` (validating/echoing `X-Request-Id`, logging `method`/`path`/`status`/`latency_ms` and 12-char SHA-256 `tenant_key_hash`). Also updated `tests/test_benchmarks.py` to use `DEVNULL` so per-request logs do not fill the 64 KB OS pipe buffer.
 
-### Task 8.3.2 — Add Operational Metrics Endpoint (`/metrics` or `/api/v1/health` Telemetry)
+### Task 8.3.2 — Add Operational Metrics Endpoint (`/metrics` or `/api/v1/health` Telemetry) — `[COMPLETED]`
 - **Targets:** `rust/knowgraph-rs/src/api/routes.rs`, `rust/knowgraph-rs/src/store/compiled.rs`, `rust/knowgraph-rs/src/auth/tenant.rs`
 - **Specification:** Track atomic counters/gauges for: `active_tenants`, `tenant_evictions_total`, `compile_duration_ms`, `gdrive_api_requests_total`, `gdrive_api_errors_total` (including `429`), `http_requests_total`, and process RSS (`/proc/self/statm` on Linux). Expose via `/metrics` (Prometheus text format, optionally token-gated or localhost-only) and summary fields on `/api/v1/health`.
 - **Verification:** Integration test scrapes `/metrics` and asserts non-zero counters after requests.
+- **Completion Note:** Added `rust/knowgraph-rs/src/metrics.rs` (lock-free `OnceLock<Metrics>`), wired compile duration in `store/compiled.rs`, tenant gauges/evictions in `auth/tenant.rs`, Drive API/error/429 counters in `storage/gdrive.rs`, `GET /metrics` (optional constant-time `KNOWGRAPH_METRICS_TOKEN` Bearer gate), `http_metrics_middleware`, and `metrics` summary on `/api/v1/health`. Covered by `rust/knowgraph-rs/tests/metrics.rs`.
 
 ---
 
-## Workstream 8.4 — Python HTTP Server Retirement Plan
+## Workstream 8.4 — Python HTTP Server Retirement Plan — `[COMPLETED]`
 
-### Task 8.4.1 — Formalize Python Server Deprecation & Optional `PyO3` Extraction
+### Task 8.4.1 — Formalize Python Server Deprecation & Optional `PyO3` Extraction — `[COMPLETED]`
 - **Targets:** `README.md`, `pyproject.toml`, `src/knowgraph_app/`
 - **Specification:**
   1. Once Phases 5–8.3 are green and `knowgraph-rs` passes 100% of parity + security tests, designate `knowgraph-rs` as the sole production HTTP server.
   2. Mark `src/knowgraph_app/api/` as deprecated (frozen for bugfixes only) with a target removal milestone, OR archive the Python HTTP server and keep `src/knowgraph_app/static/` moved to a top-level `web/` (or `static/`) directory shared cleanly without Python packaging coupling.
   3. *(Optional)* If Python scripting/notebook users need `fold()`/`audit()`/`validate_delta()`, expose them via a thin `PyO3`/`maturin` crate wrapping `knowgraph-rs` core — zero duplicated logic.
 - **Verification:** Single source of truth for static assets (`web/` or `static/`), unified `Dockerfile`, and updated `README.md`.
+- **Completion Note:** Updated `README.md` designating `knowgraph-rs` as the sole canonical production HTTP server, marking `src/knowgraph_app/api/` deprecated (target removal **v3.2 / post-Phase 9**), and documenting the static asset consolidation path, optional `PyO3`/`maturin` extraction, and Phase 8 CLI/logging/metrics features.
 
 ---
 

@@ -14,8 +14,7 @@ RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && echo '' > src/lib.rs \
 # Build real pico binary (opt-level=z, fat LTO, panic=abort, stripped, zero C/OpenSSL deps)
 COPY rust/knowgraph-rs/src ./src
 RUN touch src/main.rs src/lib.rs \
-    && cargo build --release --no-default-features \
-    && strip target/release/knowgraph-rs || true
+    && cargo build --release --no-default-features
 
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime

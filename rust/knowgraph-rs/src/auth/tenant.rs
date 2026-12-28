@@ -97,7 +97,11 @@ impl TenantManager {
     ) -> usize {
         let before = map.len();
         map.retain(|_, entry| now.saturating_duration_since(entry.last_accessed) <= idle_ttl);
-        before - map.len()
+        let removed = before - map.len();
+        if removed > 0 {
+            crate::metrics::global().inc_tenant_evictions(removed as u64);
+        }
+        removed
     }
 
     fn evict_lru_locked(map: &mut HashMap<(String, String), TenantEntry>, max_tenants: usize) {
@@ -107,7 +111,9 @@ impl TenantManager {
                 .min_by_key(|(_, entry)| entry.last_accessed)
                 .map(|(k, _)| k.clone())
             {
-                map.remove(&lru_key);
+                if map.remove(&lru_key).is_some() {
+                    crate::metrics::global().inc_tenant_evictions(1);
+                }
             } else {
                 break;
             }
@@ -117,7 +123,9 @@ impl TenantManager {
     pub fn reap_idle(&self) -> usize {
         let now = Instant::now();
         let mut guard = self.entries.write();
-        Self::reap_idle_locked(&mut guard, now, self.idle_ttl)
+        let removed = Self::reap_idle_locked(&mut guard, now, self.idle_ttl);
+        crate::metrics::global().set_active_tenants(guard.len());
+        removed
     }
 
     pub fn active_count(&self) -> usize {
@@ -139,7 +147,7 @@ impl TenantManager {
         let existing = {
             let mut guard = self.entries.write();
             Self::reap_idle_locked(&mut guard, now, self.idle_ttl);
-            if let Some(entry) = guard.get_mut(&key) {
+            let res = if let Some(entry) = guard.get_mut(&key) {
                 entry.last_accessed = now;
                 if let Some(tp) = entry.token_provider.as_ref() {
                     tp.rebind(Arc::clone(&session), Arc::clone(&session_manager));
@@ -147,7 +155,9 @@ impl TenantManager {
                 Some(Arc::clone(&entry.ctx))
             } else {
                 None
-            }
+            };
+            crate::metrics::global().set_active_tenants(guard.len());
+            res
         };
 
         let ctx = match existing {
@@ -193,6 +203,7 @@ impl TenantManager {
                     },
                 );
                 Self::evict_lru_locked(&mut guard, self.max_tenants);
+                crate::metrics::global().set_active_tenants(guard.len());
                 new_ctx
             }
         };
@@ -212,6 +223,8 @@ impl TenantManager {
         let entry = guard.get_mut(&key)?;
         if now.saturating_duration_since(entry.last_accessed) > self.idle_ttl {
             guard.remove(&key);
+            crate::metrics::global().inc_tenant_evictions(1);
+            crate::metrics::global().set_active_tenants(guard.len());
             return None;
         }
         if entry.ctx.owner_sub.as_deref() != Some(user_sub) {
@@ -222,7 +235,9 @@ impl TenantManager {
     }
 
     pub fn purge_user_caches(&self, user_sub: &str) {
-        self.entries.write().retain(|(sub, _), _| sub != user_sub);
+        let mut guard = self.entries.write();
+        guard.retain(|(sub, _), _| sub != user_sub);
+        crate::metrics::global().set_active_tenants(guard.len());
     }
 
     /// Insert a pre-built tenant context directly (for deterministic isolation tests).
@@ -239,6 +254,7 @@ impl TenantManager {
             },
         );
         Self::evict_lru_locked(&mut guard, self.max_tenants);
+        crate::metrics::global().set_active_tenants(guard.len());
     }
 }
 

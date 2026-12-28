@@ -1,8 +1,11 @@
 //! Versioned read-only REST API (/api/v1) with lock-free ArcSwap reads, precompressed Bytes, and ETag/304.
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -21,6 +24,7 @@ use crate::engine::analytics::{
     compute_archive_diff, extract_ego, find_shortest_path, replay_graph_up_to,
 };
 use crate::engine::delta_studio::validate_and_preview_delta;
+use crate::metrics::{self, PROMETHEUS_CONTENT_TYPE};
 use crate::models::{slug_re, DeltaDraftRequest};
 use crate::store::compiled::{compiler_version, CompiledStore, ListRecordsParams};
 use crate::store::search::SearchQuery;
@@ -28,6 +32,7 @@ use crate::VERSION;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/metrics", get(get_metrics))
         .route("/api/v1/health", get(get_health))
         .route("/api/v1/schema", get(get_schema))
         .route("/api/v1/meta", get(get_meta))
@@ -49,6 +54,34 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/v1/archive/{filename}", get(get_archive_file))
         .route("/api/v1/reload", post(post_reload))
         .route("/api/v1/delta-studio/validate", post(post_delta_studio_validate))
+        .layer(middleware::from_fn(http_metrics_middleware))
+}
+
+async fn http_metrics_middleware(req: Request<Body>, next: Next) -> Response {
+    metrics::global().inc_http_request();
+    next.run(req).await
+}
+
+async fn get_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Ok(expected) = std::env::var("KNOWGRAPH_METRICS_TOKEN") {
+        let expected = expected.trim();
+        if !expected.is_empty() && !metrics::verify_metrics_bearer(&headers, expected) {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "Invalid or missing metrics bearer token",
+            );
+        }
+    }
+    let body = metrics::global().render_prometheus(state.tenant_manager.active_count());
+    (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, HeaderValue::from_static(PROMETHEUS_CONTENT_TYPE)),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 fn validate_slug(slug: &str) -> Result<(), Response> {
@@ -165,6 +198,7 @@ async fn get_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
             "cache_hit": false,
             "dirty_slugs": [],
             "global_hash": "",
+            "metrics": metrics::global().summary_json(state.tenant_manager.active_count()),
         });
         return json_obj_response(&headers, &payload, None, true);
     };
@@ -229,6 +263,7 @@ async fn get_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         "cache_hit": cache_hit,
         "dirty_slugs": dirty,
         "global_hash": ghash,
+        "metrics": metrics::global().summary_json(state.tenant_manager.active_count()),
     });
     json_obj_response(&headers, &payload, None, ctx.is_private)
 }
