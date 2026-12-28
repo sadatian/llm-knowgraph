@@ -11,7 +11,10 @@ spec:
     metadata:
       annotations:
         autoscaling.knative.dev/minScale: "0"
-        # Pinned to 1 because sessions/rate-limits are in-memory; lift after Phase 10.3.1 (stateless/Redis sessions)
+        # Safe default is "1" when using in-memory sessions.
+        # To safely raise maxScale above "1" for multi-replica SaaS, configure
+        # UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN from Secret Manager below
+        # (alongside a shared KNOWGRAPH_SESSION_SECRET) so encrypted sessions hand off across replicas.
         autoscaling.knative.dev/maxScale: "1"
         run.googleapis.com/startup-cpu-boost: "true"
     spec:
@@ -64,6 +67,18 @@ spec:
                 secretKeyRef:
                   name: knowgraph-reload-token
                   key: latest
+            # Optional: Enable encrypted external session storage (Phase 10.3.1) to safely
+            # raise autoscaling.knative.dev/maxScale above "1" for multi-replica SaaS:
+            # - name: UPSTASH_REDIS_REST_URL
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: knowgraph-upstash-redis-url
+            #       key: latest
+            # - name: UPSTASH_REDIS_REST_TOKEN
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: knowgraph-upstash-redis-token
+            #       key: latest
           startupProbe:
             httpGet:
               path: /healthz

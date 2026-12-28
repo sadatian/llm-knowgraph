@@ -1,8 +1,65 @@
 // Level 0 Meta-Graph, Global Overview Supergraph, and Level 1 Subgraph Canvas Engine
 
 import { api, cancelHoverPrefetch, scheduleHoverPrefetch } from "./api.js";
+import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { appState } from "./state.js";
 import { buildCytoscapeStyle } from "./styles_cy.js";
+
+const DELTA_PREVIEW_DIFF_STYLES = [
+  {
+    selector: "node.delta-preview-added",
+    style: {
+      "border-style": "dashed",
+      "border-width": 3,
+      "border-color": "#22c55e",
+    },
+  },
+  {
+    selector: "edge.delta-preview-added",
+    style: {
+      "line-style": "dashed",
+      "line-color": "#22c55e",
+      "target-arrow-color": "#22c55e",
+      width: 3,
+    },
+  },
+  {
+    selector: "node.delta-preview-updated",
+    style: {
+      "border-width": 3,
+      "border-color": "#f59e0b",
+    },
+  },
+  {
+    selector: "edge.delta-preview-updated",
+    style: {
+      "line-color": "#f59e0b",
+      "target-arrow-color": "#f59e0b",
+      width: 3,
+    },
+  },
+  {
+    selector: "node.delta-preview-conflict",
+    style: {
+      "border-color": "#ef4444",
+      "border-width": 3,
+      "underlay-color": "#ef4444",
+      "underlay-padding": 8,
+      "underlay-opacity": 0.35,
+    },
+  },
+  {
+    selector: "edge.delta-preview-conflict",
+    style: {
+      "line-color": "#ef4444",
+      "target-arrow-color": "#ef4444",
+      width: 3.5,
+      "underlay-color": "#ef4444",
+      "underlay-padding": 4,
+      "underlay-opacity": 0.35,
+    },
+  },
+];
 
 let cy = null;
 let callbacks = {
@@ -67,7 +124,14 @@ function mountCy(elements, { hideEdgesOnViewport = false } = {}) {
   lastHighlightDelta = null;
   if (typeof window.cytoscape !== "function") {
     if (container) {
-      container.innerHTML = `<div class="empty-state" style="padding:32px;">Graph canvas library (Cytoscape.js) failed to load. Table, Audit, Deltas, Schema, Archive, and Delta Studio views remain fully operational.</div>`;
+      replaceChildrenSafe(
+        container,
+        el(
+          "div",
+          { class: "empty-state", style: "padding:32px;" },
+          "Graph canvas library (Cytoscape.js) failed to load. Table, Audit, Deltas, Schema, Archive, and Delta Studio views remain fully operational."
+        )
+      );
     }
     setHud("Canvas unavailable (Cytoscape.js not loaded) — use Table / Audit / Deltas tabs");
     return null;
@@ -76,7 +140,7 @@ function mountCy(elements, { hideEdgesOnViewport = false } = {}) {
   cy = window.cytoscape({
     container,
     elements,
-    style: buildCytoscapeStyle(appState.schema),
+    style: [...buildCytoscapeStyle(appState.schema), ...DELTA_PREVIEW_DIFF_STYLES],
     layout: { name: "preset", fit: true, padding: 36 },
     textureOnViewport: true,
     hideEdgesOnViewport,
@@ -530,16 +594,16 @@ export function applyDeltaPreviewDiff(preview) {
   const conflicts = Array.isArray(preview.conflict_ids) ? preview.conflict_ids : [];
   cy.batch(() => {
     for (const id of added) {
-      const el = cy.getElementById(id);
-      if (el && el.length > 0) el.addClass("delta-preview-added");
+      const ele = cy.getElementById(id);
+      if (ele && ele.length > 0) ele.addClass("delta-preview-added");
     }
     for (const id of updated) {
-      const el = cy.getElementById(id);
-      if (el && el.length > 0) el.addClass("delta-preview-updated");
+      const ele = cy.getElementById(id);
+      if (ele && ele.length > 0) ele.addClass("delta-preview-updated");
     }
     for (const id of conflicts) {
-      const el = cy.getElementById(id);
-      if (el && el.length > 0) el.addClass("delta-preview-conflict");
+      const ele = cy.getElementById(id);
+      if (ele && ele.length > 0) ele.addClass("delta-preview-conflict");
     }
   });
 }

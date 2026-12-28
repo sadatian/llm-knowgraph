@@ -29,7 +29,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::auth::oauth::{GDriveOAuthClient, GDriveOAuthConfig};
-use crate::auth::session::{SessionManager, SESSION_COOKIE};
+use crate::auth::session::{SessionManager, UpstashRedisSessionStore, SESSION_COOKIE};
 use crate::auth::tenant::{TenantContext, TenantManager};
 use crate::config::{AppConfig, BackendType};
 use crate::storage::create_storage_backend;
@@ -166,6 +166,16 @@ pub async fn init_app_state(config: AppConfig, auto_build: bool) -> Arc<AppState
             }
             has_explicit_auth || allow_adc
         }
+        BackendType::GitHub => {
+            config
+                .github_owner
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && config
+                    .github_repo
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+        }
     };
 
     if should_init_default {
@@ -193,10 +203,10 @@ pub async fn init_app_state(config: AppConfig, auto_build: bool) -> Arc<AppState
                 }
                 if !adc_failed {
                     let is_private = storage.backend_name() != "local";
-                    let tenant_key = if is_private {
-                        "default_gdrive".to_string()
-                    } else {
-                        "default_local".to_string()
+                    let tenant_key = match storage.backend_name() {
+                        "local" => "default_local".to_string(),
+                        "github" => "default_github".to_string(),
+                        _ => "default_gdrive".to_string(),
                     };
                     default_ctx = Some(Arc::new(TenantContext {
                         tenant_key,
@@ -222,6 +232,12 @@ pub async fn init_app_state(config: AppConfig, auto_build: bool) -> Arc<AppState
         config.session_ttl_seconds,
         oauth_client.clone(),
     ));
+    if let Some(redis_store) =
+        UpstashRedisSessionStore::from_env(http_client.clone(), session_manager.secret_bytes())
+    {
+        session_manager.set_external_store(Arc::new(redis_store));
+        tracing::info!("External encrypted Upstash Redis session store active");
+    }
     let tenant_manager = Arc::new(TenantManager::new(
         &config,
         default_ctx,

@@ -118,5 +118,9 @@ pub fn create_storage_backend(
             let backend = gdrive::GDriveBackend::from_config(config, http_client)?;
             Ok(Arc::new(backend))
         }
+        BackendType::GitHub => {
+            let backend = github::GitHubStorageBackend::from_config(config, http_client)?;
+            Ok(Arc::new(backend))
+        }
     }
 }

@@ -1,19 +1,15 @@
 // Secondary Views: Paginated/Sortable Table Explorer, Deltas & Live Scrubber, Hygiene Audit, Schema Explorer, Stem-Grouped Archive Diff
 
 import { api } from "./api.js";
+import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { appState } from "./state.js";
-
-function esc(s) {
-  return String(s ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
 
 export async function renderTableView(container, slug, { onInspectRecord }) {
   if (!slug) {
-    container.innerHTML = `<div class="empty-state">Select a graph first to explore its records table.</div>`;
+    replaceChildrenSafe(
+      container,
+      el("div", { class: "empty-state" }, "Select a graph first to explore its records table."),
+    );
     return;
   }
   const tblState = {
@@ -25,44 +21,62 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
     reqSeq: 0,
   };
 
-  container.innerHTML = `
-    <div class="view-toolbar">
-      <strong>Table Explorer: ${esc(slug)} (${esc(appState.mode)})</strong>
-      <select id="tbl-rtype" class="select-input-sm">
-        <option value="node">Nodes</option>
-        <option value="edge">Edges</option>
-        <option value="conflict">Conflicts</option>
-      </select>
-      <select id="tbl-status" class="select-input-sm">
-        <option value="">All statuses</option>
-        <option value="active">active</option>
-        <option value="disputed">disputed</option>
-        <option value="superseded">superseded</option>
-        <option value="retracted">retracted</option>
-        <option value="open">open</option>
-        <option value="resolved">resolved</option>
-      </select>
-      <select id="tbl-delta" class="select-input-sm">
-        <option value="">All Δ states</option>
-        <option value="base">base</option>
-        <option value="added">added</option>
-        <option value="updated">updated</option>
-        <option value="status_changed">status_changed</option>
-      </select>
-      <input id="tbl-q" class="text-input" style="max-width:220px;" placeholder="Filter ID / label / JSON..." />
-      <select id="tbl-limit" class="select-input-sm">
-        <option value="50">50 / page</option>
-        <option value="100" selected>100 / page</option>
-        <option value="250">250 / page</option>
-      </select>
-      <div class="btn-row">
-        <button class="btn btn-xs" id="tbl-prev" disabled>Prev</button>
-        <span id="tbl-count" class="muted-note"></span>
-        <button class="btn btn-xs" id="tbl-next" disabled>Next</button>
-      </div>
-    </div>
-    <div id="tbl-host" style="max-height:calc(100vh - 150px); overflow-y:auto;"></div>
-  `;
+  replaceChildrenSafe(
+    container,
+    el(
+      "div",
+      { class: "view-toolbar" },
+      el("strong", null, `Table Explorer: ${slug} (${appState.mode ?? ""})`),
+      el(
+        "select",
+        { id: "tbl-rtype", class: "select-input-sm" },
+        el("option", { value: "node" }, "Nodes"),
+        el("option", { value: "edge" }, "Edges"),
+        el("option", { value: "conflict" }, "Conflicts"),
+      ),
+      el(
+        "select",
+        { id: "tbl-status", class: "select-input-sm" },
+        el("option", { value: "" }, "All statuses"),
+        el("option", { value: "active" }, "active"),
+        el("option", { value: "disputed" }, "disputed"),
+        el("option", { value: "superseded" }, "superseded"),
+        el("option", { value: "retracted" }, "retracted"),
+        el("option", { value: "open" }, "open"),
+        el("option", { value: "resolved" }, "resolved"),
+      ),
+      el(
+        "select",
+        { id: "tbl-delta", class: "select-input-sm" },
+        el("option", { value: "" }, "All Δ states"),
+        el("option", { value: "base" }, "base"),
+        el("option", { value: "added" }, "added"),
+        el("option", { value: "updated" }, "updated"),
+        el("option", { value: "status_changed" }, "status_changed"),
+      ),
+      el("input", {
+        id: "tbl-q",
+        class: "text-input",
+        style: "max-width:220px;",
+        placeholder: "Filter ID / label / JSON...",
+      }),
+      el(
+        "select",
+        { id: "tbl-limit", class: "select-input-sm" },
+        el("option", { value: "50" }, "50 / page"),
+        el("option", { value: "100", selected: true }, "100 / page"),
+        el("option", { value: "250" }, "250 / page"),
+      ),
+      el(
+        "div",
+        { class: "btn-row" },
+        el("button", { class: "btn btn-xs", id: "tbl-prev", disabled: true }, "Prev"),
+        el("span", { id: "tbl-count", class: "muted-note" }),
+        el("button", { class: "btn btn-xs", id: "tbl-next", disabled: true }, "Next"),
+      ),
+    ),
+    el("div", { id: "tbl-host", style: "max-height:calc(100vh - 150px); overflow-y:auto;" }),
+  );
 
   const loadRows = async () => {
     const seq = ++tblState.reqSeq;
@@ -93,36 +107,82 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
     const arrow = (col) =>
       tblState.sortBy === col ? (tblState.sortDir === "asc" ? " ▲" : " ▼") : "";
 
-    const rows = res.items
-      .map(
-        (it) => `<tr data-id="${esc(it.record_id)}" data-rtype="${esc(it.record_type)}">
-          <td class="record-id">${esc(it.record_id)}</td>
-          <td>${esc(it.node_type || it.edge_rel || it.record_type)}</td>
-          <td>${esc(it.label || "")}</td>
-          <td><span class="pill">${esc(it.status || "")}</span></td>
-          <td>${it.confidence ?? "—"}</td>
-          <td><span class="pill">${esc(it.delta_state || "base")}</span></td>
-          <td class="muted-note">${esc(it.origin_file)}:${esc(it.origin_line)}</td>
-        </tr>`
-      )
-      .join("");
+    const typeCol = rtype === "edge" ? "edge_rel" : "node_type";
+    const rows = res.items.map((it) =>
+      el(
+        "tr",
+        { dataset: { id: it.record_id ?? "", rtype: it.record_type ?? "" } },
+        el("td", { class: "record-id" }, it.record_id ?? ""),
+        el("td", null, it.node_type || it.edge_rel || it.record_type || ""),
+        el("td", null, it.label || ""),
+        el("td", null, el("span", { class: "pill" }, it.status || "")),
+        el("td", null, it.confidence ?? "—"),
+        el("td", null, el("span", { class: "pill" }, it.delta_state || "base")),
+        el("td", { class: "muted-note" }, `${it.origin_file ?? ""}:${it.origin_line ?? ""}`),
+      ),
+    );
 
-    document.getElementById("tbl-host").innerHTML = `
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th data-sort="record_id" style="cursor:pointer;">ID${arrow("record_id")}</th>
-            <th data-sort="${rtype === "edge" ? "edge_rel" : "node_type"}" style="cursor:pointer;">Type / Rel${arrow(rtype === "edge" ? "edge_rel" : "node_type")}</th>
-            <th data-sort="label" style="cursor:pointer;">Label${arrow("label")}</th>
-            <th data-sort="status" style="cursor:pointer;">Status${arrow("status")}</th>
-            <th data-sort="confidence" style="cursor:pointer;">Conf${arrow("confidence")}</th>
-            <th data-sort="delta_state" style="cursor:pointer;">Delta${arrow("delta_state")}</th>
-            <th data-sort="origin_line" style="cursor:pointer;">Origin${arrow("origin_line")}</th>
-          </tr>
-        </thead>
-        <tbody>${rows || `<tr><td colspan="7" class="muted-note">No matching records.</td></tr>`}</tbody>
-      </table>
-    `;
+    const tbodyChildren = rows.length
+      ? rows
+      : [
+          el(
+            "tr",
+            null,
+            el("td", { colspan: "7", class: "muted-note" }, "No matching records."),
+          ),
+        ];
+
+    replaceChildrenSafe(
+      document.getElementById("tbl-host"),
+      el(
+        "table",
+        { class: "data-table" },
+        el(
+          "thead",
+          null,
+          el(
+            "tr",
+            null,
+            el(
+              "th",
+              { dataset: { sort: "record_id" }, style: "cursor:pointer;" },
+              `ID${arrow("record_id")}`,
+            ),
+            el(
+              "th",
+              { dataset: { sort: typeCol }, style: "cursor:pointer;" },
+              `Type / Rel${arrow(typeCol)}`,
+            ),
+            el(
+              "th",
+              { dataset: { sort: "label" }, style: "cursor:pointer;" },
+              `Label${arrow("label")}`,
+            ),
+            el(
+              "th",
+              { dataset: { sort: "status" }, style: "cursor:pointer;" },
+              `Status${arrow("status")}`,
+            ),
+            el(
+              "th",
+              { dataset: { sort: "confidence" }, style: "cursor:pointer;" },
+              `Conf${arrow("confidence")}`,
+            ),
+            el(
+              "th",
+              { dataset: { sort: "delta_state" }, style: "cursor:pointer;" },
+              `Delta${arrow("delta_state")}`,
+            ),
+            el(
+              "th",
+              { dataset: { sort: "origin_line" }, style: "cursor:pointer;" },
+              `Origin${arrow("origin_line")}`,
+            ),
+          ),
+        ),
+        el("tbody", null, tbodyChildren),
+      ),
+    );
 
     document.querySelectorAll("#tbl-host thead th[data-sort]").forEach((th) => {
       th.addEventListener("click", () => {
@@ -187,55 +247,115 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
 
 export async function renderDeltasView(container, slug, { onOpenReplay }) {
   if (!slug) {
-    container.innerHTML = `<div class="empty-state">Select a graph first to inspect its deltas &amp; replay timeline.</div>`;
+    replaceChildrenSafe(
+      container,
+      el(
+        "div",
+        { class: "empty-state" },
+        "Select a graph first to inspect its deltas & replay timeline.",
+      ),
+    );
     return;
   }
   const data = await api.deltas(slug);
   const deltas = data.deltas || [];
-  container.innerHTML = `
-    <div class="view-toolbar">
-      <strong>Delta Timeline &amp; Scrubber: ${esc(slug)}</strong>
-      <span class="pill pill-info">${deltas.length} uncompacted delta(s)</span>
-    </div>
-    <div class="meta-card" style="margin-bottom:12px;">
-      <div class="section-title">Time-Travel Scrubber (0 = Canonical Base .. ${deltas.length} = Live Folded)</div>
-      <div class="btn-row" style="align-items:center;">
-        <input type="range" id="delta-scrubber" min="0" max="${deltas.length}" value="${deltas.length}" style="flex:1;" />
-        <span id="scrubber-val" class="pill pill-info">Step ${deltas.length} / ${deltas.length}</span>
-        <button class="btn btn-primary btn-xs" id="btn-apply-replay">Render Snapshot on Canvas</button>
-      </div>
-      <div id="scrubber-preview" class="muted-note">Move slider to preview historical counts from SQLite cache (zero storage reads).</div>
-    </div>
-    <div class="card-grid">
-      ${
-        deltas
-          .map(
-            (d) => `<div class="meta-card">
-              <div class="btn-row" style="justify-content:space-between;">
-                <span class="pill pill-info">#${d.delta_seq}</span>
-                <span class="muted-note">${esc(d.meta?.created_at || "")} · actor:${esc(d.meta?.actor || "")}</span>
-              </div>
-              <div class="record-id">${esc(d.filename)}</div>
-              <div>${esc(d.meta?.summary || "")}</div>
-              <div class="muted-note">${(d.ops || []).length} ops</div>
-              <div style="max-height:220px; overflow-y:auto;">
-                ${(d.ops || [])
-                  .map(
-                    (o) => `<div style="border-top:1px solid #2c3a4f; padding:4px 0; font-size:11px;">
-                      <span class="pill">${esc(o.op)}</span>
-                      <span class="pill pill-${o.outcome === "applied" ? "ok" : o.outcome === "collision" ? "fail" : "warn"}">${esc(o.outcome)}</span>
-                      <span class="record-id">${esc(o.target_id)}</span>
-                      <div class="muted-note">${esc(o.reason)}</div>
-                    </div>`
-                  )
-                  .join("")}
-              </div>
-            </div>`
-          )
-          .join("") || `<div class="empty-state">No uncompacted deltas for ${esc(slug)}.</div>`
-      }
-    </div>
-  `;
+
+  const deltaCards = deltas.length
+    ? deltas.map((d) =>
+        el(
+          "div",
+          { class: "meta-card" },
+          el(
+            "div",
+            { class: "btn-row", style: "justify-content:space-between;" },
+            el("span", { class: "pill pill-info" }, `#${d.delta_seq}`),
+            el(
+              "span",
+              { class: "muted-note" },
+              `${d.meta?.created_at || ""} · actor:${d.meta?.actor || ""}`,
+            ),
+          ),
+          el("div", { class: "record-id" }, d.filename ?? ""),
+          el("div", null, d.meta?.summary || ""),
+          el("div", { class: "muted-note" }, `${(d.ops || []).length} ops`),
+          el(
+            "div",
+            { style: "max-height:220px; overflow-y:auto;" },
+            (d.ops || []).map((o) =>
+              el(
+                "div",
+                { style: "border-top:1px solid #2c3a4f; padding:4px 0; font-size:11px;" },
+                el("span", { class: "pill" }, o.op ?? ""),
+                " ",
+                el(
+                  "span",
+                  {
+                    class: `pill pill-${
+                      o.outcome === "applied"
+                        ? "ok"
+                        : o.outcome === "collision"
+                          ? "fail"
+                          : "warn"
+                    }`,
+                  },
+                  o.outcome ?? "",
+                ),
+                " ",
+                el("span", { class: "record-id" }, o.target_id ?? ""),
+                el("div", { class: "muted-note" }, o.reason ?? ""),
+              ),
+            ),
+          ),
+        ),
+      )
+    : [el("div", { class: "empty-state" }, `No uncompacted deltas for ${slug}.`)];
+
+  replaceChildrenSafe(
+    container,
+    el(
+      "div",
+      { class: "view-toolbar" },
+      el("strong", null, `Delta Timeline & Scrubber: ${slug}`),
+      el("span", { class: "pill pill-info" }, `${deltas.length} uncompacted delta(s)`),
+    ),
+    el(
+      "div",
+      { class: "meta-card", style: "margin-bottom:12px;" },
+      el(
+        "div",
+        { class: "section-title" },
+        `Time-Travel Scrubber (0 = Canonical Base .. ${deltas.length} = Live Folded)`,
+      ),
+      el(
+        "div",
+        { class: "btn-row", style: "align-items:center;" },
+        el("input", {
+          type: "range",
+          id: "delta-scrubber",
+          min: "0",
+          max: String(deltas.length),
+          value: String(deltas.length),
+          style: "flex:1;",
+        }),
+        el(
+          "span",
+          { id: "scrubber-val", class: "pill pill-info" },
+          `Step ${deltas.length} / ${deltas.length}`,
+        ),
+        el(
+          "button",
+          { class: "btn btn-primary btn-xs", id: "btn-apply-replay" },
+          "Render Snapshot on Canvas",
+        ),
+      ),
+      el(
+        "div",
+        { id: "scrubber-preview", class: "muted-note" },
+        "Move slider to preview historical counts from SQLite cache (zero storage reads).",
+      ),
+    ),
+    el("div", { class: "card-grid" }, deltaCards),
+  );
 
   const slider = document.getElementById("delta-scrubber");
   const valEl = document.getElementById("scrubber-val");
@@ -273,36 +393,86 @@ export async function renderDeltasView(container, slug, { onOpenReplay }) {
 export async function renderAuditView(container, { onFocusFinding }) {
   const report = await api.audit(null, appState.mode);
   const findings = report.findings || [];
-  container.innerHTML = `
-    <div class="view-toolbar">
-      <strong>Section 7 Hygiene Audit (${esc(report.mode)})</strong>
-      <span class="pill pill-${report.overall_status === "fail" ? "fail" : report.overall_status === "warn" ? "warn" : "ok"}">
-        Status: ${esc(report.overall_status)}
-      </span>
-      <span class="pill pill-fail">Fail: ${report.fail_count}</span>
-      <span class="pill pill-warn">Warn: ${report.warn_count}</span>
-      <span class="pill pill-info">Info: ${report.info_count}</span>
-    </div>
-    <table class="data-table">
-      <thead><tr><th>Severity</th><th>Code</th><th>Graph</th><th>Target</th><th>Origin</th><th>Message</th></tr></thead>
-      <tbody>
-        ${
-          findings
-            .map(
-              (f, idx) => `<tr data-idx="${idx}">
-                <td><span class="pill pill-${f.severity === "fail" ? "fail" : f.severity === "warn" ? "warn" : "info"}">${esc(f.severity)}</span></td>
-                <td class="record-id">${esc(f.code)}</td>
-                <td>${esc(f.graph_id)}</td>
-                <td class="record-id">${esc(f.target_id || "—")}</td>
-                <td class="muted-note">${f.origin_file ? `${esc(f.origin_file)}:${esc(f.origin_line || "")}` : "—"}</td>
-                <td>${esc(f.message)}</td>
-              </tr>`
-            )
-            .join("") || `<tr><td colspan="6" class="pill-ok">All hygiene checks passed with 0 findings!</td></tr>`
-        }
-      </tbody>
-    </table>
-  `;
+
+  const statusPillClass =
+    report.overall_status === "fail"
+      ? "fail"
+      : report.overall_status === "warn"
+        ? "warn"
+        : "ok";
+
+  const findingRows = findings.length
+    ? findings.map((f, idx) =>
+        el(
+          "tr",
+          { dataset: { idx: String(idx) } },
+          el(
+            "td",
+            null,
+            el(
+              "span",
+              {
+                class: `pill pill-${
+                  f.severity === "fail" ? "fail" : f.severity === "warn" ? "warn" : "info"
+                }`,
+              },
+              f.severity ?? "",
+            ),
+          ),
+          el("td", { class: "record-id" }, f.code ?? ""),
+          el("td", null, f.graph_id ?? ""),
+          el("td", { class: "record-id" }, f.target_id || "—"),
+          el(
+            "td",
+            { class: "muted-note" },
+            f.origin_file ? `${f.origin_file}:${f.origin_line || ""}` : "—",
+          ),
+          el("td", null, f.message ?? ""),
+        ),
+      )
+    : [
+        el(
+          "tr",
+          null,
+          el(
+            "td",
+            { colspan: "6", class: "pill-ok" },
+            "All hygiene checks passed with 0 findings!",
+          ),
+        ),
+      ];
+
+  replaceChildrenSafe(
+    container,
+    el(
+      "div",
+      { class: "view-toolbar" },
+      el("strong", null, `Section 7 Hygiene Audit (${report.mode ?? ""})`),
+      el("span", { class: `pill pill-${statusPillClass}` }, `Status: ${report.overall_status ?? ""}`),
+      el("span", { class: "pill pill-fail" }, `Fail: ${report.fail_count}`),
+      el("span", { class: "pill pill-warn" }, `Warn: ${report.warn_count}`),
+      el("span", { class: "pill pill-info" }, `Info: ${report.info_count}`),
+    ),
+    el(
+      "table",
+      { class: "data-table" },
+      el(
+        "thead",
+        null,
+        el(
+          "tr",
+          null,
+          el("th", null, "Severity"),
+          el("th", null, "Code"),
+          el("th", null, "Graph"),
+          el("th", null, "Target"),
+          el("th", null, "Origin"),
+          el("th", null, "Message"),
+        ),
+      ),
+      el("tbody", null, findingRows),
+    ),
+  );
 
   container.querySelectorAll("tbody tr[data-idx]").forEach((tr) => {
     tr.addEventListener("click", () => {
@@ -322,140 +492,229 @@ export function renderSchemaView(container, schemaCompiled) {
   const caps = raw.text_style_policy?.char_caps || {};
   const foldRules = Object.entries(raw.delta_fold_semantics || raw.delta_ops || {});
 
-  container.innerHTML = `
-    <div class="view-toolbar">
-      <strong>Schema Explorer — v${esc(raw.schema_version || "1.1.1")}</strong>
-      <span class="pill pill-info">Policy: ${esc(raw.compatibility_policy || "additive_only")}</span>
-    </div>
-    <div class="card-grid" style="margin-bottom:12px;">
-      <div class="meta-card">
-        <div class="section-title">Node Types (${nodeTypes.length})</div>
-        <table class="kv-table">
-          ${nodeTypes.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("")}
-        </table>
-      </div>
-      <div class="meta-card">
-        <div class="section-title">Edge Types &amp; Directionality (${edgeTypes.length})</div>
-        <table class="kv-table">
-          ${edgeTypes
-            .map(
-              ([k, v]) =>
-                `<tr><td>${esc(k)} <span class="pill">${esc(edgeDir[k]?.dir || "")}</span></td><td>${esc(v)}${edgeDir[k]?.pattern ? `<div class="muted-note">${esc(edgeDir[k].pattern)}</div>` : ""}</td></tr>`
-            )
-            .join("")}
-        </table>
-      </div>
-      <div class="meta-card">
-        <div class="section-title">Char Caps &amp; Partition Limits</div>
-        <table class="kv-table">
-          ${Object.entries(caps).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)} chars</td></tr>`).join("")}
-          ${Object.entries(raw.partition_limits || {})
-            .map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`)
-            .join("")}
-        </table>
-      </div>
-      ${
-        foldRules.length
-          ? `<div class="meta-card">
-               <div class="section-title">Delta Fold Rules (${foldRules.length})</div>
-               <table class="kv-table">
-                 ${foldRules
-                   .map(
-                     ([k, v]) =>
-                       `<tr><td>${esc(k)}</td><td>${esc(typeof v === "string" ? v : JSON.stringify(v))}</td></tr>`
-                   )
-                   .join("")}
-               </table>
-             </div>`
-          : ""
-      }
-    </div>
-    <div class="meta-card">
-      <div class="section-title">Raw schema.json</div>
-      <pre class="code-block">${esc(JSON.stringify(raw, null, 2))}</pre>
-    </div>
-  `;
+  replaceChildrenSafe(
+    container,
+    el(
+      "div",
+      { class: "view-toolbar" },
+      el("strong", null, `Schema Explorer — v${raw.schema_version || "1.1.1"}`),
+      el("span", { class: "pill pill-info" }, `Policy: ${raw.compatibility_policy || "additive_only"}`),
+    ),
+    el(
+      "div",
+      { class: "card-grid", style: "margin-bottom:12px;" },
+      el(
+        "div",
+        { class: "meta-card" },
+        el("div", { class: "section-title" }, `Node Types (${nodeTypes.length})`),
+        el(
+          "table",
+          { class: "kv-table" },
+          nodeTypes.map(([k, v]) => el("tr", null, el("td", null, k), el("td", null, v ?? ""))),
+        ),
+      ),
+      el(
+        "div",
+        { class: "meta-card" },
+        el("div", { class: "section-title" }, `Edge Types & Directionality (${edgeTypes.length})`),
+        el(
+          "table",
+          { class: "kv-table" },
+          edgeTypes.map(([k, v]) =>
+            el(
+              "tr",
+              null,
+              el("td", null, `${k} `, el("span", { class: "pill" }, edgeDir[k]?.dir || "")),
+              el(
+                "td",
+                null,
+                v ?? "",
+                edgeDir[k]?.pattern ? el("div", { class: "muted-note" }, edgeDir[k].pattern) : null,
+              ),
+            ),
+          ),
+        ),
+      ),
+      el(
+        "div",
+        { class: "meta-card" },
+        el("div", { class: "section-title" }, "Char Caps & Partition Limits"),
+        el(
+          "table",
+          { class: "kv-table" },
+          Object.entries(caps).map(([k, v]) =>
+            el("tr", null, el("td", null, k), el("td", null, `${v ?? ""} chars`)),
+          ),
+          Object.entries(raw.partition_limits || {}).map(([k, v]) =>
+            el("tr", null, el("td", null, k), el("td", null, v ?? "")),
+          ),
+        ),
+      ),
+      foldRules.length
+        ? el(
+            "div",
+            { class: "meta-card" },
+            el("div", { class: "section-title" }, `Delta Fold Rules (${foldRules.length})`),
+            el(
+              "table",
+              { class: "kv-table" },
+              foldRules.map(([k, v]) =>
+                el(
+                  "tr",
+                  null,
+                  el("td", null, k),
+                  el("td", null, typeof v === "string" ? v : JSON.stringify(v)),
+                ),
+              ),
+            ),
+          )
+        : null,
+    ),
+    el(
+      "div",
+      { class: "meta-card" },
+      el("div", { class: "section-title" }, "Raw schema.json"),
+      el("pre", { class: "code-block" }, JSON.stringify(raw, null, 2)),
+    ),
+  );
 }
 
 function renderDiffIdList(label, ids, pillClass) {
-  if (!Array.isArray(ids) || ids.length === 0) return "";
-  return `<div style="margin:4px 0;">
-    <span class="pill ${pillClass}">${esc(label)} (${ids.length})</span>
-    <div class="muted-note" style="font-family:monospace; font-size:11px; margin-top:2px; word-break:break-all;">
-      ${ids.slice(0, 40).map((id) => esc(id)).join(", ")}${ids.length > 40 ? ` … (+${ids.length - 40} more)` : ""}
-    </div>
-  </div>`;
+  if (!Array.isArray(ids) || ids.length === 0) return null;
+  const idText = `${ids
+    .slice(0, 40)
+    .map((id) => String(id ?? ""))
+    .join(", ")}${ids.length > 40 ? ` … (+${ids.length - 40} more)` : ""}`;
+  return el(
+    "div",
+    { style: "margin:4px 0;" },
+    el("span", { class: `pill ${pillClass}` }, `${label} (${ids.length})`),
+    el(
+      "div",
+      {
+        class: "muted-note",
+        style: "font-family:monospace; font-size:11px; margin-top:2px; word-break:break-all;",
+      },
+      idText,
+    ),
+  );
 }
 
 export async function renderArchiveView(container) {
   const data = await api.archiveList();
   const grouped = data.grouped || {};
   const stems = Object.keys(grouped).sort();
-  container.innerHTML = `
-    <div class="view-toolbar">
-      <strong>Archive Browser</strong>
-      <span class="pill pill-info">${data.total || 0} archived file(s) across ${stems.length} stem(s)</span>
-    </div>
-    <div class="studio-grid">
-      <div style="display:flex; flex-direction:column; gap:10px;">
-        ${
-          stems
-            .map(
-              (stem) => `<div class="meta-card">
-                <div class="section-title">${esc(stem)} (${grouped[stem].length})</div>
-                <table class="data-table">
-                  <thead><tr><th>Filename</th><th>Kind</th><th>Size</th><th>Archived At</th></tr></thead>
-                  <tbody>
-                    ${grouped[stem]
-                      .map(
-                        (it) => `<tr data-file="${esc(it.filename)}">
-                          <td class="record-id">${esc(it.filename)}</td>
-                          <td><span class="pill">${esc(it.artifact_kind)}</span></td>
-                          <td>${Number(it.size_bytes).toLocaleString()} B</td>
-                          <td class="muted-note">${esc(it.archived_at || "—")}</td>
-                        </tr>`
-                      )
-                      .join("")}
-                  </tbody>
-                </table>
-              </div>`
-            )
-            .join("") || `<div class="empty-state">No archived files found.</div>`
-        }
-      </div>
-      <div class="meta-card" id="archive-detail-pane">
-        <div class="empty-state">Click an archived snapshot to lazily load its content and inspect structural diff IDs vs. live graph.</div>
-      </div>
-    </div>
-  `;
+
+  const stemCards = stems.length
+    ? stems.map((stem) =>
+        el(
+          "div",
+          { class: "meta-card" },
+          el("div", { class: "section-title" }, `${stem} (${grouped[stem].length})`),
+          el(
+            "table",
+            { class: "data-table" },
+            el(
+              "thead",
+              null,
+              el(
+                "tr",
+                null,
+                el("th", null, "Filename"),
+                el("th", null, "Kind"),
+                el("th", null, "Size"),
+                el("th", null, "Archived At"),
+              ),
+            ),
+            el(
+              "tbody",
+              null,
+              grouped[stem].map((it) =>
+                el(
+                  "tr",
+                  { dataset: { file: it.filename ?? "" } },
+                  el("td", { class: "record-id" }, it.filename ?? ""),
+                  el("td", null, el("span", { class: "pill" }, it.artifact_kind ?? "")),
+                  el("td", null, `${Number(it.size_bytes).toLocaleString()} B`),
+                  el("td", { class: "muted-note" }, it.archived_at || "—"),
+                ),
+              ),
+            ),
+          ),
+        ),
+      )
+    : [el("div", { class: "empty-state" }, "No archived files found.")];
+
+  replaceChildrenSafe(
+    container,
+    el(
+      "div",
+      { class: "view-toolbar" },
+      el("strong", null, "Archive Browser"),
+      el(
+        "span",
+        { class: "pill pill-info" },
+        `${data.total || 0} archived file(s) across ${stems.length} stem(s)`,
+      ),
+    ),
+    el(
+      "div",
+      { class: "studio-grid" },
+      el("div", { style: "display:flex; flex-direction:column; gap:10px;" }, stemCards),
+      el(
+        "div",
+        { class: "meta-card", id: "archive-detail-pane" },
+        el(
+          "div",
+          { class: "empty-state" },
+          "Click an archived snapshot to lazily load its content and inspect structural diff IDs vs. live graph.",
+        ),
+      ),
+    ),
+  );
 
   container.querySelectorAll("tbody tr[data-file]").forEach((tr) => {
     tr.addEventListener("click", async () => {
       const fname = tr.dataset.file;
       const pane = document.getElementById("archive-detail-pane");
-      pane.innerHTML = `<div class="muted-note">Loading ${esc(fname)}...</div>`;
+      replaceChildrenSafe(pane, el("div", { class: "muted-note" }, `Loading ${fname ?? ""}...`));
       try {
         const res = await api.archiveFile(fname, true);
-        const diffHtml = res.diff
-          ? `<div class="btn-row" style="margin:6px 0;">
-               <span class="pill pill-ok">+${res.diff.added_nodes.length} nodes</span>
-               <span class="pill pill-fail">-${res.diff.removed_nodes.length} nodes</span>
-               <span class="pill pill-ok">+${res.diff.added_edges.length} edges</span>
-               <span class="pill pill-fail">-${res.diff.removed_edges.length} edges</span>
-             </div>
-             ${renderDiffIdList("Added Nodes", res.diff.added_nodes, "pill-ok")}
-             ${renderDiffIdList("Removed Nodes", res.diff.removed_nodes, "pill-fail")}
-             ${renderDiffIdList("Added Edges", res.diff.added_edges, "pill-ok")}
-             ${renderDiffIdList("Removed Edges", res.diff.removed_edges, "pill-fail")}`
-          : `<div class="muted-note">No live graph structural diff applicable for this artifact kind.</div>`;
-        pane.innerHTML = `
-          <div class="record-id">${esc(res.filename)}</div>
-          <div class="muted-note">${res.size_bytes.toLocaleString()} bytes · ${res.line_count} lines</div>
-          ${diffHtml}
-          <pre class="code-block">${esc(res.preview)}</pre>
-        `;
+        const diffNodes = res.diff
+          ? [
+              el(
+                "div",
+                { class: "btn-row", style: "margin:6px 0;" },
+                el("span", { class: "pill pill-ok" }, `+${res.diff.added_nodes.length} nodes`),
+                el("span", { class: "pill pill-fail" }, `-${res.diff.removed_nodes.length} nodes`),
+                el("span", { class: "pill pill-ok" }, `+${res.diff.added_edges.length} edges`),
+                el("span", { class: "pill pill-fail" }, `-${res.diff.removed_edges.length} edges`),
+              ),
+              renderDiffIdList("Added Nodes", res.diff.added_nodes, "pill-ok"),
+              renderDiffIdList("Removed Nodes", res.diff.removed_nodes, "pill-fail"),
+              renderDiffIdList("Added Edges", res.diff.added_edges, "pill-ok"),
+              renderDiffIdList("Removed Edges", res.diff.removed_edges, "pill-fail"),
+            ]
+          : [
+              el(
+                "div",
+                { class: "muted-note" },
+                "No live graph structural diff applicable for this artifact kind.",
+              ),
+            ];
+        replaceChildrenSafe(
+          pane,
+          el("div", { class: "record-id" }, res.filename ?? ""),
+          el(
+            "div",
+            { class: "muted-note" },
+            `${res.size_bytes.toLocaleString()} bytes · ${res.line_count} lines`,
+          ),
+          diffNodes,
+          el("pre", { class: "code-block" }, res.preview ?? ""),
+        );
       } catch (err) {
-        pane.innerHTML = `<div class="pill pill-fail">${esc(err.message)}</div>`;
+        replaceChildrenSafe(pane, el("div", { class: "pill pill-fail" }, err.message ?? ""));
       }
     });
   });

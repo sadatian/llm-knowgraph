@@ -66,6 +66,47 @@ pub struct SessionManager {
     sessions: RwLock<HashMap<String, Arc<UserSession>>>,
     pending: RwLock<HashMap<String, PendingOAuthState>>,
     on_user_expired: RwLock<Option<UserExpiredCallback>>,
+    external_store: RwLock<Option<Arc<dyn SessionStore>>>,
+}
+
+fn snapshot_session(s: &UserSession, inner: &UserSessionInner) -> SessionRecord {
+    SessionRecord {
+        session_id: s.session_id.clone(),
+        csrf_token: s.csrf_token.clone(),
+        user_sub: s.user_sub.clone(),
+        email: s.email.clone(),
+        name: s.name.clone(),
+        picture: s.picture.clone(),
+        created_at: s.created_at,
+        access_token: inner.access_token.clone(),
+        refresh_token: inner.refresh_token.clone(),
+        expires_at: inner.expires_at,
+        selected_folder_id: inner.selected_folder_id.clone(),
+        selected_folder_name: inner.selected_folder_name.clone(),
+        active_mode: inner.active_mode.clone(),
+        last_seen_at: inner.last_seen_at,
+    }
+}
+
+fn restore_session(rec: SessionRecord) -> Arc<UserSession> {
+    Arc::new(UserSession {
+        session_id: rec.session_id,
+        csrf_token: rec.csrf_token,
+        user_sub: rec.user_sub,
+        email: rec.email,
+        name: rec.name,
+        picture: rec.picture,
+        created_at: rec.created_at,
+        inner: Mutex::new(UserSessionInner {
+            access_token: rec.access_token,
+            refresh_token: rec.refresh_token,
+            expires_at: rec.expires_at,
+            selected_folder_id: rec.selected_folder_id,
+            selected_folder_name: rec.selected_folder_name,
+            active_mode: rec.active_mode,
+            last_seen_at: rec.last_seen_at,
+        }),
+    })
 }
 
 impl SessionManager {
@@ -88,11 +129,54 @@ impl SessionManager {
             sessions: RwLock::new(HashMap::new()),
             pending: RwLock::new(HashMap::new()),
             on_user_expired: RwLock::new(None),
+            external_store: RwLock::new(None),
         }
+    }
+
+    pub fn with_external_store(self, store: Arc<dyn SessionStore>) -> Self {
+        *self.external_store.write() = Some(store);
+        self
+    }
+
+    pub fn set_external_store(&self, store: Arc<dyn SessionStore>) {
+        *self.external_store.write() = Some(store);
+    }
+
+    pub fn secret_bytes(&self) -> &[u8; 32] {
+        &self.secret_bytes
     }
 
     pub fn set_on_user_expired(&self, cb: UserExpiredCallback) {
         *self.on_user_expired.write() = Some(cb);
+    }
+
+    pub async fn persist_session(&self, session: &UserSession) {
+        let store = self.external_store.read().clone();
+        let Some(store) = store else {
+            return;
+        };
+        let rec = {
+            let inner = session.inner.lock().await;
+            snapshot_session(session, &inner)
+        };
+        if let Err(e) = store.put(&rec.session_id, &rec, self.ttl_seconds).await {
+            tracing::warn!("Failed to persist session to external store: {e}");
+        }
+    }
+
+    fn spawn_persist_record(&self, rec: SessionRecord) {
+        let Some(store) = self.external_store.read().clone() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let ttl = self.ttl_seconds;
+        handle.spawn(async move {
+            if let Err(e) = store.put(&rec.session_id, &rec, ttl).await {
+                tracing::warn!("Failed to persist session to external store: {e}");
+            }
+        });
     }
 
     fn prune_expired_locked(
@@ -252,6 +336,11 @@ impl SessionManager {
                 last_seen_at: now,
             }),
         });
+        if let Ok(inner) = sess.inner.try_lock() {
+            let rec = snapshot_session(&sess, &inner);
+            drop(inner);
+            self.spawn_persist_record(rec);
+        }
         let orphaned = {
             let mut guard = self.sessions.write();
             let mut expired = self.prune_expired_locked(&mut guard, now);
@@ -279,8 +368,51 @@ impl SessionManager {
 
     pub async fn get_session(&self, signed_cookie: Option<&str>) -> Option<Arc<UserSession>> {
         let sid = self.unsign(signed_cookie)?;
-        let sess = self.sessions.read().get(&sid).cloned()?;
         let now = now_secs();
+        let local = self.sessions.read().get(&sid).cloned();
+        let sess = if let Some(local) = local {
+            local
+        } else {
+            let store = self.external_store.read().clone()?;
+            match store.get(&sid).await {
+                Ok(Some(rec)) => {
+                    if now.saturating_sub(rec.last_seen_at) > self.ttl_seconds {
+                        let _ = store.delete(&sid).await;
+                        return None;
+                    }
+                    let restored = restore_session(rec);
+                    let orphaned = {
+                        let mut guard = self.sessions.write();
+                        let mut expired = self.prune_expired_locked(&mut guard, now);
+                        if guard.len() >= MAX_SESSIONS {
+                            if let Some(oldest_key) = guard
+                                .iter()
+                                .min_by_key(|(_, s)| s.created_at)
+                                .map(|(k, _)| k.clone())
+                            {
+                                if let Some(removed) = guard.remove(&oldest_key) {
+                                    if !guard.values().any(|s| s.user_sub == removed.user_sub)
+                                        && !expired.contains(&removed.user_sub)
+                                    {
+                                        expired.push(removed.user_sub.clone());
+                                    }
+                                }
+                            }
+                        }
+                        guard.insert(sid.clone(), Arc::clone(&restored));
+                        expired
+                    };
+                    self.notify_expired_users(orphaned);
+                    restored
+                }
+                Ok(None) => return None,
+                Err(e) => {
+                    tracing::warn!("External session store lookup failed: {e}");
+                    return None;
+                }
+            }
+        };
+
         let mut inner = sess.inner.lock().await;
         if now.saturating_sub(inner.last_seen_at) > self.ttl_seconds {
             drop(inner);
@@ -295,12 +427,42 @@ impl SessionManager {
                 }
                 expired
             };
+            let external = self.external_store.read().clone();
+            if let Some(store) = external {
+                if let Err(e) = store.delete(&sid).await {
+                    tracing::warn!("External session store delete failed: {e}");
+                }
+            }
             self.notify_expired_users(orphaned);
             return None;
         }
         inner.last_seen_at = now;
         drop(inner);
         Some(sess)
+    }
+
+    pub async fn set_selected_folder(
+        &self,
+        session: &UserSession,
+        folder_id: Option<String>,
+        folder_name: Option<String>,
+    ) {
+        {
+            let mut inner = session.inner.lock().await;
+            inner.selected_folder_id = folder_id;
+            inner.selected_folder_name = folder_name;
+            inner.last_seen_at = now_secs();
+        }
+        self.persist_session(session).await;
+    }
+
+    pub async fn set_active_mode(&self, session: &UserSession, mode: impl Into<String>) {
+        {
+            let mut inner = session.inner.lock().await;
+            inner.active_mode = mode.into();
+            inner.last_seen_at = now_secs();
+        }
+        self.persist_session(session).await;
     }
 
     pub fn verify_csrf(&self, session: &UserSession, provided: Option<&str>) -> bool {
@@ -333,12 +495,22 @@ impl SessionManager {
             .and_then(|v| v.as_u64())
             .unwrap_or(3600);
         inner.expires_at = now + expires_in.max(60).saturating_sub(30);
+        let rec = snapshot_session(session, &inner);
+        drop(inner);
+        self.spawn_persist_record(rec);
         Ok(new_access)
     }
 
     pub async fn delete_session(&self, signed_cookie: Option<&str>) -> Option<Arc<UserSession>> {
         let sid = self.unsign(signed_cookie)?;
-        let sess = self.sessions.write().remove(&sid)?;
+        let local_sess = self.sessions.write().remove(&sid);
+        let external = self.external_store.read().clone();
+        if let Some(store) = external {
+            if let Err(e) = store.delete(&sid).await {
+                tracing::warn!("External session store delete failed: {e}");
+            }
+        }
+        let sess = local_sess?;
         let token_to_revoke = {
             let inner = sess.inner.lock().await;
             inner
@@ -463,6 +635,107 @@ mod tests {
         tampered.pop();
         tampered.push(last);
         assert!(open_session_json(&key, &tampered).is_none());
+    }
+
+    struct InMemorySessionStore {
+        records: RwLock<HashMap<String, SessionRecord>>,
+    }
+
+    impl InMemorySessionStore {
+        fn new() -> Self {
+            Self {
+                records: RwLock::new(HashMap::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SessionStore for InMemorySessionStore {
+        async fn put(
+            &self,
+            sid: &str,
+            record: &SessionRecord,
+            _ttl_seconds: u64,
+        ) -> Result<(), String> {
+            self.records.write().insert(sid.to_string(), record.clone());
+            Ok(())
+        }
+
+        async fn get(&self, sid: &str) -> Result<Option<SessionRecord>, String> {
+            Ok(self.records.read().get(sid).cloned())
+        }
+
+        async fn delete(&self, sid: &str) -> Result<(), String> {
+            self.records.write().remove(sid);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_replica_session_handoff_and_deletion_via_external_store() {
+        let shared_store = Arc::new(InMemorySessionStore::new());
+        let client = reqwest::Client::new();
+        let oauth_a = GDriveOAuthClient::new(None, client.clone());
+        let oauth_b = GDriveOAuthClient::new(None, client);
+
+        let sm_a = SessionManager::new(Some("shared-cluster-secret"), 600, oauth_a)
+            .with_external_store(shared_store.clone());
+        let sm_b = SessionManager::new(Some("shared-cluster-secret"), 600, oauth_b)
+            .with_external_store(shared_store.clone());
+
+        let (sess_a, cookie) = sm_a.create_session(
+            "user-42".to_string(),
+            "u42@example.com".to_string(),
+            "Replica User".to_string(),
+            Some("https://example.com/pic.png".to_string()),
+            "access-tok-1".to_string(),
+            Some("refresh-tok-1".to_string()),
+            3600,
+        );
+        // Allow create_session's background persist task to complete
+        tokio::task::yield_now().await;
+        assert!(shared_store
+            .get(&sess_a.session_id)
+            .await
+            .unwrap()
+            .is_some());
+
+        sm_a.set_selected_folder(
+            &sess_a,
+            Some("folder-123".to_string()),
+            Some("My Graphs".to_string()),
+        )
+        .await;
+        sm_a.set_active_mode(&sess_a, "gdrive").await;
+
+        // Replica B has empty local RAM, must restore from shared external store
+        assert!(sm_b.sessions.read().is_empty());
+        let restored_b = sm_b
+            .get_session(Some(&cookie))
+            .await
+            .expect("replica B should restore session from external store");
+        assert_eq!(restored_b.session_id, sess_a.session_id);
+        assert_eq!(restored_b.user_sub, "user-42");
+        assert_eq!(restored_b.email, "u42@example.com");
+        assert_eq!(restored_b.csrf_token, sess_a.csrf_token);
+        {
+            let inner = restored_b.inner.lock().await;
+            assert_eq!(inner.access_token, "access-tok-1");
+            assert_eq!(inner.refresh_token.as_deref(), Some("refresh-tok-1"));
+            assert_eq!(inner.selected_folder_id.as_deref(), Some("folder-123"));
+            assert_eq!(inner.selected_folder_name.as_deref(), Some("My Graphs"));
+            assert_eq!(inner.active_mode, "gdrive");
+        }
+
+        // Deleting on replica B removes from local RAM AND external store
+        let deleted = sm_b.delete_session(Some(&cookie)).await;
+        assert!(deleted.is_some());
+        assert!(shared_store
+            .get(&sess_a.session_id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(sm_b.get_session(Some(&cookie)).await.is_none());
     }
 }
 

@@ -17,6 +17,7 @@ import {
 import { renderDeltaStudioView } from "./delta_studio.js";
 import { initGDriveModal, openGDriveModal, refreshGDriveStatus } from "./gdrive_modal.js";
 import { clearInspector, inspectRecord, renderHubInspector } from "./inspector.js";
+import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { appState, parseInitialHash, syncHash } from "./state.js";
 import {
   renderArchiveView,
@@ -25,14 +26,6 @@ import {
   renderSchemaView,
   renderTableView,
 } from "./views.js";
-
-function esc(s) {
-  return String(s ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
 
 let _reloadRequiresToken = false;
 
@@ -155,12 +148,16 @@ function syncModeToggleUI() {
 function populateGraphSelector(meta) {
   const sel = document.getElementById("graph-selector");
   const hubs = meta?.hubs || [];
-  sel.innerHTML = hubs
-    .map(
-      (h) =>
-        `<option value="${esc(h.id)}">${esc(h.id)} (${Number(h.folded_counts.nodes) || 0}N/${Number(h.folded_counts.edges) || 0}E)</option>`
+  replaceChildrenSafe(
+    sel,
+    hubs.map((h) =>
+      el(
+        "option",
+        { value: h.id },
+        `${h.id} (${Number(h.folded_counts?.nodes) || 0}N/${Number(h.folded_counts?.edges) || 0}E)`
+      )
     )
-    .join("");
+  );
   if (appState.activeSlug && hubs.some((h) => h.id === appState.activeSlug)) {
     sel.value = appState.activeSlug;
   } else if (hubs.length > 0) {
@@ -175,25 +172,35 @@ function updateGraphKpis(skeleton) {
   const host = document.getElementById("graph-kpis");
   if (!host || !skeleton) return;
   const m = skeleton.meta;
-  host.innerHTML = `
-    <div class="kpi-box"><div class="kpi-val">${Number(m.node_count) || 0}</div><div class="kpi-lbl">Nodes</div></div>
-    <div class="kpi-box"><div class="kpi-val">${Number(m.edge_count) || 0}</div><div class="kpi-lbl">Edges</div></div>
-    <div class="kpi-box"><div class="kpi-val">${Number(m.conflict_count) || 0}</div><div class="kpi-lbl">Conflicts</div></div>
-    <div class="kpi-box"><div class="kpi-val">${Number(m.delta_count) || 0}</div><div class="kpi-lbl">Deltas</div></div>
-  `;
+  const kpis = [
+    [Number(m.node_count) || 0, "Nodes"],
+    [Number(m.edge_count) || 0, "Edges"],
+    [Number(m.conflict_count) || 0, "Conflicts"],
+    [Number(m.delta_count) || 0, "Deltas"],
+  ];
+  replaceChildrenSafe(
+    host,
+    kpis.map(([val, lbl]) =>
+      el("div", { class: "kpi-box" }, el("div", { class: "kpi-val" }, val), el("div", { class: "kpi-lbl" }, lbl))
+    )
+  );
 }
 
 function renderNodeTypeChips() {
   const host = document.getElementById("node-type-chips");
   const styles = appState.schema?.visual?.node_styles || {};
-  host.innerHTML = Object.entries(styles)
-    .map(
-      ([ntype, st]) => `<button class="type-chip ${appState.hiddenNodeTypes.has(ntype) ? "off" : ""}" data-type="${esc(ntype)}">
-        <span class="type-dot" style="background:${esc(st.color)}"></span>${esc(ntype)}
-      </button>`
-    )
-    .join("");
-  host.querySelectorAll(".type-chip").forEach((btn) => {
+  const chips = Object.entries(styles).map(([ntype, st]) => {
+    const dot = el("span", { class: "type-dot" });
+    if (st?.color) dot.style.background = String(st.color);
+    const btn = el(
+      "button",
+      {
+        class: `type-chip${appState.hiddenNodeTypes.has(ntype) ? " off" : ""}`,
+        dataset: { type: ntype },
+      },
+      dot,
+      ntype
+    );
     btn.addEventListener("click", () => {
       const t = btn.dataset.type;
       if (appState.hiddenNodeTypes.has(t)) appState.hiddenNodeTypes.delete(t);
@@ -201,7 +208,9 @@ function renderNodeTypeChips() {
       btn.classList.toggle("off");
       applyCanvasFilters();
     });
+    return btn;
   });
+  replaceChildrenSafe(host, chips);
 }
 
 async function openGraph(slug, { focusId = null, recordType = "node" } = {}) {
@@ -301,7 +310,10 @@ async function switchView(viewName) {
   } catch (err) {
     console.error(`Failed switching to view '${viewName}':`, err);
     if (!isCanvas) {
-      secondary.innerHTML = `<div class="meta-card"><div class="pill pill-fail">View error: ${esc(err.message)}</div></div>`;
+      replaceChildrenSafe(
+        secondary,
+        el("div", { class: "meta-card" }, el("div", { class: "pill pill-fail" }, `View error: ${err.message}`))
+      );
     } else {
       const hud = document.getElementById("canvas-hud");
       if (hud) hud.textContent = `Error loading view: ${err.message}`;
@@ -329,34 +341,61 @@ async function runGlobalSearch() {
     const ms = (performance.now() - t0).toFixed(1);
     document.getElementById("search-latency").textContent = `${res.count} hit(s) in ${ms} ms`;
 
-    host.innerHTML =
-      (res.hits || [])
-        .map(
-          (h) => `<div class="search-hit" data-graph="${esc(h.graph_id)}" data-id="${esc(h.record_id)}" data-rtype="${esc(h.record_type)}">
-            <div class="btn-row" style="justify-content:space-between;">
-              <strong>${esc(h.label || h.record_id)}</strong>
-              <span class="pill pill-info">${esc(h.graph_id)}</span>
-            </div>
-            <div class="record-id">${esc(h.record_id)} · ${esc(h.node_type || h.edge_rel || h.record_type)} · ${esc(h.status || "")}</div>
-            ${h.summary_snippet ? `<div class="muted-note">${esc(h.summary_snippet)}</div>` : ""}
-          </div>`
-        )
-        .join("") || `<div class="empty-state">No matches found.</div>`;
-
-    host.querySelectorAll(".search-hit").forEach((el) => {
-      el.addEventListener("click", () => {
-        document.getElementById("search-modal").classList.add("hidden");
-        // FTS5 indexes folded state; ensure folded mode so delta-added hits hydrate cleanly
-        if (appState.mode !== "folded") {
-          appState.mode = "folded";
-          syncModeToggleUI();
-        }
-        openGraph(el.dataset.graph, { focusId: el.dataset.id, recordType: el.dataset.rtype || "node" });
-      });
-    });
+    const hits = res.hits || [];
+    if (hits.length === 0) {
+      replaceChildrenSafe(host, el("div", { class: "empty-state" }, "No matches found."));
+    } else {
+      replaceChildrenSafe(
+        host,
+        hits.map((h) => {
+          const hitEl = el(
+            "div",
+            {
+              class: "search-hit",
+              dataset: {
+                graph: h.graph_id ?? "",
+                id: h.record_id ?? "",
+                rtype: h.record_type ?? "",
+              },
+            },
+            el(
+              "div",
+              { class: "btn-row", style: "justify-content:space-between;" },
+              el("strong", null, h.label || h.record_id || ""),
+              el("span", { class: "pill pill-info" }, h.graph_id || "")
+            ),
+            el(
+              "div",
+              { class: "record-id" },
+              `${h.record_id ?? ""} · ${h.node_type || h.edge_rel || h.record_type || ""} · ${h.status || ""}`
+            ),
+            h.summary_snippet ? el("div", { class: "muted-note" }, h.summary_snippet) : null
+          );
+          hitEl.addEventListener("click", () => {
+            const modal = document.getElementById("search-modal");
+            if (modal) {
+              if (typeof modal.close === "function" && modal.open) {
+                modal.close();
+              }
+              modal.classList.add("hidden");
+            }
+            // FTS5 indexes folded state; ensure folded mode so delta-added hits hydrate cleanly
+            if (appState.mode !== "folded") {
+              appState.mode = "folded";
+              syncModeToggleUI();
+            }
+            openGraph(hitEl.dataset.graph, { focusId: hitEl.dataset.id, recordType: hitEl.dataset.rtype || "node" });
+          });
+          return hitEl;
+        })
+      );
+    }
   } catch (err) {
     if (err.name === "AbortError") return;
-    host.innerHTML = `<div class="meta-card"><div class="pill pill-fail">Search error: ${esc(err.message)}</div></div>`;
+    replaceChildrenSafe(
+      host,
+      el("div", { class: "meta-card" }, el("div", { class: "pill pill-fail" }, `Search error: ${err.message}`))
+    );
   } finally {
     if (_searchAbortController === controller) {
       _searchAbortController = null;
@@ -582,7 +621,7 @@ async function loadWorkspaceData() {
     appState.schema = null;
     getCy()?.elements().remove();
     const secondary = document.getElementById("secondary-view");
-    if (secondary) secondary.innerHTML = "";
+    if (secondary) replaceChildrenSafe(secondary);
     populateGraphSelector(appState.meta);
     openGDriveModal();
     return;

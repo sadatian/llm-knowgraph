@@ -681,10 +681,10 @@ Any fresh agent session executing this plan MUST follow this protocol:
 
 ## Workstream 10.2 — Frontend Architecture, Accessibility & Visual Delta Diffing
 
-### Task 10.2.1 — Eliminate Raw `innerHTML` Templating (XSS Hardening) — `[PARTIAL — gdrive_modal & delta_studio MIGRATED]`
-- **Targets:** `src/knowgraph_app/static/js/{safe_dom,gdrive_modal,delta_studio,views,inspector,main}.js`
+### Task 10.2.1 — Eliminate Raw `innerHTML` Templating (XSS Hardening) — `[COMPLETED]`
+- **Targets:** `src/knowgraph_app/static/js/{safe_dom,gdrive_modal,delta_studio,views,inspector,main,canvas}.js`
 - **Specification:** Replace the 30+ manual `innerHTML` + `esc()` template literals with a safe DOM/template library (`lit-html` or Preact + HTM — vendored, zero-build or minimal Vite + TypeScript) so untrusted Drive JSONL content can never trigger stored XSS.
-- **Completion Note:** Added zero-dependency CSP-compliant `src/knowgraph_app/static/js/safe_dom.js` (`el()` and `replaceChildrenSafe()`) and migrated all `innerHTML` assignments in `gdrive_modal.js` and `delta_studio.js` (zero remaining `innerHTML` references in either file). Remaining files (`views.js`, `inspector.js`, `main.js`) can follow the same pattern incrementally.
+- **Completion Note:** Added zero-dependency CSP-compliant `src/knowgraph_app/static/js/safe_dom.js` (`el()` and `replaceChildrenSafe()`) and migrated **100%** of `innerHTML` call sites across `gdrive_modal.js`, `delta_studio.js`, `inspector.js`, `views.js`, `main.js`, and `canvas.js` (0 executable `innerHTML` references remain in `src/knowgraph_app/static/js/`).
 
 ### Task 10.2.2 — Accessibility & Semantic Controls — `[COMPLETED]`
 - **Targets:** `src/knowgraph_app/static/index.html`, `src/knowgraph_app/static/js/main.js`
@@ -694,21 +694,21 @@ Any fresh agent session executing this plan MUST follow this protocol:
 ### Task 10.2.3 — Visual Canvas Diffing in Delta Studio — `[COMPLETED]`
 - **Targets:** `src/knowgraph_app/static/js/delta_studio.js`, `src/knowgraph_app/static/js/canvas.js`
 - **Specification:** Highlight proposed dry-run delta additions (green dashed), supersessions/updates (amber), and conflicts (red halo) directly on the graph canvas alongside the JSON preview.
-- **Completion Note:** Added `clearDeltaPreviewDiff()` and `applyDeltaPreviewDiff(preview)` in `canvas.js` and wired them into `delta_studio.js` on dry-run validation results and errors.
+- **Completion Note:** Added `DELTA_PREVIEW_DIFF_STYLES` (6 Cytoscape selectors for `node`/`edge` `.delta-preview-added`, `.delta-preview-updated`, `.delta-preview-conflict`), `clearDeltaPreviewDiff()`, and `applyDeltaPreviewDiff(preview)` in `canvas.js`, wired into `delta_studio.js` on dry-run validation results and errors.
 
 ## Workstream 10.3 — Multi-Replica SaaS & Additional Backends
 
 ### Task 10.3.1 — Stateless AEAD/JWE Cookie or Redis Session Store (Unlock `maxScale > 1`) — `[COMPLETED]`
-- **Targets:** `rust/knowgraph-rs/src/auth/session.rs`, `deploy/cloud-run.yaml`
+- **Targets:** `rust/knowgraph-rs/src/auth/session.rs`, `rust/knowgraph-rs/src/api/mod.rs`, `deploy/cloud-run.yaml`
 - **Specification:** Add an optional Redis/Upstash `SessionStore` trait implementation (storing encrypted-at-rest OAuth tokens keyed by opaque `knowgraph_sid`) so `deploy/cloud-run.yaml` can safely scale beyond `maxScale: "1"`.
-- **Completion Note:** Added `SessionRecord`, `SessionStore` async trait, encrypt-then-MAC `seal_session_json`/`open_session_json` envelope (SHA-256 CTR + HMAC-SHA256 with constant-time tag verification, zero new Cargo deps), and `UpstashRedisSessionStore` configured via `UPSTASH_REDIS_REST_URL`/`UPSTASH_REDIS_REST_TOKEN`.
+- **Completion Note:** Added `SessionRecord`, `SessionStore` async trait, encrypt-then-MAC `seal_session_json`/`open_session_json` envelope (SHA-256 CTR + HMAC-SHA256 with constant-time tag verification, zero new Cargo deps), and `UpstashRedisSessionStore`. Wired write-through persistence and cross-replica read-through fallback directly into `SessionManager` + `api/mod.rs` (`UPSTASH_REDIS_REST_URL`/`UPSTASH_REDIS_REST_TOKEN`, verified by `multi_replica_session_handoff_and_deletion_via_external_store`), and documented Secret Manager multi-replica config in `deploy/cloud-run.yaml`.
 
 ### Task 10.3.2 — Git / GitHub Repository Storage Backend — `[COMPLETED]`
-- **Targets:** `rust/knowgraph-rs/src/storage/github.rs` (new)
+- **Targets:** `rust/knowgraph-rs/src/storage/github.rs` (new), `rust/knowgraph-rs/src/storage/mod.rs`, `rust/knowgraph-rs/src/config.rs`, `rust/knowgraph-rs/src/api/mod.rs`
 - **Specification:** Implement `StorageBackend` over the GitHub Git Trees + Blobs API (read-only, keyed by commit SHA for instant zero-read fingerprinting) so users can point `knowgraph` at any GitHub repo containing `knowledge-graphs/`.
-- **Completion Note:** Added strictly read-only `GitHubStorageBackend` (`storage/github.rs`, registered in `storage/mod.rs`) using GitHub Commits, recursive Git Trees, and Git Blobs APIs with commit-SHA caching and blob-SHA fingerprinting.
+- **Completion Note:** Added strictly read-only `GitHubStorageBackend` (`storage/github.rs`) using GitHub Commits, recursive Git Trees, and Git Blobs APIs with commit-SHA caching and blob-SHA fingerprinting, and wired `BackendType::GitHub` (`KNOWGRAPH_BACKEND=github`, `KNOWGRAPH_GITHUB_OWNER`, `KNOWGRAPH_GITHUB_REPO`, `KNOWGRAPH_GITHUB_REF`, `KNOWGRAPH_GITHUB_PREFIX`, `KNOWGRAPH_GITHUB_TOKEN`, `KNOWGRAPH_GITHUB_API_BASE`) into `config.rs`, `storage/mod.rs`, and `api/mod.rs`.
 
 ### Task 10.3.3 — Client-Side Local Mode (WASM / File System Access API) — `[COMPLETED — SCAFFOLD]`
 - **Targets:** `rust/knowgraph-core/` (`wasm32-unknown-unknown` core crate), `src/knowgraph_app/static/js/local_fs_adapter.js`
 - **Specification:** Split `knowgraph-core` (pure Rust `models`, `fold`, `layout`, `audit`, `projection`, `delta_studio`) from the Axum server crate, enabling a browser-only WASM build that opens local `knowledge-graphs/` folders via the File System Access API with zero cloud hosting or OAuth setup.
-- **Completion Note:** Created standalone pure-Rust `rust/knowgraph-core/` crate (`rlib` + `cdylib`, zero Axum/Tokio/Reqwest deps, 3 unit tests passing) and strict-CSP browser File System Access API adapter `src/knowgraph_app/static/js/local_fs_adapter.js` (`mode: "read"`).
+- **Completion Note:** Created standalone pure-Rust `rust/knowgraph-core/` crate (`rlib` + `cdylib`, zero Axum/Tokio/Reqwest deps, 3 unit tests passing, clippy clean) and strict-CSP browser File System Access API adapter `src/knowgraph_app/static/js/local_fs_adapter.js` (`mode: "read"`).

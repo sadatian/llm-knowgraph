@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 pub enum BackendType {
     Local,
     GDrive,
+    GitHub,
 }
 
 impl BackendType {
@@ -14,12 +15,16 @@ impl BackendType {
         match self {
             BackendType::Local => "local",
             BackendType::GDrive => "gdrive",
+            BackendType::GitHub => "github",
         }
     }
 
     pub fn parse(raw: &str) -> Self {
-        if raw.trim().eq_ignore_ascii_case("gdrive") {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("gdrive") {
             BackendType::GDrive
+        } else if trimmed.eq_ignore_ascii_case("github") {
+            BackendType::GitHub
         } else {
             BackendType::Local
         }
@@ -44,6 +49,12 @@ pub struct AppConfig {
     pub cookie_secure: Option<bool>,
     pub gdrive_token_json: Option<String>,
     pub gdrive_service_account: Option<String>,
+    pub github_owner: Option<String>,
+    pub github_repo: Option<String>,
+    pub github_ref: String,
+    pub github_prefix: String,
+    pub github_token: Option<String>,
+    pub github_api_base: Option<String>,
     pub headless: bool,
     pub watch: bool,
     pub watch_interval_ms: u64,
@@ -81,6 +92,12 @@ impl Default for AppConfig {
             cookie_secure: None,
             gdrive_token_json: None,
             gdrive_service_account: None,
+            github_owner: None,
+            github_repo: None,
+            github_ref: "main".to_string(),
+            github_prefix: "knowledge-graphs".to_string(),
+            github_token: None,
+            github_api_base: None,
             headless: false,
             watch: false,
             watch_interval_ms: 500,
@@ -234,6 +251,15 @@ impl AppConfig {
             cookie_secure,
             gdrive_token_json: env_non_empty("KNOWGRAPH_GDRIVE_TOKEN_JSON"),
             gdrive_service_account: env_non_empty("KNOWGRAPH_GDRIVE_SERVICE_ACCOUNT"),
+            github_owner: env_non_empty("KNOWGRAPH_GITHUB_OWNER"),
+            github_repo: env_non_empty("KNOWGRAPH_GITHUB_REPO"),
+            github_ref: env_non_empty("KNOWGRAPH_GITHUB_REF")
+                .unwrap_or_else(|| "main".to_string()),
+            github_prefix: env_non_empty("KNOWGRAPH_GITHUB_PREFIX")
+                .unwrap_or_else(|| "knowledge-graphs".to_string()),
+            github_token: env_non_empty("KNOWGRAPH_GITHUB_TOKEN")
+                .or_else(|| env_non_empty("GITHUB_TOKEN")),
+            github_api_base: env_non_empty("KNOWGRAPH_GITHUB_API_BASE"),
             headless,
             watch,
             watch_interval_ms,

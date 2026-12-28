@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use crate::config::AppConfig;
 use crate::storage::{FileStat, StorageBackend, StorageError};
 
 #[derive(Clone, Debug)]
@@ -53,6 +54,53 @@ impl GitHubStorageBackend {
             token,
             tree_cache: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn from_config(config: &AppConfig, client: reqwest::Client) -> Result<Self, StorageError> {
+        let owner = config
+            .github_owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                StorageError(
+                    "GitHub backend requires KNOWGRAPH_GITHUB_OWNER to be configured".to_string(),
+                )
+            })?
+            .to_string();
+        let repo = config
+            .github_repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                StorageError(
+                    "GitHub backend requires KNOWGRAPH_GITHUB_REPO to be configured".to_string(),
+                )
+            })?
+            .to_string();
+        let git_ref = if config.github_ref.trim().is_empty() {
+            "main".to_string()
+        } else {
+            config.github_ref.trim().to_string()
+        };
+        let mut backend = Self::new(
+            client,
+            owner,
+            repo,
+            git_ref,
+            config.github_prefix.clone(),
+            config.github_token.clone(),
+        );
+        if let Some(api_base) = config
+            .github_api_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            backend = backend.with_api_base(api_base);
+        }
+        Ok(backend)
     }
 
     pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
@@ -256,5 +304,45 @@ mod tests {
         assert_eq!(desc["owner"], "sadatian");
         assert_eq!(desc["repo"], "llm-knowgraph");
         assert_eq!(desc["root_prefix"], "knowledge-graphs");
+    }
+
+    #[test]
+    fn github_from_config_validates_owner_and_repo() {
+        let client = reqwest::Client::new();
+
+        // Missing both owner and repo -> Err
+        let mut cfg = AppConfig::default();
+        assert!(GitHubStorageBackend::from_config(&cfg, client.clone()).is_err());
+
+        // Missing repo -> Err
+        cfg.github_owner = Some("sadatian".to_string());
+        assert!(GitHubStorageBackend::from_config(&cfg, client.clone()).is_err());
+
+        // Whitespace-only repo -> Err
+        cfg.github_repo = Some("   ".to_string());
+        assert!(GitHubStorageBackend::from_config(&cfg, client.clone()).is_err());
+
+        // Valid owner + repo + custom ref/prefix/api_base -> Ok
+        cfg.github_repo = Some("llm-knowgraph".to_string());
+        cfg.github_ref = "develop".to_string();
+        cfg.github_prefix = "/custom/graphs/".to_string();
+        cfg.github_api_base = Some("https://ghe.example.com/api/v3/".to_string());
+        let backend = GitHubStorageBackend::from_config(&cfg, client).expect("from_config succeeds");
+        let desc = backend.describe();
+        assert_eq!(desc["backend"], "github");
+        assert_eq!(desc["owner"], "sadatian");
+        assert_eq!(desc["repo"], "llm-knowgraph");
+        assert_eq!(desc["ref"], "develop");
+        assert_eq!(desc["root_prefix"], "custom/graphs");
+        assert_eq!(backend.api_base, "https://ghe.example.com/api/v3");
+    }
+
+    #[test]
+    fn backend_type_parses_github() {
+        use crate::config::BackendType;
+
+        assert_eq!(BackendType::parse("github"), BackendType::GitHub);
+        assert_eq!(BackendType::parse(" GitHub "), BackendType::GitHub);
+        assert_eq!(BackendType::GitHub.as_str(), "github");
     }
 }
