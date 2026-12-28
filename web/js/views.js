@@ -4,6 +4,336 @@ import { api } from "./api.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { appState } from "./state.js";
 
+const VIRTUAL_TABLE_MAX_ALL_ROWS = 5000;
+const VIRTUAL_TABLE_CHUNK_SIZE = 500;
+
+function defaultRecordColumns(rtype) {
+  const typeCol = rtype === "edge" ? "edge_rel" : "node_type";
+  return [
+    {
+      key: "record_id",
+      label: "ID",
+      sortKey: "record_id",
+      width: "22%",
+      className: "record-id",
+      render: (it) => it.record_id ?? "",
+    },
+    {
+      key: "type",
+      label: "Type / Rel",
+      sortKey: typeCol,
+      width: "12%",
+      render: (it) => it.node_type || it.edge_rel || it.record_type || "",
+    },
+    {
+      key: "label",
+      label: "Label",
+      sortKey: "label",
+      width: "23%",
+      render: (it) => it.label || "",
+    },
+    {
+      key: "status",
+      label: "Status",
+      sortKey: "status",
+      width: "10%",
+      render: (it) => el("span", { class: "pill" }, it.status || ""),
+    },
+    {
+      key: "confidence",
+      label: "Conf",
+      sortKey: "confidence",
+      width: "7%",
+      render: (it) => it.confidence ?? "—",
+    },
+    {
+      key: "delta_state",
+      label: "Delta",
+      sortKey: "delta_state",
+      width: "10%",
+      render: (it) => el("span", { class: "pill" }, it.delta_state || "base"),
+    },
+    {
+      key: "origin",
+      label: "Origin",
+      sortKey: "origin_line",
+      width: "16%",
+      className: "muted-note",
+      render: (it) => `${it.origin_file ?? ""}:${it.origin_line ?? ""}`,
+    },
+  ];
+}
+
+/**
+ * Mount a zero-dependency virtualized table into `host`.
+ * Only visible rows plus `overscan` above/below are rendered in `<tbody>`.
+ */
+export function mountVirtualizedTable(
+  host,
+  items = [],
+  {
+    columns = null,
+    rowHeight = 34,
+    overscan = 6,
+    sortBy = "",
+    sortDir = "asc",
+    onSort = null,
+    onSelectRow = null,
+  } = {},
+) {
+  if (!host) return null;
+  if (typeof host._vtableCleanup === "function") {
+    host._vtableCleanup();
+    host._vtableCleanup = null;
+  }
+
+  const rows = Array.isArray(items) ? items : [];
+  const cols = Array.isArray(columns) && columns.length ? columns : defaultRecordColumns("node");
+  const safeRowHeight = Math.max(18, Number(rowHeight) || 34);
+  const safeOverscan = Math.max(0, Number(overscan) || 6);
+  const colCount = cols.length;
+
+  host.classList.add("table-wrapper");
+  if (!host.hasAttribute("tabindex")) host.setAttribute("tabindex", "0");
+  if (!host.hasAttribute("role")) host.setAttribute("role", "region");
+  if (!host.hasAttribute("aria-label")) host.setAttribute("aria-label", "Records table");
+  host.style.setProperty("--vtable-row-height", `${safeRowHeight}px`);
+
+  const arrow = (colKey) => (colKey && sortBy === colKey ? (sortDir === "asc" ? " ▲" : " ▼") : "");
+  const ariaSortFor = (colKey) => {
+    if (!colKey) return null;
+    if (sortBy !== colKey) return "none";
+    return sortDir === "asc" ? "ascending" : "descending";
+  };
+
+  const thead = el(
+    "thead",
+    null,
+    el(
+      "tr",
+      { role: "row" },
+      cols.map((col) => {
+        const sortable = Boolean(col.sortKey && typeof onSort === "function");
+        const attrs = {
+          scope: "col",
+          style: col.width ? `width:${col.width};` : undefined,
+          dataset: col.sortKey ? { sort: col.sortKey } : undefined,
+          "aria-sort": sortable ? ariaSortFor(col.sortKey) : null,
+          tabindex: sortable ? "0" : null,
+          class: sortable ? "vtable-sortable" : null,
+        };
+        const th = el("th", attrs, `${col.label ?? col.key ?? ""}${arrow(col.sortKey)}`);
+        if (sortable) {
+          th.addEventListener("click", () => onSort(col.sortKey));
+          th.addEventListener("keydown", (evt) => {
+            if (evt.key === "Enter" || evt.key === " ") {
+              evt.preventDefault();
+              onSort(col.sortKey);
+            }
+          });
+        }
+        return th;
+      }),
+    ),
+  );
+
+  const tbody = el("tbody", null);
+  const table = el(
+    "table",
+    {
+      class: "data-table vtable",
+      role: "table",
+      "aria-rowcount": String(rows.length + 1),
+    },
+    thead,
+    tbody,
+  );
+  replaceChildrenSafe(host, table);
+
+  let rafId = null;
+  let lastStart = -1;
+  let lastEnd = -1;
+  let activeIndex = -1;
+  let destroyed = false;
+
+  const makeSpacerRow = (heightPx) =>
+    el(
+      "tr",
+      { class: "vtable-spacer", "aria-hidden": "true" },
+      el("td", {
+        colspan: String(colCount),
+        style: `height:${heightPx}px;`,
+      }),
+    );
+
+  const makeDataRow = (item, idx) => {
+    const cells = cols.map((col) => {
+      const content =
+        typeof col.render === "function" ? col.render(item, idx) : (item?.[col.key] ?? "");
+      const titleText =
+        typeof content === "string" || typeof content === "number" ? String(content) : undefined;
+      return el(
+        "td",
+        { class: col.className || null, title: titleText },
+        content,
+      );
+    });
+    const tr = el(
+      "tr",
+      {
+        class: "vtable-row",
+        role: "row",
+        "aria-rowindex": String(idx + 2),
+        tabindex: "0",
+        dataset: {
+          idx: String(idx),
+          id: item?.record_id ?? "",
+          rtype: item?.record_type ?? "",
+        },
+        style: `height:${safeRowHeight}px;`,
+      },
+      cells,
+    );
+    tr.addEventListener("focus", () => {
+      activeIndex = idx;
+    });
+    tr.addEventListener("click", () => {
+      activeIndex = idx;
+      if (typeof onSelectRow === "function") onSelectRow(item, idx);
+    });
+    tr.addEventListener("keydown", (evt) => {
+      if (evt.key === "ArrowDown") {
+        evt.preventDefault();
+        focusRow(Math.min(rows.length - 1, idx + 1));
+      } else if (evt.key === "ArrowUp") {
+        evt.preventDefault();
+        focusRow(Math.max(0, idx - 1));
+      } else if (evt.key === "Enter") {
+        evt.preventDefault();
+        if (typeof onSelectRow === "function") onSelectRow(item, idx);
+      }
+    });
+    return tr;
+  };
+
+  const renderWindow = ({ force = false } = {}) => {
+    if (destroyed) return;
+    if (rows.length === 0) {
+      lastStart = 0;
+      lastEnd = 0;
+      replaceChildrenSafe(
+        tbody,
+        el(
+          "tr",
+          { class: "vtable-empty", role: "row" },
+          el("td", { colspan: String(colCount), class: "muted-note" }, "No matching records."),
+        ),
+      );
+      return;
+    }
+
+    const headerH = thead.offsetHeight || safeRowHeight;
+    const viewH = Math.max(safeRowHeight, (host.clientHeight || 480) - headerH);
+    const effectiveScrollTop = Math.max(0, host.scrollTop - headerH);
+    const firstVisible = Math.floor(effectiveScrollTop / safeRowHeight);
+    const visibleCount = Math.max(1, Math.ceil(viewH / safeRowHeight));
+
+    const start = Math.max(0, firstVisible - safeOverscan);
+    const end = Math.min(rows.length, firstVisible + visibleCount + safeOverscan);
+
+    if (!force && start === lastStart && end === lastEnd) return;
+    lastStart = start;
+    lastEnd = end;
+
+    const focusedRow =
+      document.activeElement && tbody.contains(document.activeElement)
+        ? document.activeElement.closest("tr[data-idx]")
+        : null;
+    const focusedIdx = focusedRow ? Number(focusedRow.dataset.idx) : activeIndex;
+    const restoreFocus = Boolean(focusedRow);
+
+    const fragRows = [];
+    const topPad = start * safeRowHeight;
+    const bottomPad = Math.max(0, (rows.length - end) * safeRowHeight);
+
+    if (topPad > 0) fragRows.push(makeSpacerRow(topPad));
+    for (let i = start; i < end; i++) {
+      fragRows.push(makeDataRow(rows[i], i));
+    }
+    if (bottomPad > 0) fragRows.push(makeSpacerRow(bottomPad));
+
+    replaceChildrenSafe(tbody, fragRows);
+
+    if (restoreFocus && focusedIdx >= start && focusedIdx < end) {
+      const nextEl = tbody.querySelector(`tr[data-idx="${focusedIdx}"]`);
+      if (nextEl) nextEl.focus({ preventScroll: true });
+    }
+  };
+
+  const focusRow = (targetIdx) => {
+    if (rows.length === 0) return;
+    const idx = Math.max(0, Math.min(rows.length - 1, targetIdx));
+    activeIndex = idx;
+    const headerH = thead.offsetHeight || safeRowHeight;
+    const rowTop = headerH + idx * safeRowHeight;
+    const rowBottom = rowTop + safeRowHeight;
+    const viewTop = host.scrollTop + headerH;
+    const viewBottom = host.scrollTop + (host.clientHeight || 480);
+
+    if (rowTop < viewTop) {
+      host.scrollTop = Math.max(0, idx * safeRowHeight);
+    } else if (rowBottom > viewBottom) {
+      host.scrollTop = Math.max(0, rowBottom - (host.clientHeight || 480));
+    }
+    renderWindow({ force: true });
+    const targetEl = tbody.querySelector(`tr[data-idx="${idx}"]`);
+    if (targetEl) targetEl.focus({ preventScroll: true });
+  };
+
+  const onScroll = () => {
+    if (rafId !== null) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      renderWindow();
+    });
+  };
+
+  let resizeObserver = null;
+  if (typeof ResizeObserver !== "undefined") {
+    resizeObserver = new ResizeObserver(() => {
+      if (!destroyed) renderWindow();
+    });
+    resizeObserver.observe(host);
+  }
+
+  host.addEventListener("scroll", onScroll, { passive: true });
+  renderWindow({ force: true });
+
+  const destroy = () => {
+    if (destroyed) return;
+    destroyed = true;
+    host.removeEventListener("scroll", onScroll);
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    }
+    if (host._vtableCleanup === destroy) {
+      host._vtableCleanup = null;
+    }
+  };
+
+  host._vtableCleanup = destroy;
+  return {
+    destroy,
+    refresh: () => renderWindow({ force: true }),
+    scrollToIndex: focusRow,
+  };
+}
+
 export async function renderTableView(container, slug, { onInspectRecord }) {
   if (!slug) {
     replaceChildrenSafe(
@@ -14,7 +344,7 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
   }
   const tblState = {
     offset: 0,
-    limit: 100,
+    limit: 100, // number | "all"
     sortBy: "record_id",
     sortDir: "asc",
     total: 0,
@@ -66,6 +396,8 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
         el("option", { value: "50" }, "50 / page"),
         el("option", { value: "100", selected: true }, "100 / page"),
         el("option", { value: "250" }, "250 / page"),
+        el("option", { value: "500" }, "500 / page"),
+        el("option", { value: "all" }, "All (virtualized)"),
       ),
       el(
         "div",
@@ -75,7 +407,13 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
         el("button", { class: "btn btn-xs", id: "tbl-next", disabled: true }, "Next"),
       ),
     ),
-    el("div", { id: "tbl-host", style: "max-height:calc(100vh - 150px); overflow-y:auto;" }),
+    el("div", {
+      id: "tbl-host",
+      class: "table-wrapper",
+      tabindex: "0",
+      role: "region",
+      "aria-label": "Records table",
+    }),
   );
 
   const loadRows = async () => {
@@ -84,109 +422,75 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
     const status = document.getElementById("tbl-status").value;
     const delta_state = document.getElementById("tbl-delta").value;
     const q = document.getElementById("tbl-q").value;
-    const res = await api.records(slug, {
-      mode: appState.mode,
-      record_type: rtype,
-      status: status || undefined,
-      delta_state: delta_state || undefined,
-      q,
-      sort_by: tblState.sortBy,
-      sort_dir: tblState.sortDir,
-      offset: tblState.offset,
-      limit: tblState.limit,
-      include_record: false,
-    });
-    if (seq !== tblState.reqSeq) return;
-    tblState.total = res.total || 0;
-    const startIdx = tblState.total === 0 ? 0 : tblState.offset + 1;
-    const endIdx = Math.min(tblState.offset + res.items.length, tblState.total);
-    document.getElementById("tbl-count").textContent = `${startIdx}–${endIdx} of ${tblState.total}`;
-    document.getElementById("tbl-prev").disabled = tblState.offset <= 0;
-    document.getElementById("tbl-next").disabled = tblState.offset + tblState.limit >= tblState.total;
+    const host = document.getElementById("tbl-host");
+    const countEl = document.getElementById("tbl-count");
+    const prevBtn = document.getElementById("tbl-prev");
+    const nextBtn = document.getElementById("tbl-next");
 
-    const arrow = (col) =>
-      tblState.sortBy === col ? (tblState.sortDir === "asc" ? " ▲" : " ▼") : "";
+    let items = [];
+    let total = 0;
 
-    const typeCol = rtype === "edge" ? "edge_rel" : "node_type";
-    const rows = res.items.map((it) =>
-      el(
-        "tr",
-        { dataset: { id: it.record_id ?? "", rtype: it.record_type ?? "" } },
-        el("td", { class: "record-id" }, it.record_id ?? ""),
-        el("td", null, it.node_type || it.edge_rel || it.record_type || ""),
-        el("td", null, it.label || ""),
-        el("td", null, el("span", { class: "pill" }, it.status || "")),
-        el("td", null, it.confidence ?? "—"),
-        el("td", null, el("span", { class: "pill" }, it.delta_state || "base")),
-        el("td", { class: "muted-note" }, `${it.origin_file ?? ""}:${it.origin_line ?? ""}`),
-      ),
-    );
+    if (tblState.limit === "all") {
+      prevBtn.disabled = true;
+      nextBtn.disabled = true;
+      let offset = 0;
+      while (items.length < VIRTUAL_TABLE_MAX_ALL_ROWS) {
+        const res = await api.records(slug, {
+          mode: appState.mode,
+          record_type: rtype,
+          status: status || undefined,
+          delta_state: delta_state || undefined,
+          q,
+          sort_by: tblState.sortBy,
+          sort_dir: tblState.sortDir,
+          offset,
+          limit: Math.min(VIRTUAL_TABLE_CHUNK_SIZE, VIRTUAL_TABLE_MAX_ALL_ROWS - items.length),
+          include_record: false,
+        });
+        if (seq !== tblState.reqSeq) return;
+        const batch = Array.isArray(res?.items) ? res.items : [];
+        total = Number(res?.total) || batch.length;
+        items.push(...batch);
+        offset += batch.length;
+        if (batch.length === 0 || items.length >= total) break;
+      }
+      tblState.total = total;
+      const startIdx = items.length === 0 ? 0 : 1;
+      const capNote = total > VIRTUAL_TABLE_MAX_ALL_ROWS ? ` (capped at ${VIRTUAL_TABLE_MAX_ALL_ROWS.toLocaleString()})` : "";
+      countEl.textContent = `${startIdx}–${items.length} of ${total}${capNote} (virtualized)`;
+    } else {
+      const pageLimit = Number(tblState.limit) || 100;
+      const res = await api.records(slug, {
+        mode: appState.mode,
+        record_type: rtype,
+        status: status || undefined,
+        delta_state: delta_state || undefined,
+        q,
+        sort_by: tblState.sortBy,
+        sort_dir: tblState.sortDir,
+        offset: tblState.offset,
+        limit: pageLimit,
+        include_record: false,
+      });
+      if (seq !== tblState.reqSeq) return;
+      items = Array.isArray(res?.items) ? res.items : [];
+      total = Number(res?.total) || 0;
+      tblState.total = total;
+      const startIdx = total === 0 ? 0 : tblState.offset + 1;
+      const endIdx = Math.min(tblState.offset + items.length, total);
+      countEl.textContent = `${startIdx}–${endIdx} of ${total}`;
+      prevBtn.disabled = tblState.offset <= 0;
+      nextBtn.disabled = tblState.offset + pageLimit >= total;
+    }
 
-    const tbodyChildren = rows.length
-      ? rows
-      : [
-          el(
-            "tr",
-            null,
-            el("td", { colspan: "7", class: "muted-note" }, "No matching records."),
-          ),
-        ];
-
-    replaceChildrenSafe(
-      document.getElementById("tbl-host"),
-      el(
-        "table",
-        { class: "data-table" },
-        el(
-          "thead",
-          null,
-          el(
-            "tr",
-            null,
-            el(
-              "th",
-              { dataset: { sort: "record_id" }, style: "cursor:pointer;" },
-              `ID${arrow("record_id")}`,
-            ),
-            el(
-              "th",
-              { dataset: { sort: typeCol }, style: "cursor:pointer;" },
-              `Type / Rel${arrow(typeCol)}`,
-            ),
-            el(
-              "th",
-              { dataset: { sort: "label" }, style: "cursor:pointer;" },
-              `Label${arrow("label")}`,
-            ),
-            el(
-              "th",
-              { dataset: { sort: "status" }, style: "cursor:pointer;" },
-              `Status${arrow("status")}`,
-            ),
-            el(
-              "th",
-              { dataset: { sort: "confidence" }, style: "cursor:pointer;" },
-              `Conf${arrow("confidence")}`,
-            ),
-            el(
-              "th",
-              { dataset: { sort: "delta_state" }, style: "cursor:pointer;" },
-              `Delta${arrow("delta_state")}`,
-            ),
-            el(
-              "th",
-              { dataset: { sort: "origin_line" }, style: "cursor:pointer;" },
-              `Origin${arrow("origin_line")}`,
-            ),
-          ),
-        ),
-        el("tbody", null, tbodyChildren),
-      ),
-    );
-
-    document.querySelectorAll("#tbl-host thead th[data-sort]").forEach((th) => {
-      th.addEventListener("click", () => {
-        const col = th.dataset.sort;
+    if (host) host.scrollTop = 0;
+    mountVirtualizedTable(host, items, {
+      columns: defaultRecordColumns(rtype),
+      rowHeight: 34,
+      overscan: 6,
+      sortBy: tblState.sortBy,
+      sortDir: tblState.sortDir,
+      onSort: (col) => {
         if (tblState.sortBy === col) {
           tblState.sortDir = tblState.sortDir === "asc" ? "desc" : "asc";
         } else {
@@ -195,13 +499,10 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
         }
         tblState.offset = 0;
         loadRows();
-      });
-    });
-
-    document.querySelectorAll("#tbl-host tbody tr[data-id]").forEach((tr) => {
-      tr.addEventListener("click", () => {
-        onInspectRecord(slug, tr.dataset.id, tr.dataset.rtype, { label: tr.dataset.id });
-      });
+      },
+      onSelectRow: (it) => {
+        onInspectRecord(slug, it.record_id, it.record_type, { label: it.record_id });
+      },
     });
   };
 
@@ -227,15 +528,17 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
     tblFilterTimer = setTimeout(loadRows, 150);
   });
   document.getElementById("tbl-limit").addEventListener("change", (e) => {
-    tblState.limit = Number(e.target.value) || 100;
+    tblState.limit = e.target.value === "all" ? "all" : Number(e.target.value) || 100;
     tblState.offset = 0;
     loadRows();
   });
   document.getElementById("tbl-prev").addEventListener("click", () => {
+    if (tblState.limit === "all") return;
     tblState.offset = Math.max(0, tblState.offset - tblState.limit);
     loadRows();
   });
   document.getElementById("tbl-next").addEventListener("click", () => {
+    if (tblState.limit === "all") return;
     if (tblState.offset + tblState.limit < tblState.total) {
       tblState.offset += tblState.limit;
       loadRows();

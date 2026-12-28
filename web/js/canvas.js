@@ -197,8 +197,53 @@ function resolveSchemaNodeColor(node) {
 function resolveSchemaEdgeColor(edge) {
   const edgeStyles = appState.schema?.visual?.edge_styles || {};
   if (edge.conflict_flag) return "#ef4444";
+  if (edge.polarity === "refuted") return "#ef4444";
   if (edge.is_xref) return "#a78bfa";
   return edgeStyles[edge.rel]?.color || "#64748b";
+}
+
+function resolveSchemaEdgeStyle(edge) {
+  const edgeStyles = appState.schema?.visual?.edge_styles || {};
+  if (
+    edge.conflict_flag ||
+    edge.polarity === "refuted" ||
+    edge.is_xref ||
+    edge.status === "superseded" ||
+    edge.status === "retracted"
+  ) {
+    return "dashed";
+  }
+  const s = edgeStyles[edge.rel]?.style;
+  return s === "dashed" || s === "dotted" ? s : "solid";
+}
+
+function resolveDeltaPreviewForState(graphState, explicitPreview = undefined) {
+  const raw = explicitPreview !== undefined ? explicitPreview : graphState?.deltaPreviewDiff ?? appState.deltaPreviewDiff;
+  if (!raw || typeof raw !== "object") return null;
+  if (graphState?.kind === "subgraph" && raw.slug && graphState.slug && raw.slug !== graphState.slug) {
+    return null;
+  }
+  const mapId = (id) => {
+    if (graphState?.kind === "overview" && raw.slug && !String(id).includes("::")) {
+      return `${raw.slug}::${id}`;
+    }
+    return id;
+  };
+  const added_ids = (Array.isArray(raw.added_ids) ? raw.added_ids : []).map(mapId);
+  const updated_ids = (Array.isArray(raw.updated_ids) ? raw.updated_ids : []).map(mapId);
+  const conflict_ids = (Array.isArray(raw.conflict_ids) ? raw.conflict_ids : []).map(mapId);
+  if (added_ids.length === 0 && updated_ids.length === 0 && conflict_ids.length === 0) {
+    return null;
+  }
+  return {
+    slug: raw.slug || graphState?.slug || null,
+    added_ids,
+    updated_ids,
+    conflict_ids,
+    addedSet: new Set(added_ids),
+    updatedSet: new Set(updated_ids),
+    conflictSet: new Set(conflict_ids),
+  };
 }
 
 function withHexAlpha(hex, alphaHex) {
@@ -214,6 +259,7 @@ function buildWebGLPayload(graphState) {
   const visibleNodes = [];
   const visibleIds = new Set();
   const hasHighlight = Boolean(highlightNodeIds && highlightNodeIds.size > 0);
+  const preview = resolveDeltaPreviewForState(graphState);
 
   for (const n of nodes) {
     const ntype = n.type || (String(n.id || "").includes(":") ? String(n.id).split(":")[0] : "concept");
@@ -226,15 +272,32 @@ function buildWebGLPayload(graphState) {
       }
     }
     const pos = resolveNodePos(n, layoutKey);
-    const baseColor = resolveSchemaNodeColor(n);
-    const isHl = !hasHighlight || highlightNodeIds.has(n.id);
+    const isConflictPreview = Boolean(preview && preview.conflictSet.has(n.id));
+    const isUpdatedPreview = Boolean(preview && preview.updatedSet.has(n.id));
+    const isAddedPreview = Boolean(preview && preview.addedSet.has(n.id));
+    const hasPreview = isConflictPreview || isUpdatedPreview || isAddedPreview;
+
+    let baseColor = resolveSchemaNodeColor(n);
+    if (isConflictPreview) baseColor = "#ef4444";
+    else if (isUpdatedPreview) baseColor = "#f59e0b";
+    else if (isAddedPreview) baseColor = "#22c55e";
+
+    const isHl = !hasHighlight || highlightNodeIds.has(n.id) || hasPreview;
+    const degree = Number(n.degree) || 0;
     visibleIds.add(n.id);
     visibleNodes.push({
       id: n.id,
       x: pos.x,
       y: pos.y,
+      degree,
+      status: n.status || "active",
+      conflict_flag: Boolean(n.conflict_flag),
+      delta_state: n.delta_state || "base",
       color: isHl ? baseColor : withHexAlpha(baseColor, "33"),
-      size: Math.min(15, 5 + Math.sqrt(Number(n.degree) || 0) * 1.8) * (hasHighlight && isHl ? 1.25 : 1),
+      size:
+        Math.min(15, 5 + Math.sqrt(degree) * 1.8) *
+        (hasHighlight && isHl ? 1.25 : 1) *
+        (isConflictPreview ? 1.15 : 1),
       label: n.label || n.id,
       _raw: n,
     });
@@ -246,12 +309,38 @@ function buildWebGLPayload(graphState) {
     if (kind === "subgraph" && appState.hideInactive && (e.status === "superseded" || e.status === "retracted")) {
       continue;
     }
-    const baseColor = resolveSchemaEdgeColor(e);
-    const isHl = !hasHighlight || (highlightEdgeIds && highlightEdgeIds.has(e.id));
+    const isConflictPreview = Boolean(preview && preview.conflictSet.has(e.id));
+    const isUpdatedPreview = Boolean(preview && preview.updatedSet.has(e.id));
+    const isAddedPreview = Boolean(preview && preview.addedSet.has(e.id));
+    const hasPreview = isConflictPreview || isUpdatedPreview || isAddedPreview;
+
+    let baseColor = resolveSchemaEdgeColor(e);
+    let style = resolveSchemaEdgeStyle(e);
+    if (isConflictPreview) {
+      baseColor = "#ef4444";
+      style = "dashed";
+    } else if (isUpdatedPreview) {
+      baseColor = "#f59e0b";
+    } else if (isAddedPreview) {
+      baseColor = "#22c55e";
+      style = "dashed";
+    }
+
+    const isHl = !hasHighlight || (highlightEdgeIds && highlightEdgeIds.has(e.id)) || hasPreview;
+    const alpha = hasPreview ? "ee" : isHl ? "99" : "1f";
     visibleEdges.push({
+      id: e.id,
       src: e.src,
       dst: e.dst,
-      color: isHl ? withHexAlpha(baseColor, "99") : withHexAlpha(baseColor, "1f"),
+      dir: e.dir || "directed",
+      rel: e.rel || "",
+      status: e.status || "active",
+      polarity: e.polarity || "asserted",
+      conflict_flag: Boolean(e.conflict_flag),
+      delta_state: e.delta_state || "base",
+      style,
+      color: withHexAlpha(baseColor, alpha),
+      _raw: e,
     });
   }
 
@@ -286,54 +375,93 @@ function mountWebGL(graphState) {
   webglGraphState = graphState;
   activeRenderer = "webgl";
 
+  const preview = resolveDeltaPreviewForState(graphState);
+  webglGraphState.deltaPreviewDiff = preview ? appState.deltaPreviewDiff : null;
+
   const payload = buildWebGLPayload(graphState);
   webglGraphState._visibleNodes = payload.nodes;
   renderer.setData(payload);
+  renderer.setDeltaPreviewDiff(preview);
+  renderer.setSelectedId(appState.selectedRecordId || null);
   renderer.fit(36);
 
-  const glCanvas = container.querySelector("canvas");
+  const glCanvas = container.querySelector("canvas:not(.webgl-label-overlay)");
   if (glCanvas) {
     let downX = 0;
     let downY = 0;
-    const pickNearestNode = (event, baseRadiusPx) => {
-      const rect = glCanvas.getBoundingClientRect();
-      const mx = event.clientX - rect.left;
-      const my = event.clientY - rect.top;
-      const { panX, panY, zoom } = renderer.getTransform();
-      const wx = (mx - panX) / (zoom || 1);
-      const wy = (my - panY) / (zoom || 1);
-      const maxDistSq = Math.pow(baseRadiusPx / Math.max(zoom || 1, 0.05), 2);
-      let best = null;
-      let bestDistSq = maxDistSq;
-      for (const n of webglGraphState?._visibleNodes || []) {
-        const dx = n.x - wx;
-        const dy = n.y - wy;
-        const d2 = dx * dx + dy * dy;
-        if (d2 <= bestDistSq) {
-          bestDistSq = d2;
-          best = n;
-        }
-      }
-      return best;
-    };
+    let lastHoverKey = null;
 
     const onDown = (evt) => {
       downX = evt.clientX;
       downY = evt.clientY;
     };
-    const onClick = (evt) => {
-      if (Math.hypot(evt.clientX - downX, evt.clientY - downY) > 5) return;
-      const hit = pickNearestNode(evt, 16);
-      if (!hit || !hit._raw) return;
-      const raw = hit._raw;
-      if (graphState.kind === "overview") {
-        callbacks.onInspectRecord(raw.graph_id, raw.record_id, "node", { ...raw, _forceMode: "folded" });
+    const onMove = (evt) => {
+      if (evt.buttons & 1) return;
+      const hitNode = renderer.pickNodeAt(evt.clientX, evt.clientY, 16);
+      const hitEdge = hitNode ? null : renderer.pickEdgeAt(evt.clientX, evt.clientY, 8);
+      const hit = hitNode || hitEdge;
+      const hoverId = hit?.id || null;
+      renderer.setHoveredId(hoverId);
+      glCanvas.style.cursor = hit ? "pointer" : "";
+      if (hoverId === lastHoverKey) return;
+      lastHoverKey = hoverId;
+      if (hit && hit._raw) {
+        const raw = hit._raw;
+        if (graphState.kind === "overview") {
+          if (raw.graph_id && raw.record_id) {
+            scheduleHoverPrefetch(
+              `/api/v1/graphs/${encodeURIComponent(raw.graph_id)}/records/${encodeURIComponent(raw.record_id)}?mode=folded`,
+              150
+            );
+          } else {
+            cancelHoverPrefetch();
+          }
+        } else {
+          scheduleHoverPrefetch(
+            `/api/v1/graphs/${encodeURIComponent(graphState.slug)}/records/${encodeURIComponent(raw.id)}?mode=${graphState.mode}`,
+            150
+          );
+        }
       } else {
-        callbacks.onInspectRecord(graphState.slug, raw.id, "node", { ...raw, _forceMode: graphState.mode });
+        cancelHoverPrefetch();
       }
     };
+    const onLeave = () => {
+      lastHoverKey = null;
+      cancelHoverPrefetch();
+      renderer.setHoveredId(null);
+      glCanvas.style.cursor = "";
+    };
+    const onClick = (evt) => {
+      if (Math.hypot(evt.clientX - downX, evt.clientY - downY) > 5) return;
+      const hitNode = renderer.pickNodeAt(evt.clientX, evt.clientY, 16);
+      if (hitNode && hitNode._raw) {
+        const raw = hitNode._raw;
+        renderer.setSelectedId(hitNode.id);
+        if (graphState.kind === "overview") {
+          callbacks.onInspectRecord(raw.graph_id, raw.record_id, "node", { ...raw, _forceMode: "folded" });
+        } else {
+          callbacks.onInspectRecord(graphState.slug, raw.id, "node", { ...raw, _forceMode: graphState.mode });
+        }
+        return;
+      }
+      const hitEdge = renderer.pickEdgeAt(evt.clientX, evt.clientY, 8);
+      if (hitEdge && hitEdge._raw) {
+        const raw = hitEdge._raw;
+        renderer.setSelectedId(hitEdge.id);
+        if (graphState.kind === "overview") {
+          if (raw.graph_id && raw.record_id) {
+            callbacks.onInspectRecord(raw.graph_id, raw.record_id, "edge", { ...raw, _forceMode: "folded" });
+          }
+        } else {
+          callbacks.onInspectRecord(graphState.slug, raw.id, "edge", { ...raw, _forceMode: graphState.mode });
+        }
+        return;
+      }
+      renderer.setSelectedId(null);
+    };
     const onDblClick = (evt) => {
-      const hit = pickNearestNode(evt, 18);
+      const hit = renderer.pickNodeAt(evt.clientX, evt.clientY, 18);
       if (!hit || !hit._raw) return;
       const raw = hit._raw;
       if (graphState.kind === "overview") {
@@ -344,10 +472,15 @@ function mountWebGL(graphState) {
     };
 
     glCanvas.addEventListener("mousedown", onDown);
+    glCanvas.addEventListener("mousemove", onMove);
+    glCanvas.addEventListener("mouseleave", onLeave);
     glCanvas.addEventListener("click", onClick);
     glCanvas.addEventListener("dblclick", onDblClick);
     webglCleanup = () => {
+      cancelHoverPrefetch();
       glCanvas.removeEventListener("mousedown", onDown);
+      glCanvas.removeEventListener("mousemove", onMove);
+      glCanvas.removeEventListener("mouseleave", onLeave);
       glCanvas.removeEventListener("click", onClick);
       glCanvas.removeEventListener("dblclick", onDblClick);
     };
@@ -1140,6 +1273,21 @@ export function mergeEgoExpansion(
 }
 
 export function focusElement(recordId, slug = null) {
+  if (activeRenderer === "webgl" && webglRenderer && webglRenderer.isSupported()) {
+    if (webglRenderer.centerOnNode(recordId, 1.15)) {
+      webglRenderer.setSelectedId(recordId);
+      return;
+    }
+    if (slug) {
+      const prefixed = `${slug}::${recordId}`;
+      if (webglRenderer.centerOnNode(prefixed, 1.15)) {
+        webglRenderer.setSelectedId(prefixed);
+        return;
+      }
+    }
+    webglRenderer.setSelectedId(recordId);
+    return;
+  }
   if (!cy) return;
   let ele = cy.getElementById(recordId);
   if ((!ele || ele.length === 0) && slug) {
@@ -1153,12 +1301,21 @@ export function focusElement(recordId, slug = null) {
 }
 
 /**
- * Highlight dry-run Delta Studio preview diffs directly on the Cytoscape canvas:
+ * Highlight dry-run Delta Studio preview diffs directly on the active canvas (Canvas2D or WebGL):
  * - additions: green dashed border/line
  * - updates/supersessions: amber border/line
  * - conflicts: red halo/underlay
  */
 export function clearDeltaPreviewDiff() {
+  if (activeRenderer === "webgl" && webglRenderer && webglGraphState) {
+    webglGraphState.deltaPreviewDiff = null;
+    const payload = buildWebGLPayload(webglGraphState);
+    webglGraphState._visibleNodes = payload.nodes;
+    webglRenderer.setDeltaPreviewDiff(null);
+    webglRenderer.setData(payload);
+    webglRenderer.render();
+    return;
+  }
   if (!cy) return;
   cy.batch(() => {
     cy.elements(".delta-preview-added, .delta-preview-updated, .delta-preview-conflict")
@@ -1168,7 +1325,18 @@ export function clearDeltaPreviewDiff() {
 }
 
 export function applyDeltaPreviewDiff(preview) {
-  if (!cy || !preview || typeof preview !== "object") return;
+  if (!preview || typeof preview !== "object") return;
+  if (activeRenderer === "webgl" && webglRenderer && webglGraphState) {
+    const resolved = resolveDeltaPreviewForState(webglGraphState, preview);
+    webglGraphState.deltaPreviewDiff = resolved ? preview : null;
+    const payload = buildWebGLPayload(webglGraphState);
+    webglGraphState._visibleNodes = payload.nodes;
+    webglRenderer.setDeltaPreviewDiff(resolved);
+    webglRenderer.setData(payload);
+    webglRenderer.render();
+    return;
+  }
+  if (!cy) return;
   clearDeltaPreviewDiff();
   const added = Array.isArray(preview.added_ids) ? preview.added_ids : [];
   const updated = Array.isArray(preview.updated_ids) ? preview.updated_ids : [];

@@ -1,0 +1,948 @@
+#!/usr/bin/env node
+// Headless Chromium DOM, XSS, Accessibility, WebGL, Virtual Table & WASM E2E Suite (Task 4.5.3 / REM-033).
+// Zero external npm dependencies: uses Node 22 native WebSocket + fetch against Chrome DevTools Protocol.
+// Usage: node tests/e2e/run.mjs [--require-wasm]
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../..");
+const FIXTURE_DIR = path.join(REPO_ROOT, "tests", "fixtures", "sample_kg");
+const WEB_DIR = path.join(REPO_ROOT, "web");
+const WASM_PATH = path.join(WEB_DIR, "vendor", "knowgraph_core_bg.wasm");
+const REQUIRE_WASM = process.argv.includes("--require-wasm");
+
+function findExecutable(candidates) {
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (path.isAbsolute(candidate)) {
+      if (fs.existsSync(candidate)) return candidate;
+      continue;
+    }
+    const pathEntries = (process.env.PATH || "").split(path.delimiter);
+    for (const dir of pathEntries) {
+      const full = path.join(dir, candidate);
+      if (fs.existsSync(full)) return full;
+    }
+  }
+  return null;
+}
+
+function findChrome() {
+  return findExecutable([
+    process.env.CHROME_BIN,
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+  ]);
+}
+
+function findKnowgraphBin() {
+  const candidates = [
+    process.env.KNOWGRAPH_BIN,
+    path.join(REPO_ROOT, "rust", "target", "release", "knowgraph-rs"),
+    path.join(REPO_ROOT, "rust", "target", "debug", "knowgraph-rs"),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+async function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function waitForHttpOk(url, timeoutMs = 20000, getLogs = () => "") {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url);
+      if (res.status === 200) return res;
+      lastErr = new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`Timed out waiting for ${url}: ${lastErr?.message || lastErr}\n${getLogs()}`);
+}
+
+function readFixtureFiles(rootDir) {
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".")) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        const relpath = path.relative(rootDir, full).split(path.sep).join("/");
+        const content = fs.readFileSync(full, "utf8");
+        files.push({
+          relpath,
+          content,
+          size_bytes: Buffer.byteLength(content, "utf8"),
+        });
+      }
+    }
+  };
+  walk(rootDir);
+  return files;
+}
+
+async function launchChrome(chromePath, userDataDir) {
+  const args = [
+    "--headless=new",
+    "--no-sandbox",
+    "--disable-gpu-sandbox",
+    "--disable-dev-shm-usage",
+    "--use-gl=angle",
+    "--use-angle=swiftshader",
+    "--enable-unsafe-swiftshader",
+    "--disable-background-networking",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${userDataDir}`,
+    "--window-size=1280,860",
+    "about:blank",
+  ];
+
+  const proc = spawn(chromePath, args, { stdio: ["ignore", "pipe", "pipe"] });
+  let stderr = "";
+  const wsEndpoint = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timed out waiting for Chrome DevTools endpoint.\nStderr:\n${stderr}`));
+    }, 15000);
+    proc.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+      const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) {
+        clearTimeout(timer);
+        resolve(m[1]);
+      }
+    });
+    proc.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    proc.on("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Chrome exited prematurely with code ${code}.\nStderr:\n${stderr}`));
+    });
+  });
+
+  const parsed = new URL(wsEndpoint);
+  const targetsRes = await fetch(`http://127.0.0.1:${parsed.port}/json/list`);
+  const targets = await targetsRes.json();
+  let pageTarget = targets.find((t) => t.type === "page");
+  if (!pageTarget) {
+    const newRes = await fetch(`http://127.0.0.1:${parsed.port}/json/new?about:blank`, {
+      method: "PUT",
+    });
+    pageTarget = await newRes.json();
+  }
+  return { proc, wsUrl: pageTarget.webSocketDebuggerUrl };
+}
+
+class CdpClient {
+  constructor(wsUrl) {
+    this._wsUrl = wsUrl;
+    this._ws = null;
+    this._nextId = 1;
+    this._pending = new Map();
+    this._listeners = new Map();
+  }
+
+  async connect() {
+    if (typeof globalThis.WebSocket !== "function") {
+      throw new Error("Node 22 native globalThis.WebSocket is required.");
+    }
+    this._ws = new globalThis.WebSocket(this._wsUrl);
+    await new Promise((resolve, reject) => {
+      const onOpen = () => {
+        cleanup();
+        resolve();
+      };
+      const onError = (evt) => {
+        cleanup();
+        reject(new Error(`CDP WebSocket connection failed: ${evt?.message || "unknown error"}`));
+      };
+      const cleanup = () => {
+        this._ws.removeEventListener("open", onOpen);
+        this._ws.removeEventListener("error", onError);
+      };
+      this._ws.addEventListener("open", onOpen);
+      this._ws.addEventListener("error", onError);
+    });
+
+    this._ws.addEventListener("message", (event) => {
+      let msg;
+      try {
+        msg = JSON.parse(typeof event.data === "string" ? event.data : String(event.data));
+      } catch {
+        return;
+      }
+      if (msg.id) {
+        const entry = this._pending.get(msg.id);
+        if (!entry) return;
+        this._pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.error) {
+          entry.reject(new Error(`CDP ${entry.method} error: ${msg.error.message} (${msg.error.code})`));
+        } else {
+          entry.resolve(msg.result);
+        }
+      } else if (msg.method) {
+        const handlers = this._listeners.get(msg.method);
+        if (handlers) {
+          for (const h of handlers) h(msg.params);
+        }
+      }
+    });
+  }
+
+  on(method, handler) {
+    let handlers = this._listeners.get(method);
+    if (!handlers) {
+      handlers = [];
+      this._listeners.set(method, handlers);
+    }
+    handlers.push(handler);
+  }
+
+  send(method, params = {}, timeoutMs = 15000) {
+    const id = this._nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this._pending.delete(id);
+        reject(new Error(`CDP timeout waiting for ${method} (${timeoutMs}ms)`));
+      }, timeoutMs);
+      this._pending.set(id, { method, resolve, reject, timer });
+      this._ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evalJs(expression, { awaitPromise = true, returnByValue = true } = {}) {
+    const res = await this.send("Runtime.evaluate", {
+      expression,
+      awaitPromise,
+      returnByValue,
+      userGesture: true,
+    });
+    if (res.exceptionDetails) {
+      const detail =
+        res.exceptionDetails.exception?.description ||
+        res.exceptionDetails.text ||
+        "Runtime.evaluate exception";
+      throw new Error(`Browser JS exception: ${detail}`);
+    }
+    return returnByValue ? res.result?.value : res.result;
+  }
+
+  async waitFor(expression, { timeoutMs = 10000, intervalMs = 60, label = expression } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    let lastVal = null;
+    while (Date.now() < deadline) {
+      lastVal = await this.evalJs(expression);
+      if (lastVal) return lastVal;
+      await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    throw new Error(`Timed out waiting for condition: ${label} (last=${JSON.stringify(lastVal)})`);
+  }
+
+  async dispatchKey({ key, code, keyCode, modifiers = 0 }) {
+    await this.send("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      key,
+      code,
+      windowsVirtualKeyCode: keyCode,
+      nativeVirtualKeyCode: keyCode,
+      modifiers,
+    });
+    await this.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key,
+      code,
+      windowsVirtualKeyCode: keyCode,
+      nativeVirtualKeyCode: keyCode,
+      modifiers,
+    });
+  }
+
+  close() {
+    for (const [, entry] of this._pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error("CDP closed"));
+    }
+    this._pending.clear();
+    if (this._ws) {
+      try {
+        this._ws.close();
+      } catch {
+        // ignore
+      }
+      this._ws = null;
+    }
+  }
+}
+
+function isExpectedXssProbeNoise(text) {
+  return text.includes("nonexistent-xss-probe.png");
+}
+
+function isCspMessage(text) {
+  return /content security policy|refused to (load|execute|connect|evaluate|compile)/i.test(text);
+}
+
+function sortedCopy(arr) {
+  return Array.isArray(arr) ? arr.slice().map(String).sort() : [];
+}
+
+async function runSuite() {
+  const startedAt = Date.now();
+  const chromePath = findChrome();
+  if (!chromePath) {
+    throw new Error(
+      "Headless Chrome/Chromium binary not found. Checked CHROME_BIN, /usr/bin/google-chrome, google-chrome-stable, chromium, chromium-browser.",
+    );
+  }
+  const serverBin = findKnowgraphBin();
+  if (!serverBin) {
+    throw new Error(
+      "knowgraph-rs binary not found in KNOWGRAPH_BIN, rust/target/release/knowgraph-rs, or rust/target/debug/knowgraph-rs. Build it before running tests/e2e/run.mjs.",
+    );
+  }
+
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tmpProfile = fs.mkdtempSync(path.join(os.tmpdir(), "knowgraph-e2e-chrome-"));
+  let serverProc = null;
+  let chromeProc = null;
+  let cdp = null;
+  let serverLogs = "";
+
+  const runtimeExceptions = [];
+  const cspViolations = [];
+  const consoleErrors = [];
+  const results = [];
+
+  try {
+    // 1. Start knowgraph-rs serve read-only against tests/fixtures/sample_kg
+    serverProc = spawn(
+      serverBin,
+      [
+        "serve",
+        "--root",
+        FIXTURE_DIR,
+        "--static-dir",
+        WEB_DIR,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+      ],
+      {
+        cwd: REPO_ROOT,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          KNOWGRAPH_ROOT: FIXTURE_DIR,
+          KNOWGRAPH_STATIC_DIR: WEB_DIR,
+          KNOWGRAPH_HOST: "127.0.0.1",
+          KNOWGRAPH_PORT: String(port),
+          KNOWGRAPH_WATCH: "false",
+        },
+      },
+    );
+    serverProc.stdout.on("data", (d) => {
+      serverLogs += d.toString("utf8");
+    });
+    serverProc.stderr.on("data", (d) => {
+      serverLogs += d.toString("utf8");
+    });
+
+    await waitForHttpOk(`${baseUrl}/readyz`, 20000, () => serverLogs);
+
+    // 2. Launch headless Chrome with SwiftShader WebGL enabled
+    const launched = await launchChrome(chromePath, tmpProfile);
+    chromeProc = launched.proc;
+    cdp = new CdpClient(launched.wsUrl);
+    await cdp.connect();
+
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Log.enable");
+
+    cdp.on("Runtime.exceptionThrown", (params) => {
+      const desc =
+        params?.exceptionDetails?.exception?.description ||
+        params?.exceptionDetails?.text ||
+        "unknown exception";
+      runtimeExceptions.push(desc);
+    });
+    cdp.on("Runtime.consoleAPICalled", (params) => {
+      const txt = (params.args || []).map((a) => a.value ?? a.description ?? "").join(" ");
+      if (isExpectedXssProbeNoise(txt)) return;
+      if (isCspMessage(txt)) {
+        cspViolations.push(txt);
+      } else if (params.type === "error") {
+        consoleErrors.push(txt);
+      }
+    });
+    cdp.on("Log.entryAdded", (params) => {
+      const entry = params?.entry || {};
+      const txt = `${entry.text || ""} ${entry.url || ""}`;
+      if (isExpectedXssProbeNoise(txt)) return;
+      if (entry.source === "security" || isCspMessage(txt)) {
+        cspViolations.push(txt);
+      } else if (entry.level === "error") {
+        consoleErrors.push(txt);
+      }
+    });
+
+    // Navigate and wait for bootstrap
+    await cdp.send("Page.navigate", { url: `${baseUrl}/` });
+    await cdp.waitFor(
+      `document.querySelectorAll('#graph-selector option').length >= 2 && document.getElementById('cache-telemetry')?.textContent?.includes('Cache:')`,
+      { timeoutMs: 15000, label: "app bootstrap complete" },
+    );
+
+    const runTest = async (name, fn) => {
+      const t0 = Date.now();
+      const exBefore = runtimeExceptions.length;
+      const cspBefore = cspViolations.length;
+      const errBefore = consoleErrors.length;
+      try {
+        const outcome = await fn();
+        if (outcome && outcome.skip) {
+          results.push({ name, status: "SKIP", ms: Date.now() - t0, note: outcome.reason });
+          console.log(`[SKIP] ${name}: ${outcome.reason}`);
+          return;
+        }
+        assert.equal(
+          runtimeExceptions.length,
+          exBefore,
+          `Unexpected Runtime.exceptionThrown: ${runtimeExceptions.slice(exBefore).join(" | ")}`,
+        );
+        assert.equal(
+          cspViolations.length,
+          cspBefore,
+          `Unexpected CSP violation: ${cspViolations.slice(cspBefore).join(" | ")}`,
+        );
+        assert.equal(
+          consoleErrors.length,
+          errBefore,
+          `Unexpected console error: ${consoleErrors.slice(errBefore).join(" | ")}`,
+        );
+        results.push({ name, status: "PASS", ms: Date.now() - t0 });
+        console.log(`[PASS] ${name} (${Date.now() - t0} ms)`);
+      } catch (err) {
+        results.push({ name, status: "FAIL", ms: Date.now() - t0, error: err.message });
+        console.error(`[FAIL] ${name} (${Date.now() - t0} ms): ${err.message}`);
+      }
+    };
+
+    // Test 1: safe_dom.js XSS vectors under real server CSP
+    await runTest("1. safe_dom.js XSS vectors", async () => {
+      const report = await cdp.evalJs(`(async () => {
+        const { el } = await import("/static/js/safe_dom.js");
+        window.__xssTriggered = 0;
+        window.__safeClick = 0;
+        const box = document.createElement("div");
+        box.id = "e2e-xss-box";
+        const imgJs = el("img", { id: "xss-img-js", src: "javascript:window.__xssTriggered++", onerror: "window.__xssTriggered++" });
+        const imgErr = el("img", { id: "xss-img-err", src: "/nonexistent-xss-probe.png", ONERROR: "window.__xssTriggered++" });
+        const btn = el("button", { id: "xss-btn", onclick: "window.__xssTriggered++" }, "Click");
+        const link = el("a", { id: "xss-link", href: "javascript:window.__xssTriggered++" }, "Link");
+        const frame = el("iframe", { id: "xss-frame", srcdoc: "<script>parent.__xssTriggered++<\\/script>" });
+        const formBtn = el("button", { id: "xss-formbtn", formaction: "javascript:window.__xssTriggered++" }, "Submit");
+        const textDiv = el("div", { id: "xss-text" }, "<img src=x onerror='window.__xssTriggered++'>");
+        const safeBtn = el("button", { id: "xss-safe-btn", onClick: () => { window.__safeClick += 1; }, href: "https://example.com" }, "Safe");
+        box.append(imgJs, imgErr, btn, link, frame, formBtn, textDiv, safeBtn);
+        document.body.appendChild(box);
+        btn.click();
+        link.click();
+        formBtn.click();
+        safeBtn.click();
+        await new Promise((r) => setTimeout(r, 150));
+        const res = {
+          xssTriggered: window.__xssTriggered,
+          safeClick: window.__safeClick,
+          imgJsHasSrc: imgJs.hasAttribute("src"),
+          imgJsHasOnError: imgJs.hasAttribute("onerror"),
+          imgErrHasOnError: imgErr.hasAttribute("onerror"),
+          btnHasOnClick: btn.hasAttribute("onclick"),
+          linkHasHref: link.hasAttribute("href"),
+          frameHasSrcdoc: frame.hasAttribute("srcdoc"),
+          formBtnHasFormAction: formBtn.hasAttribute("formaction"),
+          textHasImgChild: Boolean(textDiv.querySelector("img")),
+          textContent: textDiv.textContent,
+        };
+        box.remove();
+        delete window.__xssTriggered;
+        delete window.__safeClick;
+        return res;
+      })()`);
+      assert.equal(report.xssTriggered, 0, "XSS handler executed!");
+      assert.equal(report.safeClick, 1, "Legitimate onClick function listener failed");
+      assert.equal(report.imgJsHasSrc, false, "javascript: img src was not stripped");
+      assert.equal(report.imgJsHasOnError, false, "string onerror was not stripped");
+      assert.equal(report.imgErrHasOnError, false, "uppercase ONERROR was not stripped");
+      assert.equal(report.btnHasOnClick, false, "string onclick was not stripped");
+      assert.equal(report.linkHasHref, false, "javascript: href was not stripped");
+      assert.equal(report.frameHasSrcdoc, false, "srcdoc attribute was not stripped");
+      assert.equal(report.formBtnHasFormAction, false, "javascript: formaction was not stripped");
+      assert.equal(report.textHasImgChild, false, "string child was parsed as HTML element");
+      assert.ok(report.textContent.includes("<img"), "text child should preserve literal escaped text");
+    });
+
+    // Test 2: <dialog id="search-modal"> & ARIA tablist keyboard navigation
+    await runTest("2. search-modal <dialog> & ARIA tablist keyboard nav", async () => {
+      await cdp.dispatchKey({ key: "k", code: "KeyK", keyCode: 75, modifiers: 2 });
+      await cdp.waitFor(`document.getElementById('search-modal')?.open === true`, {
+        timeoutMs: 5000,
+        label: "search modal opened via Ctrl+K",
+      });
+      await cdp.evalJs(`(() => {
+        const inp = document.getElementById("global-search-input");
+        inp.value = "hurdle";
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      await cdp.waitFor(
+        `document.querySelectorAll('#search-results .search-hit').length > 0 && document.getElementById('search-results').textContent.toLowerCase().includes('hurdle')`,
+        { timeoutMs: 5000, label: "live BM25 hits rendered" },
+      );
+
+      await cdp.dispatchKey({ key: "Escape", code: "Escape", keyCode: 27 });
+      await cdp.waitFor(`document.getElementById('search-modal')?.open === false`, {
+        timeoutMs: 5000,
+        label: "search modal closed via Escape",
+      });
+
+      const tabOrder = await cdp.evalJs(`(() => {
+        const tabs = Array.from(document.querySelectorAll('#main-nav [role="tab"]:not(:disabled)'));
+        tabs[0].focus();
+        return tabs.map((t) => t.dataset.view);
+      })()`);
+      assert.ok(tabOrder.length >= 4, `Expected >= 4 enabled tabs, got ${tabOrder.length}`);
+
+      await cdp.dispatchKey({ key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+      assert.equal(await cdp.evalJs(`document.activeElement?.dataset?.view`), tabOrder[1]);
+
+      await cdp.dispatchKey({ key: "End", code: "End", keyCode: 35 });
+      assert.equal(
+        await cdp.evalJs(`document.activeElement?.dataset?.view`),
+        tabOrder[tabOrder.length - 1],
+      );
+
+      await cdp.dispatchKey({ key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 });
+      assert.equal(
+        await cdp.evalJs(`document.activeElement?.dataset?.view`),
+        tabOrder[tabOrder.length - 2],
+      );
+
+      await cdp.dispatchKey({ key: "Home", code: "Home", keyCode: 36 });
+      assert.equal(await cdp.evalJs(`document.activeElement?.dataset?.view`), tabOrder[0]);
+    });
+
+    // Test 3: Delta Studio visual canvas diff preview round-trip (Cytoscape + WebGL)
+    await runTest("3. Delta Studio visual canvas diff preview round-trip", async () => {
+      const skelRes = await fetch(`${baseUrl}/api/v1/graphs/alpha_pipeline/skeleton?mode=folded&layout=force`);
+      assert.equal(skelRes.status, 200, "Failed to fetch alpha_pipeline skeleton");
+      const skel = await skelRes.json();
+      assert.ok(Array.isArray(skel.nodes) && skel.nodes.length > 0, "Expected nodes in alpha_pipeline");
+      const targetNodeId = skel.nodes[0].id;
+
+      await cdp.evalJs(`document.querySelector('#main-nav button[data-view="delta-studio"]').click()`);
+      await cdp.waitFor(`Boolean(document.getElementById('ds-target-graph') && document.querySelector('.ds-op-json'))`, {
+        timeoutMs: 5000,
+        label: "Delta Studio rendered",
+      });
+
+      const opJson = JSON.stringify(
+        {
+          op: "update_node",
+          target_id: targetNodeId,
+          reason: "E2E visual diff preview",
+          source: "user:e2e",
+          data: { properties: { e2e_preview: true } },
+        },
+        null,
+        2,
+      );
+      await cdp.evalJs(`(() => {
+        const sel = document.getElementById("ds-target-graph");
+        sel.value = "alpha_pipeline";
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+        const ta = document.querySelector(".ds-op-json");
+        ta.value = ${JSON.stringify(opJson)};
+        document.getElementById("ds-validate-btn").click();
+      })()`);
+
+      await cdp.waitFor(
+        `document.getElementById('ds-output')?.textContent?.includes('VALID') && Boolean(document.getElementById('ds-preview-canvas-btn'))`,
+        { timeoutMs: 8000, label: "Delta Studio validate succeeded with preview button" },
+      );
+
+      await cdp.evalJs(`document.getElementById('ds-preview-canvas-btn').click()`);
+      await cdp.waitFor(
+        `document.querySelector('#main-nav button[data-view="graph"]')?.classList.contains('active') && Boolean(document.querySelector('#cy canvas'))`,
+        { timeoutMs: 8000, label: "Switched to subgraph view for preview" },
+      );
+
+      const hasClass = await cdp.evalJs(`(async () => {
+        const { getCy } = await import("/static/js/canvas.js");
+        const cy = getCy();
+        return Boolean(cy && cy.getElementById(${JSON.stringify(targetNodeId)}).hasClass("delta-preview-updated"));
+      })()`);
+      assert.equal(hasClass, true, `Expected node ${targetNodeId} to carry .delta-preview-updated in Cytoscape`);
+
+      // Switch to WebGL and verify preview renders cleanly without errors
+      await cdp.evalJs(`document.querySelector('#renderer-toggle button[data-renderer="webgl"]').click()`);
+      await cdp.waitFor(
+        `document.getElementById('renderer-status')?.textContent?.includes('WebGL') && Boolean(document.querySelector('#cy canvas.webgl-label-overlay'))`,
+        { timeoutMs: 8000, label: "Delta preview switched to WebGL" },
+      );
+      await cdp.evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    });
+
+    // Test 4: WebGL renderer toggle, 2D label overlay, & Canvas2D fallback
+    await runTest("4. WebGL renderer toggle, 2D label overlay & fallback", async () => {
+      await cdp.evalJs(`document.querySelector('#renderer-toggle button[data-renderer="webgl"]').click()`);
+      await cdp.waitFor(
+        `document.getElementById('renderer-status')?.textContent?.includes('Active: WebGL')`,
+        { timeoutMs: 8000, label: "WebGL renderer active" },
+      );
+
+      const webglState = await cdp.evalJs(`(() => {
+        const canvases = Array.from(document.querySelectorAll("#cy canvas"));
+        const overlay = document.querySelector("#cy canvas.webgl-label-overlay");
+        const status = document.getElementById("renderer-status")?.textContent || "";
+        return {
+          status,
+          canvasCount: canvases.length,
+          hasOverlay: Boolean(overlay),
+          dims: canvases.map((c) => ({
+            cls: c.className || "webgl",
+            w: c.width,
+            h: c.height,
+            cw: c.clientWidth,
+            ch: c.clientHeight,
+          })),
+        };
+      })()`);
+      assert.ok(webglState.status.includes("WebGL"), `Unexpected status: ${webglState.status}`);
+      assert.equal(webglState.hasOverlay, true, "Missing .webgl-label-overlay canvas");
+      assert.ok(webglState.canvasCount >= 2, `Expected >= 2 canvases in #cy, got ${webglState.canvasCount}`);
+      for (const d of webglState.dims) {
+        assert.ok(d.w > 0 && d.h > 0 && d.cw > 0 && d.ch > 0, `Canvas has zero dimension: ${JSON.stringify(d)}`);
+      }
+
+      // Exercise hover & click events on WebGL canvas
+      await cdp.evalJs(`(() => {
+        const glCanvas = document.querySelector("#cy canvas:not(.webgl-label-overlay)");
+        const r = glCanvas.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        glCanvas.dispatchEvent(new MouseEvent("mousemove", { clientX: cx, clientY: cy, bubbles: true }));
+        glCanvas.dispatchEvent(new MouseEvent("mousedown", { clientX: cx, clientY: cy, button: 0, bubbles: true }));
+        glCanvas.dispatchEvent(new MouseEvent("mouseup", { clientX: cx, clientY: cy, button: 0, bubbles: true }));
+        glCanvas.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: cy, button: 0, bubbles: true }));
+      })()`);
+
+      // Force getContext("webgl*") -> null and assert graceful fallback to Canvas2D
+      const fallbackResult = await cdp.evalJs(`(async () => {
+        const origGetContext = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+          if (type === "webgl2" || type === "webgl" || type === "experimental-webgl") {
+            return null;
+          }
+          return origGetContext.call(this, type, ...args);
+        };
+        try {
+          document.querySelector('#renderer-toggle button[data-renderer="canvas2d"]').click();
+          document.querySelector('#renderer-toggle button[data-renderer="webgl"]').click();
+          await new Promise((r) => setTimeout(r, 150));
+          const { getCy, getActiveRendererType } = await import("/static/js/canvas.js");
+          return {
+            status: document.getElementById("renderer-status")?.textContent || "",
+            active: getActiveRendererType(),
+            hasCy: Boolean(getCy()),
+            hasOverlay: Boolean(document.querySelector("#cy canvas.webgl-label-overlay")),
+          };
+        } finally {
+          HTMLCanvasElement.prototype.getContext = origGetContext;
+          document.querySelector('#renderer-toggle button[data-renderer="auto"]').click();
+        }
+      })()`);
+      assert.equal(fallbackResult.active, "canvas2d", `Expected canvas2d fallback, got ${fallbackResult.active}`);
+      assert.ok(fallbackResult.status.includes("Canvas2D"), `Unexpected fallback status: ${fallbackResult.status}`);
+      assert.equal(fallbackResult.hasCy, true, "Expected Cytoscape fallback instance");
+      assert.equal(fallbackResult.hasOverlay, false, "Overlay canvas should be removed on fallback");
+    });
+
+    // Test 5: Virtualized Table Explorer (1,500 synthetic rows)
+    await runTest("5. Virtualized Table Explorer (1,500 rows)", async () => {
+      const vt = await cdp.evalJs(`(async () => {
+        const { mountVirtualizedTable } = await import("/static/js/views.js");
+        const host = document.createElement("div");
+        host.id = "e2e-vtable-host";
+        host.className = "table-wrapper";
+        host.style.cssText = "height:480px; width:960px; overflow:auto; position:fixed; top:0; left:0; z-index:9999; max-height:480px;";
+        document.body.appendChild(host);
+
+        const items = Array.from({ length: 1500 }, (_, i) => ({
+          record_id: "concept:item_" + String(i).padStart(4, "0"),
+          record_type: "node",
+          node_type: "concept",
+          label: "Synthetic Item " + i,
+          status: "active",
+          confidence: 0.9,
+          delta_state: "base",
+          origin_file: "synthetic.jsonl",
+          origin_line: i + 1,
+        }));
+
+        const handle = mountVirtualizedTable(host, items, {
+          rowHeight: 34,
+          overscan: 6,
+          sortBy: "record_id",
+          sortDir: "asc",
+        });
+
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const table = host.querySelector("table");
+        const initialRowCount = table.getAttribute("aria-rowcount");
+        const initialTrCount = host.querySelectorAll("tbody tr").length;
+        const initialFirstData = host.querySelector("tbody tr.vtable-row")?.getAttribute("aria-rowindex");
+
+        host.scrollTop = 25000;
+        host.dispatchEvent(new Event("scroll"));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+        const scrolledTrCount = host.querySelectorAll("tbody tr").length;
+        const scrolledFirstData = host.querySelector("tbody tr.vtable-row")?.getAttribute("aria-rowindex");
+
+        // Check ArrowDown keyboard navigation
+        const firstRow = host.querySelector("tbody tr.vtable-row");
+        const firstIdx = Number(firstRow?.dataset?.idx);
+        firstRow?.focus();
+        firstRow?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+        const focusedIdxAfterDown = Number(document.activeElement?.dataset?.idx);
+
+        handle?.destroy();
+        host.remove();
+        return {
+          initialRowCount,
+          initialTrCount,
+          initialFirstData: Number(initialFirstData),
+          scrolledTrCount,
+          scrolledFirstData: Number(scrolledFirstData),
+          firstIdx,
+          focusedIdxAfterDown,
+        };
+      })()`);
+
+      assert.equal(vt.initialRowCount, "1501", `Expected aria-rowcount=1501, got ${vt.initialRowCount}`);
+      assert.ok(vt.initialTrCount > 0 && vt.initialTrCount <= 60, `Initial tr count out of bounds: ${vt.initialTrCount}`);
+      assert.equal(vt.initialFirstData, 2, `Expected initial first data aria-rowindex=2, got ${vt.initialFirstData}`);
+      assert.ok(vt.scrolledTrCount > 0 && vt.scrolledTrCount <= 60, `Scrolled tr count out of bounds: ${vt.scrolledTrCount}`);
+      assert.ok(
+        vt.scrolledFirstData > 500,
+        `Expected scrolled first data aria-rowindex > 500, got ${vt.scrolledFirstData}`,
+      );
+      assert.equal(vt.focusedIdxAfterDown, vt.firstIdx + 1, "ArrowDown should move focus to next row");
+    });
+
+    // Test 6: WASM Local Mode fold + audit parity in-browser
+    await runTest("6. WASM Local Mode fold + audit parity in-browser", async () => {
+      const wasmExists = fs.existsSync(WASM_PATH);
+      if (!wasmExists && !REQUIRE_WASM) {
+        return {
+          skip: true,
+          reason: "web/vendor/knowgraph_core_bg.wasm not found yet (pass --require-wasm to enforce)",
+        };
+      }
+      assert.ok(wasmExists, `WASM bundle missing at ${WASM_PATH} (--require-wasm specified)`);
+
+      const files = readFixtureFiles(FIXTURE_DIR);
+      const draft = {
+        target_graph: "alpha_pipeline",
+        actor: "user",
+        source_chat: "e2e:wasm-parity",
+        summary: "WASM parity validation check",
+        auto_canonicalize_symmetric: true,
+        ops: [
+          {
+            op: "update_node",
+            target_id: "method:hurdle_model",
+            reason: "Parity check",
+            source: "user:e2e",
+            data: { properties: { e2e_parity: "ok" } },
+          },
+        ],
+      };
+
+      const [srvMeta, srvAudit, srvReplay, srvDelta, srvArchive] = await Promise.all([
+        fetch(`${baseUrl}/api/v1/meta`).then((r) => r.json()),
+        fetch(`${baseUrl}/api/v1/audit?mode=folded`).then((r) => r.json()),
+        fetch(`${baseUrl}/api/v1/graphs/alpha_pipeline/replay?up_to_delta=1`).then((r) => r.json()),
+        fetch(`${baseUrl}/api/v1/delta-studio/validate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(draft),
+        }).then((r) => r.json()),
+        fetch(`${baseUrl}/api/v1/archive/alpha_pipeline__archived_20261226T120000Z.jsonl?diff_with_live=true`).then((r) => r.json()),
+      ]);
+
+      const local = await cdp.evalJs(`(async () => {
+        const mod = await import("/static/js/local_fs_adapter.js");
+        if (typeof mod.compileLocalFilesWithWasm !== "function") {
+          throw new Error("compileLocalFilesWithWasm is not exported from /static/js/local_fs_adapter.js");
+        }
+        const ws = await mod.compileLocalFilesWithWasm(${JSON.stringify(files)});
+        const meta = await ws.meta();
+        const audit = await ws.audit(null, "folded");
+        const replay = await ws.replay("alpha_pipeline", 1);
+        const delta = await ws.validateDeltaDraft(${JSON.stringify(draft)});
+        const archive = await ws.archiveFile("alpha_pipeline__archived_20261226T120000Z.jsonl", true);
+        return { meta, audit, replay, delta, archive };
+      })()`);
+
+      assert.deepEqual(
+        {
+          graph_count: local.meta?.kpis?.graph_count,
+          total_nodes: local.meta?.kpis?.total_nodes,
+          total_edges: local.meta?.kpis?.total_edges,
+          total_conflicts: local.meta?.kpis?.total_conflicts,
+        },
+        {
+          graph_count: srvMeta?.kpis?.graph_count,
+          total_nodes: srvMeta?.kpis?.total_nodes,
+          total_edges: srvMeta?.kpis?.total_edges,
+          total_conflicts: srvMeta?.kpis?.total_conflicts,
+        },
+        "meta KPI parity mismatch",
+      );
+
+      assert.deepEqual(
+        {
+          overall_status: local.audit?.overall_status,
+          fail_count: local.audit?.fail_count,
+          warn_count: local.audit?.warn_count,
+          info_count: local.audit?.info_count,
+          findings_len: (local.audit?.findings || []).length,
+        },
+        {
+          overall_status: srvAudit?.overall_status,
+          fail_count: srvAudit?.fail_count,
+          warn_count: srvAudit?.warn_count,
+          info_count: srvAudit?.info_count,
+          findings_len: (srvAudit?.findings || []).length,
+        },
+        "audit parity mismatch",
+      );
+
+      assert.deepEqual(
+        {
+          node_count: local.replay?.meta?.node_count,
+          edge_count: local.replay?.meta?.edge_count,
+          conflict_count: local.replay?.meta?.conflict_count,
+        },
+        {
+          node_count: srvReplay?.meta?.node_count,
+          edge_count: srvReplay?.meta?.edge_count,
+          conflict_count: srvReplay?.meta?.conflict_count,
+        },
+        "replay parity mismatch",
+      );
+
+      assert.deepEqual(
+        {
+          valid: local.delta?.valid,
+          errors_len: (local.delta?.errors || []).length,
+          before: local.delta?.dry_run?.before,
+          after: local.delta?.dry_run?.after,
+        },
+        {
+          valid: srvDelta?.valid,
+          errors_len: (srvDelta?.errors || []).length,
+          before: srvDelta?.dry_run?.before,
+          after: srvDelta?.dry_run?.after,
+        },
+        "validateDeltaDraft parity mismatch",
+      );
+
+      assert.deepEqual(
+        {
+          added_nodes: sortedCopy(local.archive?.diff?.added_nodes),
+          removed_nodes: sortedCopy(local.archive?.diff?.removed_nodes),
+          added_edges: sortedCopy(local.archive?.diff?.added_edges),
+          removed_edges: sortedCopy(local.archive?.diff?.removed_edges),
+        },
+        {
+          added_nodes: sortedCopy(srvArchive?.diff?.added_nodes),
+          removed_nodes: sortedCopy(srvArchive?.diff?.removed_nodes),
+          added_edges: sortedCopy(srvArchive?.diff?.added_edges),
+          removed_edges: sortedCopy(srvArchive?.diff?.removed_edges),
+        },
+        "archiveFile diff parity mismatch",
+      );
+    });
+
+    const passed = results.filter((r) => r.status === "PASS").length;
+    const skipped = results.filter((r) => r.status === "SKIP").length;
+    const failed = results.filter((r) => r.status === "FAIL").length;
+    const elapsed = ((Date.now() - startedAt) / 1000).toFixed(2);
+    console.log(`\nE2E Summary: ${passed} passed, ${skipped} skipped, ${failed} failed in ${elapsed}s`);
+
+    if (failed > 0) {
+      process.exitCode = 1;
+    }
+  } finally {
+    if (cdp) cdp.close();
+    if (chromeProc && !chromeProc.killed) {
+      chromeProc.kill("SIGTERM");
+      await new Promise((r) => setTimeout(r, 150));
+      if (!chromeProc.killed) chromeProc.kill("SIGKILL");
+    }
+    if (serverProc && !serverProc.killed) {
+      serverProc.kill("SIGTERM");
+      await new Promise((r) => setTimeout(r, 150));
+      if (!serverProc.killed) serverProc.kill("SIGKILL");
+    }
+    try {
+      fs.rmSync(tmpProfile, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup failures
+    }
+  }
+}
+
+runSuite().catch((err) => {
+  console.error("E2E harness error:", err);
+  process.exit(1);
+});
