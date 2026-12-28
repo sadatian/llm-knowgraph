@@ -322,8 +322,8 @@ impl AppConfig {
         // Standard fallback locations: Docker /app/static, repo root, or crate dir
         for candidate in [
             Path::new("/app/static"),
-            Path::new("src/knowgraph_app/static"),
-            Path::new("../../src/knowgraph_app/static"),
+            Path::new("web"),
+            Path::new("../../web"),
         ] {
             if candidate.is_dir() {
                 return Some(candidate.to_path_buf());

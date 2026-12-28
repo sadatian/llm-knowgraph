@@ -1,9 +1,9 @@
 # Vendored Frontend Dependencies
 
-All third-party browser libraries are vendored locally under `src/knowgraph_app/static/vendor/` to eliminate runtime CDN dependencies (`unpkg.com`), pin exact versions, and support strict Content Security Policy (CSP) rules.
+All third-party browser libraries are vendored locally under `web/vendor/` to eliminate runtime CDN dependencies (`unpkg.com`), pin exact versions, and support strict Content Security Policy (CSP) rules.
 
-- **Eagerly loaded** in `src/knowgraph_app/static/index.html`: `cytoscape.min.js`
-- **Lazy-loaded on demand** in `src/knowgraph_app/static/js/canvas.js` when the user clicks **Dynamic fCoSE** or **Dynamic Dagre**:
+- **Eagerly loaded** in `web/index.html`: `cytoscape.min.js`
+- **Lazy-loaded on demand** in `web/js/canvas.js` when the user clicks **Dynamic fCoSE** or **Dynamic Dagre**:
   - `fcose`: `layout-base.js` → `cose-base.js` → `cytoscape-fcose.js`
   - `dagre`: `dagre.min.js` → `cytoscape-dagre.js`
 

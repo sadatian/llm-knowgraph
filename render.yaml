@@ -7,7 +7,7 @@ services:
     name: knowgraph-app
     plan: free
     runtime: docker
-    dockerfilePath: ./Dockerfile.render
+    dockerfilePath: ./Dockerfile
     healthCheckPath: /healthz
     autoDeploy: true
     envVars:

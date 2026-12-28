@@ -1,5 +1,7 @@
 # `knowgraph-app` — High-Performance Implementation Plan (v2.0)
 
+> **Status Note (v4.0.0 / WS-4.1):** Phase 4.5 (GUI Google Drive OAuth Login, Directory Picker & Multi-User Isolation) is **[COMPLETED]**. Sections 5, 6, and 9.2 describe a "virtualized" Table Explorer; it was implemented as a **Paginated Table Explorer** (server-side paginated `/records` queries with facets and debounce). True virtualized scrolling is planned in `Task 4.5.2` of `docs/implementation-plan-v4.md`. References to Python modules, `static/`, and `.knowgraph_cache/` in this document are historical (Python removed in v4.0.0; the UI now lives in `web/`).
+
 **Target Repository / Drive Working Directory:** `knowgraph-app/`  
 **Target Data Store:** `knowledge-graphs/` (Schema `v1.1.1`, additive-only JSONL Labeled Property Graph)  
 **Mode:** Strictly **read-only** exploration, inspection, AOT-compiled caching, delta materialization, history viewing, and hygiene auditing. Zero writes or mutations to `knowledge-graphs/`.

@@ -2,7 +2,7 @@ services:
   knowgraph:
     build:
       context: .
-      dockerfile: Dockerfile.render
+      dockerfile: Dockerfile
     image: knowgraph-app:3.0.0
     container_name: knowgraph-app
     ports:

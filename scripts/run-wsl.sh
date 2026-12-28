@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Turnkey WSL2 / Linux launcher for knowgraph-app v3.0.0
+# Turnkey WSL2 / Linux launcher for knowgraph-rs (Rust, sole canonical runtime).
 # Usage:
 #   ./scripts/run-wsl.sh /mnt/g/My\ Drive/knowledge-graphs
 #   ./scripts/run-wsl.sh --root /mnt/g/My\ Drive/knowledge-graphs
@@ -43,27 +43,20 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-CMD_ARGS=(serve --backend "${BACKEND}" --root "${ROOT}" --cache-dir "${CACHE_DIR}" --host "${HOST}" --port "${PORT}")
+CMD_ARGS=(serve --backend "${BACKEND}" --root "${ROOT}" --host "${HOST}" --port "${PORT}")
 if [[ -n "${WATCH_FLAG}" && "${BACKEND}" == "local" ]]; then
   CMD_ARGS+=("${WATCH_FLAG}")
 fi
 if [[ -n "${GDRIVE_FOLDER_ID}" ]]; then
-  CMD_ARGS+=(--gdrive-folder-id "${GDRIVE_FOLDER_ID}")
+  export KNOWGRAPH_GDRIVE_FOLDER_ID="${GDRIVE_FOLDER_ID}"
 fi
+export KNOWGRAPH_CACHE_DIR="${CACHE_DIR}"
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   CMD_ARGS+=("${EXTRA_ARGS[@]}")
 fi
 
-if command -v uv >/dev/null 2>&1; then
-  if [[ "${BACKEND}" == "gdrive" ]]; then
-    uv sync --extra gdrive --quiet
-  else
-    uv sync --quiet
-  fi
-  echo "[knowgraph-app] Launching via uv at http://${HOST}:${PORT}"
-  exec uv run knowgraph "${CMD_ARGS[@]}"
-else
-  echo "[knowgraph-app] uv not found; falling back to python3 -m knowgraph_app.cli"
-  export PYTHONPATH="${APP_DIR}/src:${PYTHONPATH:-}"
-  exec python3 -m knowgraph_app.cli "${CMD_ARGS[@]}"
-fi
+export KNOWGRAPH_STATIC_DIR="${KNOWGRAPH_STATIC_DIR:-${APP_DIR}/web}"
+echo "[knowgraph-rs] Building (release) ..."
+cargo build --release --manifest-path rust/Cargo.toml -p knowgraph-rs --quiet
+echo "[knowgraph-rs] Launching at http://${HOST}:${PORT}"
+exec rust/target/release/knowgraph-rs "${CMD_ARGS[@]}"

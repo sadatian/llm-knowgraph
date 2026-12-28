@@ -2,14 +2,14 @@
 
 [![Release v3.0.0](https://img.shields.io/badge/release-v3.0.0-6366f1.svg)](#versioning--release-policy)
 [![Rust knowgraph-rs](https://img.shields.io/badge/Rust-knowgraph--rs-dea584.svg)](#3-rust-deployment-knowgraph-rs-canonical)
-[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab.svg)](https://www.python.org/downloads/)
+[![Rust](https://img.shields.io/badge/rust-1.80%2B-dea584.svg)](https://www.rust-lang.org/)
 [![Schema v1.2.0](https://img.shields.io/badge/schema-v1.2.0-0ea5e9.svg)](#expected-data-store-layout)
 [![Mode: Read-Only](https://img.shields.io/badge/mode-read--only-22c55e.svg)](#design-principles--non-goals)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](#license)
 
 A strictly **read-only**, high-performance Ahead-of-Time (AOT) explorer, hygiene auditor, MCP server, and **Delta Draft Studio** for schema `v1.2.0` (additive-compatible with `v1.1.1`) JSONL Labeled Property Graphs (`knowledge-graphs/`).
 
-> **Zero-Mutation Guarantee:** Neither the canonical Rust runtime (`knowgraph-rs`) nor the Python compatibility runtime (`knowgraph`) ever writes to or modifies your `knowledge-graphs/` store. `knowgraph-rs` compiles in memory (with optional `0700`/`0600` temp SQLite cold-store offloading via `--features sqlite-cold-store`), while Python writes only to a disposable, gitignored `.knowgraph_cache/` directory updated atomically via `os.replace`.
+> **Zero-Mutation Guarantee:** The canonical Rust runtime (`knowgraph-rs`) never writes to or modifies your `knowledge-graphs/` store. It compiles in memory (with optional `0700`/`0600` temp SQLite cold-store offloading via `--features sqlite-cold-store`); the browser Local Mode opens folders with `mode: "read"` only.
 
 ---
 
@@ -31,7 +31,7 @@ A strictly **read-only**, high-performance Ahead-of-Time (AOT) explorer, hygiene
 - [Web Explorer & Keyboard Shortcuts](#web-explorer--keyboard-shortcuts)
 - [Project Structure](#project-structure)
 - [Development, Testing & Benchmarks](#development-testing--benchmarks)
-- [Deployment](#deployment) (dev · Python · Rust)
+- [Deployment](#deployment) (dev · Rust · Docker / Cloud Run / Render)
 - [Versioning & Release Policy](#versioning--release-policy)
 - [Design Principles & Non-Goals](#design-principles--non-goals)
 - [License](#license)
@@ -41,12 +41,12 @@ A strictly **read-only**, high-performance Ahead-of-Time (AOT) explorer, hygiene
 ## Key Features
 
 ### AOT Incremental Compiler, Multi-Backend Storage & Caching
-- **Canonical Rust Runtime (`knowgraph-rs` + `knowgraph-core`):** Single-binary Axum HTTP/MCP/CLI server (`~6.3 MB` pico release binary, `~9 MB` RSS, `< 20 ms` cold start) with 100% API parity against the deprecated Python FastAPI compatibility runtime.
+- **Canonical Rust Runtime (`knowgraph-rs` + `knowgraph-core`):** Single-binary Axum HTTP/MCP/CLI server (`~6.3 MB` pico release binary, `~9 MB` RSS, `< 20 ms` cold start). It is the sole supported runtime as of `v4.0.0`.
 - **Three Read-Only Storage Backends:** Explore `knowledge-graphs/` from **LocalFS** (`--backend local`), **Google Drive API** (`--backend gdrive`, `drive.readonly` + multi-tenant browser PKCE OAuth with optional Upstash Redis encrypted multi-replica sessions), or **GitHub REST API** (`--backend github`).
 - **Hierarchical Fingerprinting (`RULE_TRUTH`):** Scans `(relpath, size_bytes, mtime_ns | md5Checksum | git blob sha, mimeType)` across `schema.json`, `index.json`, `graphs/*.jsonl`, `deltas/*.jsonl`, and `archive/*` without trusting `index.json` timestamps alone.
-- **Pre-Computed Server-Side Layouts & Top-K Truncation:** Generates deterministic `(x, y)` coordinates for `force` (Barnes-Hut in Rust; `igraph`/SciPy in Python), `hierarchical`, and `concentric` layouts plus bounded `?max_nodes=` / `?rank=` viewport truncation so Cytoscape.js paints immediately with `layout: preset`.
-- **Zero-Re-Serialization Serving:** Emits compact per-layout slim topology skeletons (`~75–85%` smaller than raw JSONL) with `.gz` (GZip) AOT pre-compression (plus dynamic Brotli negotiated by `tower-http` in `knowgraph-rs`, and `.br`/`.gz` AOT in Python), served directly with RFC-compliant `ETag` / `304 Not Modified` caching.
-- **Embedded WAL + 32 MiB mmap SQLite & FTS5:** Provides `< 1 ms` O(1) lazy record hydration (`properties`, `metrics`, `quantifiers`, `source`, `_lineage`) and `< 1 ms` cross-graph full-text search (optional `--features sqlite-cold-store` in `knowgraph-rs`; default `.knowgraph_cache/store.sqlite` in Python).
+- **Pre-Computed Server-Side Layouts & Top-K Truncation:** Generates deterministic `(x, y)` coordinates for `force` (native Barnes-Hut), `hierarchical`, and `concentric` layouts plus bounded `?max_nodes=` / `?rank=` viewport truncation so Cytoscape.js paints immediately with `layout: preset`.
+- **Zero-Re-Serialization Serving:** Emits compact per-layout slim topology skeletons (`~75–85%` smaller than raw JSONL) with `.gz` (GZip) AOT pre-compression (plus dynamic Brotli negotiated by `tower-http` in `knowgraph-rs`), served directly with RFC-compliant `ETag` / `304 Not Modified` caching.
+- **Embedded WAL + 32 MiB mmap SQLite & FTS5:** Provides `< 1 ms` O(1) lazy record hydration (`properties`, `metrics`, `quantifiers`, `source`, `_lineage`) and `< 1 ms` cross-graph full-text search (optional `--features sqlite-cold-store` in `knowgraph-rs`).
 
 ### Full `knowledge-graphs/` Exploration
 - **Three-Tier Graph Navigation:**
@@ -78,21 +78,9 @@ flowchart LR
     API --> UI["Vendored Cytoscape.js SPA<br/>Preset Layout · Strict CSP · 150ms Hover Prefetch"]
 ```
 
-### Compiled Cache Layout (Python `.knowgraph_cache/`)
+### Compiled Store
 
-```text
-.knowgraph_cache/
-├── manifest.json                         # Compiler version (3.0.0), schema/index/archive & per-slug hashes
-├── meta_graph.json(.gz/.br)              # Level 0 Meta-Graph (hubs, xrefs, drift flags, preset coords)
-├── overview_supergraph.slim.json(.gz/.br)# Multi-graph clustered "Big Image" skeleton
-├── schema_compiled.json(.gz/.br)         # Parsed schema.json + dynamic Cytoscape style legend
-├── projections/
-│   ├── <slug>__folded.slim.json(.gz/.br)               # Folded live skeleton (force layout)
-│   ├── <slug>__folded__hierarchical.slim.json(.gz/.br) # Folded live skeleton (hierarchical)
-│   ├── <slug>__folded__concentric.slim.json(.gz/.br)   # Folded live skeleton (concentric)
-│   └── <slug>__canonical[__<layout>].slim.json(.gz/.br)# Canonical base skeletons
-└── store.sqlite                          # WAL + 32 MiB mmap SQLite (records, deltas, audits, archive_index, search_fts)
-```
+`knowgraph-rs` compiles `knowledge-graphs/` into an immutable in-memory store (pre-serialized slim skeletons, `.gz` artifacts, ETags) swapped atomically via `ArcSwap`. Nothing is persisted next to your data; the optional `--features sqlite-cold-store` offloads large record payloads to a private temp SQLite file.
 
 ---
 
@@ -123,8 +111,8 @@ The canonical LLM source data generator specification (`knowledge-graph-drive` v
 ### Prerequisites
 
 - **Rust 1.80+ / Cargo** (canonical `knowgraph-rs` runtime, MCP server, and CI audit gate)
-- **Python 3.12+** and **[`uv`](https://docs.astral.sh/uv/)** (Python CLI, test suite, and parity checks)
-- *(Optional)* Docker with BuildKit for containerized deployment (`Dockerfile.render` / `docker-compose.yml`)
+- **Node.js 20+** *(optional, only for `node --check web/js/*.js` and `scripts/frontend-smoke.mjs`)*
+- *(Optional)* Docker with BuildKit for containerized deployment (`Dockerfile` / `docker-compose.yml`)
 - *(Optional)* Google Cloud OAuth2 credentials for `--backend gdrive`, or a read-only GitHub PAT for private `--backend github` repos
 
 ### Local Installation (Linux / macOS / WSL2)
@@ -133,14 +121,10 @@ The canonical LLM source data generator specification (`knowledge-graph-drive` v
 git clone https://github.com/sadatian/llm-knowgraph.git
 cd llm-knowgraph
 
-# Option A: Canonical Rust runtime (knowgraph-rs)
+# Build and run the Rust runtime (knowgraph-rs)
 (cd rust && cargo build -p knowgraph-rs --release)
-KNOWGRAPH_STATIC_DIR=./src/knowgraph_app/static \
+KNOWGRAPH_STATIC_DIR=./web \
   ./rust/target/release/knowgraph-rs serve --root ./tests/fixtures/sample_kg --watch
-
-# Option B: Python compatibility runtime (uv)
-uv sync --extra dev --extra gdrive
-uv run knowgraph serve --root ./tests/fixtures/sample_kg --watch
 
 # Or use the turnkey WSL2 / Linux launcher against a local folder (e.g., Google Drive for Desktop):
 ./scripts/run-wsl.sh --root "/mnt/g/My Drive/knowledge-graphs"
@@ -165,7 +149,7 @@ Alternatively, double-click `scripts\run-windows.bat` to launch immediately with
 
 ### Docker & Docker Compose
 
-`docker-compose.yml` builds the canonical distroless Rust image (`Dockerfile.render`, tagged `knowgraph-app:3.0.0`):
+`docker-compose.yml` builds the canonical distroless Rust image (`Dockerfile`, tagged `knowgraph-app:3.0.0`):
 
 ```bash
 # Local folder mounted strictly read-only (:ro)
@@ -186,39 +170,16 @@ The Google Drive backend uses minimal metadata-only `files.list` calls to finger
 
 1. Open [Google Cloud Console](https://console.cloud.google.com/) -> **APIs & Services** -> enable **Google Drive API**.
 2. Go to **Credentials** -> **Create Credentials** -> **OAuth client ID** -> **Desktop app**.
-3. Download the JSON file and save it as `credentials.json` in the repository root (gitignored).
-4. Run the one-time interactive authentication and verification helper:
-   ```bash
-   uv run knowgraph gdrive-auth --gdrive-folder-id "<YOUR_GDRIVE_FOLDER_ID>"
-   # Or run the standalone helper script:
-   uv run python scripts/gdrive-auth-setup.py --folder-id "<YOUR_GDRIVE_FOLDER_ID>"
-   ```
-   This saves `token.json` scoped strictly to `drive.readonly`.
+3. Copy the OAuth client ID/secret into `KNOWGRAPH_GDRIVE_CLIENT_ID`, `KNOWGRAPH_GDRIVE_CLIENT_SECRET`, and `KNOWGRAPH_GDRIVE_REDIRECT_URI` (multi-tenant web sign-in via `/api/v1/auth/gdrive/*`, `KNOWGRAPH_REQUIRE_AUTH=true`), or supply a single-tenant `KNOWGRAPH_GDRIVE_TOKEN_JSON` + `KNOWGRAPH_GDRIVE_FOLDER_ID` for headless deployments.
+4. Start the server with `--backend gdrive` (e.g. `./scripts/run-wsl.sh --backend gdrive --gdrive-folder-id "<YOUR_GDRIVE_FOLDER_ID>"`). Only the `drive.readonly` scope is ever requested.
 
 ---
 
 ## CLI Reference
 
-All `build`, `serve`, and `audit` commands accept shared storage/compiler flags (`--root`, `--cache-dir`, `--backend`, `--gdrive-folder-id`, `--gdrive-folder-name`, `--credentials`, `--token`, `--layout-engine {auto,igraph,scipy}`, `--parallel-workers`) and inherit `KNOWGRAPH_*` environment variables for omitted flags.
+`knowgraph-rs` subcommands inherit `KNOWGRAPH_*` environment variables for omitted flags (see [Configuration](#configuration-environment-variables)).
 
-```bash
-# Compile or incrementally update .knowgraph_cache/ (prints JSON telemetry)
-knowgraph build --root ./knowledge-graphs [--force]
-
-# Start the FastAPI server and web explorer UI
-knowgraph serve --root ./knowledge-graphs --watch --host 127.0.0.1 --port 8420
-
-# Run Section 7 hygiene audit (--strict exits 1 if any fail-severity finding exists)
-knowgraph audit --root ./knowledge-graphs [--slug <slug>] [--mode folded|canonical] [--json] [--strict]
-
-# Validate a local delta .jsonl file against schema v1.2.0
-knowgraph validate-delta ./path/to/delta.jsonl
-
-# Authenticate and verify read-only Google Drive access
-knowgraph gdrive-auth --gdrive-folder-id "<YOUR_GDRIVE_FOLDER_ID>"
-```
-
-The canonical Rust runtime (`knowgraph-rs`) supports the same core subcommands, Phase 8 flags, and Phase 9 MCP / CI audit workflows:
+Core subcommands, including MCP and CI audit workflows:
 
 ```bash
 knowgraph-rs build --root ./knowledge-graphs [--force]
@@ -353,8 +314,8 @@ jobs:
 | Variable | Default | Description |
 |---|---|---|
 | `KNOWGRAPH_ROOT` | `./knowledge-graphs` | Path to local `knowledge-graphs/` directory |
-| `KNOWGRAPH_CACHE_DIR` | `.knowgraph_cache` | Directory for compiled AOT cache and `store.sqlite` (Python runtime only) |
-| `KNOWGRAPH_STATIC_DIR` | *(auto)* | Static UI directory override (Rust runtime; fallbacks: `/app/static`, `src/knowgraph_app/static`) |
+| `KNOWGRAPH_CACHE_DIR` | `.knowgraph_cache` | Directory for compiled AOT cache artifacts |
+| `KNOWGRAPH_STATIC_DIR` | *(auto)* | Static UI directory override (Rust runtime; fallbacks: `/app/static`, `web`) |
 | `KNOWGRAPH_BACKEND` | `local` | Storage backend: `local`, `gdrive`, or `github` |
 | `KNOWGRAPH_ENV` | *(unset)* | Set to `production` / `prod` / `cloud` to enable headless mode and path redaction |
 | `KNOWGRAPH_HEADLESS` | *(auto)* | Disable interactive local flows (`true` in prod, `K_SERVICE`, or when `PORT` is set) |
@@ -364,11 +325,11 @@ jobs:
 | `KNOWGRAPH_LOG_LEVEL` | `info` | Server log level |
 | `KNOWGRAPH_LOG_FORMAT` | *(auto)* | Log output format: `json` (auto-selected when headless/production) or `pretty` (default locally) |
 | `KNOWGRAPH_LAZY_BUILD` | `false` | Bind port immediately and compile AOT cache in the background (`/readyz` → `200`) |
-| `KNOWGRAPH_PRECOMPRESS_GZIP` | `true` | Emit `.gz` AOT precompressed cache artifacts (`knowgraph-rs` also negotiates dynamic Brotli via `tower-http`; Python emits `.gz`/`.br`) |
+| `KNOWGRAPH_PRECOMPRESS_GZIP` | `true` | Emit `.gz` AOT precompressed cache artifacts (`knowgraph-rs` also negotiates dynamic Brotli via `tower-http`) |
 | `KNOWGRAPH_WATCH` | `false` | Enable background incremental recompilation on file change (`local` backend) |
 | `KNOWGRAPH_WATCH_INTERVAL_MS` | `500` | Debounce interval (ms) for filesystem watcher |
-| `KNOWGRAPH_LAYOUT_ENGINE` | `auto` | Server-side layout engine: `auto`, `igraph`, or `scipy` (Python runtime) |
-| `KNOWGRAPH_PARALLEL_WORKERS` | `0` | Worker count for parallel dirty-slug rebuilds (`0` = auto; Python runtime) |
+| `KNOWGRAPH_LAYOUT_ENGINE` | `auto` | Server-side layout engine selector (Rust uses native Barnes-Hut) |
+| `KNOWGRAPH_PARALLEL_WORKERS` | `0` | Worker count for parallel dirty-slug rebuilds (`0` = auto) |
 | `KNOWGRAPH_COLD_STORE_THRESHOLD` | `50000` | Record count threshold above which `--features sqlite-cold-store` offloads cold JSON payloads to SQLite |
 | `KNOWGRAPH_GDRIVE_FOLDER_ID` | *(unset)* | Google Drive folder ID for `knowledge-graphs/` |
 | `KNOWGRAPH_GDRIVE_FOLDER_NAME` | `knowledge-graphs` | Folder name fallback if folder ID is omitted |
@@ -422,8 +383,8 @@ Both runtimes expose health/observability probes (`/healthz`, `/readyz`, `/metri
 | `GET /api/v1/meta` | — | Level 0 Meta-Graph (hubs, badges, `xref` edges, index drift, KPIs) |
 | `GET /api/v1/overview` | `max_nodes`, `rank` | Pre-compiled multi-graph "Big Image" supergraph with clustered preset coords (optional top-K truncation) |
 | `GET /api/v1/graphs/{slug}/skeleton` | `mode`, `layout`, `max_nodes`, `rank` | Slim topology skeleton + preset `(x, y)` for `force` / `hierarchical` / `concentric` (optional top-K truncation) |
-| `GET /api/v1/graphs/{slug}/records` | `mode`, `record_type`, filters, `sort_by`, `sort_dir`, `offset`, `limit`, `include_record` | Paginated, sortable, filterable records for Table Explorer & Conflicts |
-| `GET /api/v1/graphs/{slug}/records/{record_id}` | `mode` | O(1) SQLite lazy hydration of full record metadata, properties, metrics & `_lineage` |
+| `GET /api/v1/graphs/{slug}/records` | `mode`, `record_type`, filters, `sort_by`, `sort_dir`, `offset`, `limit`, `include_record` (`false` omits the full record body for lightweight rows) | Paginated, sortable, filterable records for Table Explorer & Conflicts |
+| `GET /api/v1/graphs/{slug}/records/{record_id}` | `mode` | O(1) lazy hydration of full record metadata, properties, metrics & `_lineage` |
 | `GET /api/v1/graphs/{slug}/replay` | `up_to_delta` | On-demand historical graph state folded through delta `1..k` |
 | `GET /api/v1/graphs/{slug}/ego/{node_id}` | `hops=1\|2`, `mode` | Fast 1–2 hop ego neighborhood extraction |
 | `GET /api/v1/graphs/{slug}/path` | `src`, `dst`, `mode` | Shortest path between two nodes in the active graph |
@@ -453,14 +414,14 @@ Both runtimes expose health/observability probes (`/healthz`, `/readyz`, `/metri
 
 ## Web Explorer & Keyboard Shortcuts
 
-The single-page UI (`src/knowgraph_app/static/`) uses plain ES modules and self-hosted vendored bundles under `/static/vendor/` (`Cytoscape.js 3.30.2`, `cytoscape-fcose`, `cytoscape-dagre`, zero external CDN scripts, strict `script-src 'self'` CSP) with **zero Node/npm build pipeline**.
+The single-page UI (`web/`, served at `/` with assets under `/static/`) uses plain ES modules and self-hosted vendored bundles under `/static/vendor/` (`Cytoscape.js 3.30.2`, `cytoscape-fcose`, `cytoscape-dagre`, zero external CDN scripts, strict `script-src 'self'` CSP) with **zero Node/npm build pipeline**.
 
 - **Views:** `Meta-Graph` · `Big Image` · `Subgraph` · `Table` · `Deltas` · `Audit` · `Schema` · `Archive` · `Delta Studio`
 - **UX Optimizations:** `150 ms` hover-intent prefetch with client-side LRU cache, LOD label culling on zoom, URL hash deep-linking (`#/graph/<slug>?node=<id>`), and live cache telemetry pill in the top bar.
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+K` / `Cmd+K` | Open global cross-graph FTS5 search modal |
+| `Ctrl+K` / `Cmd+K` | Open global cross-graph BM25 full-text search modal |
 | `1` | Highlight 1-hop ego neighborhood around selected node |
 | `2` | Highlight 2-hop ego neighborhood around selected node |
 | `Esc` | Close search modal / clear active highlights |
@@ -471,37 +432,23 @@ The single-page UI (`src/knowgraph_app/static/`) uses plain ES modules and self-
 
 ```text
 llm-knowgraph/
-├── rust/                           # Canonical Rust v3.0.0 Cargo workspace
+├── rust/                           # Canonical Rust Cargo workspace
 │   ├── Cargo.toml                  # [workspace.package] version = "3.0.0"
 │   ├── knowgraph-core/             # Pure-Rust models, compiler/* (fold/layout/audit/search), delta_studio
 │   └── knowgraph-rs/               # Axum HTTP server, MCP (stdio/HTTP), CLI audit/validate-delta, Local/GDrive/GitHub backends
-├── src/knowgraph_app/              # Python v3.0.0 compatibility runtime & shared static SPA
-│   ├── cli.py                      # `knowgraph` CLI subcommands
-│   ├── config.py                   # AppConfig & KNOWGRAPH_* env loader
-│   ├── models.py                   # Schema v1.2.0 Pydantic v2 models & regexes
-│   ├── storage/                    # LocalFSBackend & GDriveBackend (drive.readonly)
-│   ├── compiler/                   # Fingerprint, orjson loader, Section 6 fold, layout, projection, audit, SQLite
-│   ├── engine/                     # CacheReader, analytics, Delta Studio, watchfiles
-│   ├── api/                        # FastAPI app factory & /api/v1 routes (deprecated; removal target v4.0.0)
-│   └── static/                     # Zero-build ES module Cytoscape.js SPA + vendored /static/vendor/ bundles
+│       └── tests/                  # Integration, security, E2E & repo_alignment.rs (version / env-var / frontend contract guards)
+├── web/                            # Zero-build ES module Cytoscape.js SPA + vendored zero-CDN bundles (web/vendor/)
 ├── .github/
-│   ├── workflows/ci.yml            # SHA-pinned CI (ruff, node --check, pytest, 3-matrix Rust clippy/test, parity, audits)
+│   ├── workflows/ci.yml            # SHA-pinned CI (node --check, 3-matrix Rust clippy/test, Docker build, cargo-audit)
 │   └── actions/knowgraph-audit/    # Reusable SARIF 2.1.0 hygiene audit composite action
 ├── deploy/                         # Cloud Run manifest (cloud-run.yaml) & Cloud Build pipeline (cloudbuild.yaml)
-├── docs/                           # Architecture, v3.0.0 GA plan, red-team audit ledger & v4.0.0 roadmap
-├── scripts/                        # Turnkey WSL2/Linux, Windows PowerShell/Batch & GDrive OAuth setup scripts
-├── Dockerfile.render               # Canonical distroless non-root Rust container (knowgraph-app:3.0.0)
-├── Dockerfile                      # Multi-stage Python 3.12 + uv container (includes --extra gdrive)
-├── docker-compose.yml              # Builds Dockerfile.render as knowgraph-app:3.0.0 with :ro store mount
+├── docs/                           # Architecture, implementation plans, red-team audit ledger & v4.0.0 roadmap
+├── scripts/                        # Turnkey WSL2/Linux & Windows launchers, frontend-smoke.mjs
+├── Dockerfile                      # Canonical multi-stage distroless non-root Rust container (knowgraph-app:3.0.0)
+├── docker-compose.yml              # Builds Dockerfile as knowgraph-app:3.0.0 with :ro store mount
 ├── render.yaml                     # Render blueprint (multi-tenant OAuth default + fail-closed /metrics)
-├── pyproject.toml                  # Hatchling/uv package config (v3.0.0) & CLI entrypoint (`knowgraph`)
-└── tests/                          # Python unit/API/security suites, strict Rust parity & version alignment guards
-    ├── fixtures/sample_kg/         # Bundled v1.2.0 sample knowledge-graphs/ store
-    ├── test_rust_parity.py         # Strict cross-runtime API/status/preview parity suite
-    ├── test_version_alignment.py   # Lockstep 3.0.0 version & .env.example/README env-var sync guard
-    ├── test_security_isolation.py  # Multi-tenant isolation, PKCE, CSRF & cookie security tests
-    ├── test_phase10_frontend.py    # safe_dom.js XSS & Local Mode HTTP-leak regression tests
-    └── test_benchmarks.py          # pytest-benchmark latency regression guards
+├── .env.example                    # Documented environment variables
+└── tests/fixtures/sample_kg/       # Bundled v1.2.0 sample knowledge-graphs/ store (Rust & E2E tests)
 ```
 
 ---
@@ -509,10 +456,9 @@ llm-knowgraph/
 ## Development, Testing & Benchmarks
 
 ```bash
-# Static hygiene (Python lint, JS syntax check, lockfile integrity)
-uv run --extra dev ruff check src tests
-node --check src/knowgraph_app/static/js/*.js
-uv lock --check
+# Static hygiene (JS syntax check + frontend security smoke test)
+node --check web/js/*.js
+node scripts/frontend-smoke.mjs
 
 # Rust workspace — all 3 feature matrices (zero clippy warnings)
 (cd rust && cargo clippy --workspace --all-targets -- -D warnings)
@@ -521,28 +467,15 @@ uv lock --check
 (cd rust && cargo test --workspace)
 (cd rust && cargo test -p knowgraph-rs --no-default-features)
 (cd rust && cargo test -p knowgraph-rs --features sqlite-cold-store)
-
-# Full Python suite + strict cross-runtime Rust parity + version/env alignment guard
-(cd rust && cargo build -p knowgraph-rs)
-KNOWGRAPH_REQUIRE_RUST_PARITY=1 uv run --extra dev --extra gdrive python -m pytest -m "not benchmark" -v
-uv run --extra dev python -m pytest tests/test_version_alignment.py -v
-
-# Latency regression benchmarks
-uv run --extra dev pytest tests/test_benchmarks.py --benchmark-only
 ```
+
+`rust/knowgraph-rs/tests/repo_alignment.rs` enforces lockstep versions, env-var documentation parity, and the zero-CDN / zero-`innerHTML` / read-only Local Mode frontend contract.
 
 ---
 
 ## Deployment
 
-> **Canonical Production Runtime:** `knowgraph-rs` (`rust/knowgraph-rs`, built via [`Dockerfile.render`](Dockerfile.render)) is the **sole canonical production HTTP server and cloud runtime** (`~6.3 MB` pico binary, `~9 MB` RSS, `<20 ms` cold start).
->
-> **Python HTTP Server Deprecation:** The Python FastAPI HTTP server (`src/knowgraph_app/api/`) is **deprecated** and frozen for bugfixes only, with a target removal milestone of **`v4.0.0`**. Both runtimes currently serve the same 26-endpoint `/api/v1` API and the same static UI (`src/knowgraph_app/static/`), and both are strictly read-only against `knowledge-graphs/`.
-
-### Runtime Consolidation & Migration Path
-
-- **Static Asset Consolidation:** During `v3.x`, `src/knowgraph_app/static/` remains in place as the shared single source of truth so existing Python tests and local fallback continue to work unchanged. When the Python HTTP server is removed in **`v4.0.0`**, the UI assets will move to a top-level `web/` or `static/` directory.
-- **Optional Python Library Extraction (`PyO3` / `maturin`):** If Python scripting or notebook users later need native-speed `fold()`, `audit()`, or `validate_delta()` without running the HTTP server, `knowgraph-core` can be exposed as an optional Python extension module via `PyO3` and `maturin`.
+> **Canonical Runtimes:** `knowgraph-rs` (`rust/knowgraph-rs`) and its distroless Docker image ([`Dockerfile`](Dockerfile)) are the **sole supported runtimes** as of `v4.0.0`. The legacy Python server was removed; the UI lives in top-level [`web/`](web). Both are strictly read-only against `knowledge-graphs/`.
 
 ### Shared configuration
 
@@ -565,43 +498,22 @@ Health probes for both runtimes: `/healthz` (liveness) and `/readyz` (readiness)
 ### 1. Dev deployment (local)
 
 ```bash
-# Rust workspace (from repo root)
 cd rust
 cargo build -p knowgraph-rs --release          # includes the `watch` feature (add `--features sqlite-cold-store` for 50k+ WAL/FTS5 cold store)
 KNOWGRAPH_ROOT=../tests/fixtures/sample_kg \
-KNOWGRAPH_STATIC_DIR=../src/knowgraph_app/static \
+KNOWGRAPH_STATIC_DIR=../web \
   ./target/release/knowgraph-rs serve --port 8420 --watch
 cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
-cd .. && KNOWGRAPH_REQUIRE_RUST_PARITY=1 uv run --extra dev --extra gdrive pytest tests/test_rust_parity.py
 
-# Python compatibility runtime (hot reload of data via --watch)
-uv sync --extra dev --extra gdrive
-uv run knowgraph serve --root tests/fixtures/sample_kg --watch     # http://127.0.0.1:8420
-
-# Containerized dev (builds Dockerfile.render as knowgraph-app:3.0.0 with read-only mount)
-KNOWGRAPH_ROOT=./tests/fixtures/sample_kg docker compose up --build
+# Containerized dev (builds Dockerfile as knowgraph-app:3.0.0 with read-only mount)
+cd .. && KNOWGRAPH_ROOT=./tests/fixtures/sample_kg docker compose up --build
 ```
 
 > **Browser-Only Read-Only Local Mode (`Local Folder (Preview — Pure-JS)`):** In Chromium-based browsers, click **Local Folder (Preview — Pure-JS)** in the top bar to open a local `knowledge-graphs/` directory directly via the File System Access API (`mode: "read"`) with zero server calls or OAuth setup.
 
-For Google Drive locally, run `uv run python scripts/gdrive-auth-setup.py` once (see [Google Drive Setup](#google-drive-setup---backend-gdrive)).
+### 2. Rust deployment (`knowgraph-rs`)
 
-### 2. Python deployment *(Deprecated — bugfixes only, removal target: v4.0.0)*
-
-**Docker** (non-root, includes `--extra gdrive`, honors `$PORT`, healthcheck on `/healthz`):
-
-```bash
-docker build -t knowgraph-app:3.0.0-py .
-docker run -p 8080:8080 -e PORT=8080 -e KNOWGRAPH_ENV=production \
-  -v /path/to/knowledge-graphs:/data/knowledge-graphs:ro \
-  -v knowgraph-cache:/cache knowgraph-app:3.0.0-py
-```
-
-**Render (Python):** in [`render.yaml`](render.yaml) set `dockerfilePath: ./Dockerfile` and add the Python-only vars `KNOWGRAPH_CACHE_DIR=/tmp/knowgraph_cache`, `KNOWGRAPH_LAYOUT_ENGINE=igraph`, `KNOWGRAPH_PARALLEL_WORKERS=1`, `MALLOC_ARENA_MAX=2`.
-
-### 3. Rust deployment (`knowgraph-rs`) *(Canonical)*
-
-The Rust Cargo workspace (`rust/Cargo.toml`, `version = "3.0.0"`) splits pure-Rust, WASM-ready domain logic into `knowgraph-core` (`models`, `compiler/*`, `delta_studio`) and keeps the Axum HTTP/MCP/CLI runtime in `knowgraph-rs`. By default, `knowgraph-rs` keeps the compiled graph in memory (and supports optional embedded SQLite WAL + 32 MiB mmap + FTS5 cold payload offloading via `--features sqlite-cold-store` above `KNOWGRAPH_COLD_STORE_THRESHOLD`). It needs the static UI directory via `KNOWGRAPH_STATIC_DIR` (fallbacks: `/app/static`, `src/knowgraph_app/static`).
+The Rust Cargo workspace (`rust/Cargo.toml`, `version = "3.0.0"`) splits pure-Rust, WASM-ready domain logic into `knowgraph-core` (`models`, `compiler/*`, `delta_studio`) and keeps the Axum HTTP/MCP/CLI runtime in `knowgraph-rs`. By default, `knowgraph-rs` keeps the compiled graph in memory (and supports optional embedded SQLite WAL + 32 MiB mmap + FTS5 cold payload offloading via `--features sqlite-cold-store` above `KNOWGRAPH_COLD_STORE_THRESHOLD`). It needs the static UI directory via `KNOWGRAPH_STATIC_DIR` (fallbacks: `/app/static`, `web`).
 
 **Bare binary:**
 
@@ -619,32 +531,24 @@ KNOWGRAPH_ROOT=/data/kg KNOWGRAPH_STATIC_DIR=/srv/static ./target/release/knowgr
 **Docker (distroless, non-root):**
 
 ```bash
-docker build -f Dockerfile.render -t knowgraph-app:3.0.0 .
+docker build -t knowgraph-app:3.0.0 .
 docker run -p 8080:8080 -e KNOWGRAPH_BACKEND=local \
   -v /path/to/knowledge-graphs:/data/knowledge-graphs:ro knowgraph-app:3.0.0
 ```
 
-**Docker Compose:** `docker compose up -d` (builds `Dockerfile.render` as `knowgraph-app:3.0.0`, mounts `${KNOWGRAPH_ROOT}` strictly read-only).
+**Docker Compose:** `docker compose up -d` (builds `Dockerfile` as `knowgraph-app:3.0.0`, mounts `${KNOWGRAPH_ROOT}` strictly read-only).
 
-**Google Cloud Run (`deploy/cloudbuild.yaml` + `deploy/cloud-run.yaml`):** builds `Dockerfile.render` and deploys with multi-tenant Google OAuth (`KNOWGRAPH_REQUIRE_AUTH=true`, `KNOWGRAPH_TRUST_PROXY=true`) by default. Run `gcloud builds submit --config deploy/cloudbuild.yaml --substitutions=_GDRIVE_REDIRECT_URI=https://<service-url>/api/v1/auth/gdrive/callback` and provide `knowgraph-gdrive-client-id`, `knowgraph-gdrive-client-secret`, `knowgraph-session-secret`, `knowgraph-reload-token`, and `knowgraph-metrics-token` via Secret Manager (single-tenant `KNOWGRAPH_GDRIVE_TOKEN_JSON` + `KNOWGRAPH_REQUIRE_AUTH=false` is documented as a commented option).
+**Google Cloud Run (`deploy/cloudbuild.yaml` + `deploy/cloud-run.yaml`):** builds `Dockerfile` and deploys with multi-tenant Google OAuth (`KNOWGRAPH_REQUIRE_AUTH=true`, `KNOWGRAPH_TRUST_PROXY=true`) by default. Run `gcloud builds submit --config deploy/cloudbuild.yaml --substitutions=_GDRIVE_REDIRECT_URI=https://<service-url>/api/v1/auth/gdrive/callback` and provide `knowgraph-gdrive-client-id`, `knowgraph-gdrive-client-secret`, `knowgraph-session-secret`, `knowgraph-reload-token`, and `knowgraph-metrics-token` via Secret Manager (single-tenant `KNOWGRAPH_GDRIVE_TOKEN_JSON` + `KNOWGRAPH_REQUIRE_AUTH=false` is documented as a commented option).
 
-**Render (default `render.yaml`):** builds `Dockerfile.render` with `KNOWGRAPH_BACKEND=gdrive`, `KNOWGRAPH_REQUIRE_AUTH=true`, `KNOWGRAPH_TRUST_PROXY=true`, `LAZY_BUILD`, `PRECOMPRESS_GZIP`, and `HIDE_PATHS`. In the Render dashboard set `KNOWGRAPH_GDRIVE_CLIENT_ID`, `KNOWGRAPH_GDRIVE_CLIENT_SECRET`, and `KNOWGRAPH_GDRIVE_REDIRECT_URI` (`KNOWGRAPH_SESSION_SECRET`, `KNOWGRAPH_RELOAD_TOKEN`, and `KNOWGRAPH_METRICS_TOKEN` are auto-generated). For a single-tenant headless deployment instead, switch `KNOWGRAPH_REQUIRE_AUTH` to `false` and set `KNOWGRAPH_GDRIVE_FOLDER_ID` + `KNOWGRAPH_GDRIVE_TOKEN_JSON` as documented in `render.yaml`.
+**Render (default `render.yaml`):** builds `Dockerfile` with `KNOWGRAPH_BACKEND=gdrive`, `KNOWGRAPH_REQUIRE_AUTH=true`, `KNOWGRAPH_TRUST_PROXY=true`, `LAZY_BUILD`, `PRECOMPRESS_GZIP`, and `HIDE_PATHS`. In the Render dashboard set `KNOWGRAPH_GDRIVE_CLIENT_ID`, `KNOWGRAPH_GDRIVE_CLIENT_SECRET`, and `KNOWGRAPH_GDRIVE_REDIRECT_URI` (`KNOWGRAPH_SESSION_SECRET`, `KNOWGRAPH_RELOAD_TOKEN`, and `KNOWGRAPH_METRICS_TOKEN` are auto-generated). For a single-tenant headless deployment instead, switch `KNOWGRAPH_REQUIRE_AUTH` to `false` and set `KNOWGRAPH_GDRIVE_FOLDER_ID` + `KNOWGRAPH_GDRIVE_TOKEN_JSON` as documented in `render.yaml`.
 
-Measured on the sample graph (release, `--no-default-features`): 6.3 MB binary, ~9 MB RSS, ~7 ms AOT compile, ~0.5 ms median skeleton response over loopback. (Container image size has not been measured.)
-
-| | Python *(Deprecated)* | Rust *(Canonical)* |
-| :--- | :--- | :--- |
-| Store | SQLite cache on disk (`.knowgraph_cache/`) | In-memory (optional `--features sqlite-cold-store` WAL+FTS5) |
-| Backends | `local`, `gdrive` | `local`, `gdrive`, `github` |
-| `--watch` | yes | yes (default `watch` feature) |
-| Image base | `python:3.12-slim` (`Dockerfile`) | `distroless/cc-debian12` (`Dockerfile.render`) |
-| Default port | 8420 (local) / `$PORT` | 8420 (local) / `$PORT` (8080 in image) |
+Measured on the sample graph (release, `--no-default-features`): **6.3 MB** stripped binary, ~9 MB RSS, ~7 ms AOT compile, ~0.5 ms median skeleton response over loopback. The distroless container image measures **45.8 MiB** (`docker images`, `gcr.io/distroless/cc-debian12:nonroot` base). The image defines no Dockerfile `HEALTHCHECK` (distroless has no shell/curl); orchestrators should probe `/healthz` (liveness) and `/readyz` (readiness) — as configured in `render.yaml` and `deploy/cloud-run.yaml`.
 
 ---
 
 ## Versioning & Release Policy
 
-Starting with **`v3.0.0`**, this repository maintains a single lockstep version across `pyproject.toml`, `rust/Cargo.toml` (`[workspace.package]`), `knowgraph-core`, `knowgraph-rs`, container tags, and CLI banners (enforced by `tests/test_version_alignment.py`), and follows **Semantic Versioning 2.0.0** driven by **Conventional Commits 1.0.0**:
+Starting with **`v3.0.0`**, this repository maintains a single lockstep version across `rust/Cargo.toml` (`[workspace.package]`), `knowgraph-core`, `knowgraph-rs`, container tags, and CLI banners (enforced by `rust/knowgraph-rs/tests/repo_alignment.rs`), and follows **Semantic Versioning 2.0.0** driven by **Conventional Commits 1.0.0**:
 
 | Commit prefix | Version bump | Example |
 |---|---|---|
@@ -659,11 +563,11 @@ Starting with **`v3.0.0`**, this repository maintains a single lockstep version 
 ## Design Principles & Non-Goals
 
 - **Strictly Read-Only Data Store:** No endpoint, CLI command, or UI action ever writes to `knowledge-graphs/`. All generated artifacts stay inside `.knowgraph_cache/` or are downloaded by the user from Delta Draft Studio.
-- **No External Database Daemon:** Embedded WAL SQLite + pre-serialized slim JSON delivers sub-millisecond reads without operating Neo4j or Postgres.
-- **No Frontend Build Toolchain:** Vanilla ES modules + self-hosted vendored `/static/vendor/` bundles keep `uv run knowgraph serve` and `knowgraph-rs serve` zero-build workflows with strict `script-src 'self'` CSP.
+- **No External Database Daemon:** In-memory compiled store (optional embedded WAL SQLite cold store) + pre-serialized slim JSON delivers sub-millisecond reads without operating Neo4j or Postgres.
+- **No Frontend Build Toolchain:** Vanilla ES modules + self-hosted vendored `/static/vendor/` bundles keep the `knowgraph-rs serve` workflow zero-build with strict `script-src 'self'` CSP.
 
 ---
 
 ## License
 
-MIT — see [`pyproject.toml`](pyproject.toml).
+MIT

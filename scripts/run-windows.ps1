@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Turnkey Windows 11 PowerShell launcher for knowgraph-app v3.0.0.
+    Turnkey Windows 11 PowerShell launcher for knowgraph-rs (Rust).
 .EXAMPLE
     .\scripts\run-windows.ps1 -Root "G:\My Drive\knowledge-graphs"
 .EXAMPLE
@@ -26,15 +26,15 @@ $argsList = @(
     "serve",
     "--backend", $Backend,
     "--root", $Root,
-    "--cache-dir", $CacheDir,
     "--host", $HostAddr,
     "--port", "$Port"
 )
 if (-not $NoWatch -and $Backend -eq "local") {
     $argsList += "--watch"
 }
+$env:KNOWGRAPH_CACHE_DIR = $CacheDir
 if ($FolderId -ne "") {
-    $argsList += @("--gdrive-folder-id", $FolderId)
+    $env:KNOWGRAPH_GDRIVE_FOLDER_ID = $FolderId
 }
 
 if ($OpenBrowser) {
@@ -45,16 +45,9 @@ if ($OpenBrowser) {
     } -ArgumentList "http://${HostAddr}:${Port}" | Out-Null
 }
 
-if (Get-Command uv -ErrorAction SilentlyContinue) {
-    if ($Backend -eq "gdrive") {
-        uv sync --extra gdrive --quiet
-    } else {
-        uv sync --quiet
-    }
-    Write-Host "[knowgraph-app] Launching via uv at http://${HostAddr}:${Port}" -ForegroundColor Cyan
-    & uv run knowgraph @argsList
-} else {
-    Write-Host "[knowgraph-app] uv not found; launching via python -m knowgraph_app.cli" -ForegroundColor Yellow
-    $env:PYTHONPATH = "$AppDir\src;$env:PYTHONPATH"
-    & python -m knowgraph_app.cli @argsList
-}
+$env:KNOWGRAPH_STATIC_DIR = if ($env:KNOWGRAPH_STATIC_DIR) { $env:KNOWGRAPH_STATIC_DIR } else { Join-Path $AppDir "web" }
+Write-Host "[knowgraph-rs] Building (release) ..." -ForegroundColor Cyan
+cargo build --release --manifest-path rust\Cargo.toml -p knowgraph-rs --quiet
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Write-Host "[knowgraph-rs] Launching at http://${HostAddr}:${Port}" -ForegroundColor Cyan
+& "rust\target\release\knowgraph-rs.exe" @argsList
