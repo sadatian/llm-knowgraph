@@ -25,7 +25,7 @@ impl std::error::Error for StorageError {}
 
 pub use knowgraph_core::models::FileStat;
 
-/// Slice 1-indexed lines from raw UTF-8 bytes matching Python's StorageBackend.read_lines.
+/// Slice 1-indexed lines from raw UTF-8 bytes.
 pub fn slice_lines(
     raw: &[u8],
     line_start: usize,

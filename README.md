@@ -41,7 +41,7 @@ A strictly **read-only**, high-performance Ahead-of-Time (AOT) explorer, hygiene
 ## Key Features
 
 ### AOT Incremental Compiler, Multi-Backend Storage & Caching
-- **Canonical Rust Runtime (`knowgraph-rs` + `knowgraph-core`):** Single-binary Axum HTTP/MCP/CLI server (`~6.3 MB` pico release binary, `~9 MB` RSS, `< 20 ms` cold start). It is the sole supported runtime as of `v4.0.0`.
+- **Single-Binary Rust Runtime (`knowgraph-rs` + `knowgraph-core`):** Axum HTTP/MCP/CLI server (`~6.3 MB` release binary, `~9 MB` RSS, `< 20 ms` cold start).
 - **Three Read-Only Storage Backends:** Explore `knowledge-graphs/` from **LocalFS** (`--backend local`), **Google Drive API** (`--backend gdrive`, `drive.readonly` + multi-tenant browser PKCE OAuth with optional Upstash Redis encrypted multi-replica sessions), or **GitHub REST API** (`--backend github`).
 - **Hierarchical Fingerprinting (`RULE_TRUTH`):** Scans `(relpath, size_bytes, mtime_ns | md5Checksum | git blob sha, mimeType)` across `schema.json`, `index.json`, `graphs/*.jsonl`, `deltas/*.jsonl`, and `archive/*` without trusting `index.json` timestamps alone.
 - **Pre-Computed Server-Side Layouts & Top-K Truncation:** Generates deterministic `(x, y)` coordinates for `force` (native Barnes-Hut), `hierarchical`, and `concentric` layouts plus bounded `?max_nodes=` / `?rank=` viewport truncation so Cytoscape.js paints immediately with `layout: preset`.
@@ -314,7 +314,6 @@ jobs:
 | Variable | Default | Description |
 |---|---|---|
 | `KNOWGRAPH_ROOT` | `./knowledge-graphs` | Path to local `knowledge-graphs/` directory |
-| `KNOWGRAPH_CACHE_DIR` | `.knowgraph_cache` | Directory for compiled AOT cache artifacts |
 | `KNOWGRAPH_STATIC_DIR` | *(auto)* | Static UI directory override (Rust runtime; fallbacks: `/app/static`, `web`) |
 | `KNOWGRAPH_BACKEND` | `local` | Storage backend: `local`, `gdrive`, or `github` |
 | `KNOWGRAPH_ENV` | *(unset)* | Set to `production` / `prod` / `cloud` to enable headless mode and path redaction |
@@ -328,8 +327,6 @@ jobs:
 | `KNOWGRAPH_PRECOMPRESS_GZIP` | `true` | Emit `.gz` AOT precompressed cache artifacts (`knowgraph-rs` also negotiates dynamic Brotli via `tower-http`) |
 | `KNOWGRAPH_WATCH` | `false` | Enable background incremental recompilation on file change (`local` backend) |
 | `KNOWGRAPH_WATCH_INTERVAL_MS` | `500` | Debounce interval (ms) for filesystem watcher |
-| `KNOWGRAPH_LAYOUT_ENGINE` | `auto` | Server-side layout engine selector (Rust uses native Barnes-Hut) |
-| `KNOWGRAPH_PARALLEL_WORKERS` | `0` | Worker count for parallel dirty-slug rebuilds (`0` = auto) |
 | `KNOWGRAPH_COLD_STORE_THRESHOLD` | `50000` | Record count threshold above which `--features sqlite-cold-store` offloads cold JSON payloads to SQLite |
 | `KNOWGRAPH_GDRIVE_FOLDER_ID` | *(unset)* | Google Drive folder ID for `knowledge-graphs/` |
 | `KNOWGRAPH_GDRIVE_FOLDER_NAME` | `knowledge-graphs` | Folder name fallback if folder ID is omitted |
@@ -475,7 +472,7 @@ node scripts/frontend-smoke.mjs
 
 ## Deployment
 
-> **Canonical Runtimes:** `knowgraph-rs` (`rust/knowgraph-rs`) and its distroless Docker image ([`Dockerfile`](Dockerfile)) are the **sole supported runtimes** as of `v4.0.0`. The legacy Python server was removed; the UI lives in top-level [`web/`](web). Both are strictly read-only against `knowledge-graphs/`.
+> **Runtime:** `knowgraph-rs` (`rust/knowgraph-rs`) and its distroless Docker image ([`Dockerfile`](Dockerfile)) serve the UI from [`web/`](web) and are strictly read-only against `knowledge-graphs/`.
 
 ### Shared configuration
 
@@ -519,7 +516,7 @@ The Rust Cargo workspace (`rust/Cargo.toml`, `version = "4.0.0"`) splits pure-Ru
 
 ```bash
 cd rust
-cargo build -p knowgraph-rs --release --no-default-features    # pico cloud binary (6.3 MB, zero SQLite/watch deps)
+cargo build -p knowgraph-rs --release --no-default-features    # minimal cloud binary (6.3 MB, zero SQLite/watch deps)
 # cargo build -p knowgraph-rs --release                        # with --watch support
 # cargo build -p knowgraph-rs --release --features sqlite-cold-store  # with embedded WAL+mmap+FTS5 cold store
 KNOWGRAPH_ROOT=/data/kg KNOWGRAPH_STATIC_DIR=/srv/static ./target/release/knowgraph-rs serve --host 0.0.0.0 --port 8080
@@ -554,7 +551,7 @@ Starting with **`v3.0.0`**, this repository maintains a single lockstep version 
 |---|---|---|
 | `fix:` / `perf:` / `security:` | `PATCH` (`3.0.x`) | `fix(auth): clear Secure cookie flag on HTTP` |
 | `feat:` | `MINOR` (`3.x.0`) | `feat(ui): highlight delta preview diff on canvas` |
-| `feat!:` / `BREAKING CHANGE:` | `MAJOR` (`x.0.0`) | `feat!: remove deprecated Python HTTP server` |
+| `feat!:` / `BREAKING CHANGE:` | `MAJOR` (`x.0.0`) | `feat!: move static UI assets to top-level web/` |
 
 *(Automated `release-please` PRs, changelog generation, and multi-arch release artifact publishing are planned for `v4.0.0`.)*
 

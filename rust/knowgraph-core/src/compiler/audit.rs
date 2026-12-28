@@ -1513,7 +1513,7 @@ pub fn audit_repository(
         if !allowed_mimes.contains(&st.mime_type) {
             let mut sorted: Vec<&String> = allowed_mimes.iter().collect();
             sorted.sort();
-            // P3-2: Drive/Python uploaders sometimes default .jsonl to octet-stream; warn rather than hard-fail.
+            // Some Drive uploaders default .jsonl to octet-stream; warn rather than hard-fail.
             let sev = if st.relpath.ends_with(".jsonl") && st.mime_type == "application/octet-stream" {
                 "warn"
             } else {

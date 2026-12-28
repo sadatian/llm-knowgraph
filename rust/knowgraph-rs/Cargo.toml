@@ -2,7 +2,7 @@
 name = "knowgraph-rs"
 version.workspace = true
 edition.workspace = true
-description = "High-performance read-only AOT explorer, auditor, and Delta Draft Studio for knowledge-graphs/ (Rust pico runtime)"
+description = "High-performance read-only AOT explorer, auditor, and Delta Draft Studio for knowledge-graphs/ (read-only graph explorer)"
 publish = false
 
 [features]

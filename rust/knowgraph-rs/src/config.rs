@@ -46,7 +46,6 @@ pub fn cold_store_threshold_from_env() -> usize {
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub root: PathBuf,
-    pub cache_dir: PathBuf,
     pub static_dir: Option<PathBuf>,
     pub backend: BackendType,
     pub gdrive_folder_id: Option<String>,
@@ -70,8 +69,6 @@ pub struct AppConfig {
     pub headless: bool,
     pub watch: bool,
     pub watch_interval_ms: u64,
-    pub layout_engine: String,
-    pub parallel_workers: usize,
     pub host: String,
     pub port: u16,
     pub log_level: String,
@@ -92,7 +89,6 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             root: PathBuf::from("./knowledge-graphs"),
-            cache_dir: PathBuf::from(".knowgraph_cache"),
             static_dir: None,
             backend: BackendType::Local,
             gdrive_folder_id: None,
@@ -116,8 +112,6 @@ impl Default for AppConfig {
             headless: false,
             watch: false,
             watch_interval_ms: 500,
-            layout_engine: "auto".to_string(),
-            parallel_workers: 0,
             host: "127.0.0.1".to_string(),
             port: 8420,
             log_level: "info".to_string(),
@@ -157,9 +151,6 @@ impl AppConfig {
         let root = env_non_empty("KNOWGRAPH_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("./knowledge-graphs"));
-        let cache_dir = env_non_empty("KNOWGRAPH_CACHE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(".knowgraph_cache"));
         let static_dir = env_non_empty("KNOWGRAPH_STATIC_DIR").map(PathBuf::from);
         let backend = env_non_empty("KNOWGRAPH_BACKEND")
             .map(|v| BackendType::parse(&v))
@@ -216,13 +207,6 @@ impl AppConfig {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(500);
 
-        let layout_engine = env_non_empty("KNOWGRAPH_LAYOUT_ENGINE")
-            .unwrap_or_else(|| "auto".to_string());
-
-        let parallel_workers = env_non_empty("KNOWGRAPH_PARALLEL_WORKERS")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0);
-
         let log_level = env_non_empty("KNOWGRAPH_LOG_LEVEL")
             .unwrap_or_else(|| "info".to_string());
 
@@ -257,7 +241,6 @@ impl AppConfig {
 
         Self {
             root,
-            cache_dir,
             static_dir,
             backend,
             gdrive_folder_id: env_non_empty("KNOWGRAPH_GDRIVE_FOLDER_ID"),
@@ -289,8 +272,6 @@ impl AppConfig {
             headless,
             watch,
             watch_interval_ms,
-            layout_engine,
-            parallel_workers,
             host,
             port,
             log_level,

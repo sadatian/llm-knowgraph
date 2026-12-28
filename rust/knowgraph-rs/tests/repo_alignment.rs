@@ -1,5 +1,4 @@
-//! Repo-level release-gate guards (ported from the removed Python
-//! `test_version_alignment.py` / `test_phase10_frontend.py`).
+//! Repo-level release-gate guards for version alignment, env-var docs, and frontend safety.
 
 use regex::Regex;
 use std::collections::BTreeSet;

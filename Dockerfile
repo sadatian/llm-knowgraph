@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Ultra-slim Pico Rust Dockerfile for Render Free Tier (512MB RAM, 0.1 CPU, 15m spin-down)
+# Minimal distroless Rust Dockerfile for Render Free Tier (512MB RAM, 0.1 CPU, 15m spin-down)
 
 FROM rust:1-slim-bookworm AS builder
 
@@ -16,7 +16,7 @@ RUN mkdir -p knowgraph-core/src knowgraph-rs/src \
     && cargo build -p knowgraph-rs --release --no-default-features \
     && rm -rf knowgraph-core/src knowgraph-rs/src
 
-# Build real pico binary (opt-level=z, fat LTO, panic=abort, stripped, zero C/OpenSSL deps)
+# Build release binary (opt-level=z, fat LTO, panic=abort, stripped, zero C/OpenSSL deps)
 COPY rust/knowgraph-core/src ./knowgraph-core/src
 COPY rust/knowgraph-rs/src ./knowgraph-rs/src
 RUN touch knowgraph-core/src/lib.rs knowgraph-rs/src/main.rs knowgraph-rs/src/lib.rs \

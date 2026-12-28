@@ -1,4 +1,4 @@
-# Render Free Tier Blueprint ($0/month) for knowgraph-rs v3.0 (Rust Pico Build)
+# Render Free Tier Blueprint ($0/month) for knowgraph-rs v4.0.0
 # Docs: https://render.com/docs/blueprint-spec
 # Note: Native Rust binary (~6.5 MB, ~10 MB RSS, <10 ms cold boot) with lock-free
 # in-memory ArcSwap<CompiledStore> and KNOWGRAPH_LAZY_BUILD=true for instant /healthz.

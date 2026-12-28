@@ -1,4 +1,4 @@
-# Google Cloud Run Service Manifest for knowgraph-rs v3.0 (Rust Pico Build)
+# Google Cloud Run Service Manifest for knowgraph-rs v4.0.0
 # Deploy: gcloud run services replace deploy/cloud-run.yaml --region=us-central1
 apiVersion: serving.knative.dev/v1
 kind: Service

@@ -265,7 +265,7 @@ pub async fn init_app_state(config: AppConfig, auto_build: bool) -> Arc<AppState
 /// Run the deferred initial AOT build when `KNOWGRAPH_LAZY_BUILD=true`.
 /// If `adc_only` (headless GDrive without explicit token) fails because Cloud ADC
 /// credentials are unavailable, clears `default_context` and transitions `/readyz`
-/// cleanly to `200` (`status: "auth_required"`) matching Python startup behavior.
+/// cleanly to `200` (`status: "auth_required"`).
 pub async fn run_lazy_initial_build(state: Arc<AppState>) {
     if let Some(def_ctx) = state.tenant_manager.default_context() {
         match def_ctx.store_handle.build(false).await {

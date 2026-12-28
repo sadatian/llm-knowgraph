@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Turnkey WSL2 / Linux launcher for knowgraph-rs (Rust, sole canonical runtime).
+# Turnkey WSL2 / Linux launcher for knowgraph-rs.
 # Usage:
 #   ./scripts/run-wsl.sh /mnt/g/My\ Drive/knowledge-graphs
 #   ./scripts/run-wsl.sh --root /mnt/g/My\ Drive/knowledge-graphs
@@ -13,7 +13,6 @@ cd "${APP_DIR}"
 
 BACKEND="${KNOWGRAPH_BACKEND:-local}"
 ROOT="${KNOWGRAPH_ROOT:-./tests/fixtures/sample_kg}"
-CACHE_DIR="${KNOWGRAPH_CACHE_DIR:-.knowgraph_cache}"
 PORT="${KNOWGRAPH_PORT:-8420}"
 HOST="${KNOWGRAPH_HOST:-127.0.0.1}"
 GDRIVE_FOLDER_ID="${KNOWGRAPH_GDRIVE_FOLDER_ID:-}"
@@ -25,7 +24,6 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --backend) BACKEND="$2"; shift 2 ;;
     --root) ROOT="$2"; ROOT_SET=1; shift 2 ;;
-    --cache-dir) CACHE_DIR="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --host) HOST="$2"; shift 2 ;;
     --gdrive-folder-id) GDRIVE_FOLDER_ID="$2"; shift 2 ;;
@@ -50,7 +48,6 @@ fi
 if [[ -n "${GDRIVE_FOLDER_ID}" ]]; then
   export KNOWGRAPH_GDRIVE_FOLDER_ID="${GDRIVE_FOLDER_ID}"
 fi
-export KNOWGRAPH_CACHE_DIR="${CACHE_DIR}"
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
   CMD_ARGS+=("${EXTRA_ARGS[@]}")
 fi

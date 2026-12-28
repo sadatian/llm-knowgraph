@@ -78,13 +78,13 @@ const OP_TEMPLATES = {
     data: {
       kind: "contradiction",
       refs: ["tool:xgboost"],
-      note: "Doc specifies v2.0 while pyproject pins >=2.1",
+      note: "Doc specifies v2.0 while Cargo.toml pins >=2.1",
     },
   },
   resolve_conflict: {
     op: "resolve_conflict",
     target_id: "conflict:example_contradiction",
-    reason: "Confirmed pyproject.toml >=2.1 is authoritative",
+    reason: "Confirmed Cargo.toml >=2.1 is authoritative",
     source: "user:delta-studio",
     data: { status: "resolved" },
   },

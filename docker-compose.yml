@@ -13,13 +13,12 @@ services:
       - KNOWGRAPH_HOST=0.0.0.0
       - KNOWGRAPH_BACKEND=${KNOWGRAPH_BACKEND:-local}
       - KNOWGRAPH_ROOT=/data/knowledge-graphs
-      - KNOWGRAPH_CACHE_DIR=/cache
       - KNOWGRAPH_WATCH=${KNOWGRAPH_WATCH:-true}
       - KNOWGRAPH_LAZY_BUILD=${KNOWGRAPH_LAZY_BUILD:-false}
       - KNOWGRAPH_GDRIVE_FOLDER_ID=${KNOWGRAPH_GDRIVE_FOLDER_ID:-}
       - KNOWGRAPH_GDRIVE_CREDENTIALS=/secrets/credentials.json
-      # Store OAuth token in writable /cache volume so token refresh succeeds
-      - KNOWGRAPH_GDRIVE_TOKEN=/cache/token.json
+      # Store OAuth token in writable /state volume so token refresh succeeds
+      - KNOWGRAPH_GDRIVE_TOKEN=/state/token.json
       - KNOWGRAPH_GDRIVE_TOKEN_JSON=${KNOWGRAPH_GDRIVE_TOKEN_JSON:-}
       - KNOWGRAPH_GDRIVE_SERVICE_ACCOUNT=${KNOWGRAPH_GDRIVE_SERVICE_ACCOUNT:-}
       - KNOWGRAPH_RELOAD_TOKEN=${KNOWGRAPH_RELOAD_TOKEN:-}
@@ -27,17 +26,12 @@ services:
     volumes:
       # Mount your local knowledge-graphs/ folder strictly read-only
       - "${KNOWGRAPH_ROOT:-./tests/fixtures/sample_kg}:/data/knowledge-graphs:ro"
-      # Persist compiled AOT cache and refreshed OAuth token across restarts
-      - knowgraph_cache:/cache
+      # Persist refreshed OAuth token across restarts (in-memory graph store needs no disk volume)
+      - knowgraph_state:/state
       # Optional: mount OAuth credentials directory strictly read-only
       - "${KNOWGRAPH_SECRETS_DIR:-./.secrets}:/secrets:ro"
-    healthcheck:
-      test: ["CMD-SHELL", "python -c \"import os, urllib.request; port = os.environ.get('KNOWGRAPH_PORT') or os.environ.get('PORT') or '8420'; urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=2)\" || exit 1"]
-      interval: 15s
-      timeout: 3s
-      start_period: 10s
-      retries: 3
+    # Note: distroless runtime image has no shell/curl; probe GET /healthz & /readyz from orchestrator.
     restart: unless-stopped
 
 volumes:
-  knowgraph_cache:
+  knowgraph_state:

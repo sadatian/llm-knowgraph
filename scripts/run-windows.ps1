@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Turnkey Windows 11 PowerShell launcher for knowgraph-rs (Rust).
+    Turnkey Windows 11 PowerShell launcher for knowgraph-rs.
 .EXAMPLE
     .\scripts\run-windows.ps1 -Root "G:\My Drive\knowledge-graphs"
 .EXAMPLE
@@ -10,7 +10,6 @@ param(
     [ValidateSet("local", "gdrive")]
     [string]$Backend = "local",
     [string]$Root = ".\tests\fixtures\sample_kg",
-    [string]$CacheDir = ".knowgraph_cache",
     [string]$FolderId = "",
     [string]$HostAddr = "127.0.0.1",
     [int]$Port = 8420,
@@ -32,7 +31,6 @@ $argsList = @(
 if (-not $NoWatch -and $Backend -eq "local") {
     $argsList += "--watch"
 }
-$env:KNOWGRAPH_CACHE_DIR = $CacheDir
 if ($FolderId -ne "") {
     $env:KNOWGRAPH_GDRIVE_FOLDER_ID = $FolderId
 }

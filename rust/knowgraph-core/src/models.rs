@@ -211,7 +211,7 @@ fn check_confidence(data: &Map<String, Value>, errs: &mut Vec<String>) {
     }
 }
 
-/// Compile-time structural validation matching Python's `validate_record_model`.
+/// Compile-time structural validation for schema records.
 pub fn validate_record_model(record_type: &str, data: &Map<String, Value>) -> Vec<String> {
     let mut errs = Vec::new();
     match record_type {
@@ -278,7 +278,7 @@ pub fn validate_record_model(record_type: &str, data: &Map<String, Value>) -> Ve
     errs
 }
 
-/// Allowed actor values for Delta Draft Studio submissions (matching Python Literal["user", "gemini", "script"]).
+/// Allowed actor values for Delta Draft Studio submissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeltaActor {
