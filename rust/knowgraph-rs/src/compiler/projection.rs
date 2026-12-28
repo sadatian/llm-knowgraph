@@ -760,3 +760,171 @@ pub fn build_overview_supergraph(folded_projections: &BTreeMap<String, Value>) -
         "edges": edges,
     })
 }
+
+/// Project a skeleton or overview JSON to at most `max_nodes` top-ranked hub nodes.
+/// Supports `rank = "degree"` (default) and `rank = "pagerank"`.
+pub fn project_top_k_skeleton(skeleton: &Value, max_nodes: usize, rank: &str) -> Value {
+    let nodes = skeleton
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let edges = skeleton
+        .get("edges")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let total_nodes = nodes.len();
+    let total_edges = edges.len();
+
+    if total_nodes <= max_nodes {
+        let mut out = skeleton.clone();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("truncated".to_string(), json!(false));
+            obj.insert("total_nodes".to_string(), json!(total_nodes));
+            obj.insert("total_edges".to_string(), json!(total_edges));
+            obj.insert("rank".to_string(), json!(rank));
+        }
+        return out;
+    }
+
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(total_nodes);
+    let mut node_ids: Vec<&str> = Vec::with_capacity(total_nodes);
+    for (idx, n) in nodes.iter().enumerate() {
+        let id = n.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        id_to_idx.insert(id, idx);
+        node_ids.push(id);
+    }
+
+    let mut degree = vec![0usize; total_nodes];
+    let mut adj: Vec<Vec<usize>> = if rank == "pagerank" {
+        vec![Vec::new(); total_nodes]
+    } else {
+        Vec::new()
+    };
+
+    for e in &edges {
+        let src = e.get("src").and_then(|v| v.as_str()).unwrap_or("");
+        let dst = e.get("dst").and_then(|v| v.as_str()).unwrap_or("");
+        if let (Some(&u), Some(&v)) = (id_to_idx.get(src), id_to_idx.get(dst)) {
+            degree[u] += 1;
+            degree[v] += 1;
+            if rank == "pagerank" {
+                adj[u].push(v);
+                if u != v {
+                    adj[v].push(u);
+                }
+            }
+        }
+    }
+
+    let scores: Vec<f64> = if rank == "pagerank" && total_nodes > 0 {
+        let d = 0.85_f64;
+        let n_f = total_nodes as f64;
+        let mut pr = vec![1.0 / n_f; total_nodes];
+        let mut next = vec![0.0_f64; total_nodes];
+        for _ in 0..20 {
+            let base = (1.0 - d) / n_f;
+            let mut dangling_sum = 0.0_f64;
+            for i in 0..total_nodes {
+                next[i] = base;
+                if adj[i].is_empty() {
+                    dangling_sum += pr[i];
+                }
+            }
+            let dangling_contrib = d * dangling_sum / n_f;
+            for i in 0..total_nodes {
+                next[i] += dangling_contrib;
+                let deg = adj[i].len();
+                if deg > 0 {
+                    let share = d * pr[i] / (deg as f64);
+                    for &nbr in &adj[i] {
+                        next[nbr] += share;
+                    }
+                }
+            }
+            std::mem::swap(&mut pr, &mut next);
+        }
+        pr
+    } else {
+        degree.iter().map(|&c| c as f64).collect()
+    };
+
+    let mut order: Vec<usize> = (0..total_nodes).collect();
+    order.sort_by(|&a, &b| {
+        scores[b]
+            .partial_cmp(&scores[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| node_ids[a].cmp(node_ids[b]))
+    });
+    order.truncate(max_nodes);
+
+    let kept_set: HashSet<&str> = order.iter().map(|&i| node_ids[i]).collect();
+    let kept_nodes: Vec<Value> = order.iter().map(|&i| nodes[i].clone()).collect();
+    let kept_edges: Vec<Value> = edges
+        .into_iter()
+        .filter(|e| {
+            let src = e.get("src").and_then(|v| v.as_str()).unwrap_or("");
+            let dst = e.get("dst").and_then(|v| v.as_str()).unwrap_or("");
+            kept_set.contains(src) && kept_set.contains(dst)
+        })
+        .collect();
+
+    let mut out = skeleton.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("nodes".to_string(), Value::Array(kept_nodes));
+        obj.insert("edges".to_string(), Value::Array(kept_edges));
+        obj.insert("truncated".to_string(), json!(true));
+        obj.insert("max_nodes".to_string(), json!(max_nodes));
+        obj.insert("rank".to_string(), json!(rank));
+        obj.insert("total_nodes".to_string(), json!(total_nodes));
+        obj.insert("total_edges".to_string(), json!(total_edges));
+    }
+    out
+}
+
+#[cfg(test)]
+mod top_k_tests {
+    use super::*;
+
+    #[test]
+    fn top_k_projection_ranks_by_degree_and_pagerank() {
+        let skel = json!({
+            "layout": "force",
+            "nodes": [
+                { "id": "hub" },
+                { "id": "a" },
+                { "id": "b" },
+                { "id": "c" },
+                { "id": "iso" },
+            ],
+            "edges": [
+                { "id": "e1", "src": "hub", "dst": "a" },
+                { "id": "e2", "src": "hub", "dst": "b" },
+                { "id": "e3", "src": "hub", "dst": "c" },
+                { "id": "e4", "src": "a", "dst": "b" },
+            ]
+        });
+
+        let deg = project_top_k_skeleton(&skel, 3, "degree");
+        assert_eq!(deg["truncated"], true);
+        assert_eq!(deg["total_nodes"], 5);
+        assert_eq!(deg["total_edges"], 4);
+        assert_eq!(deg["nodes"].as_array().unwrap().len(), 3);
+        assert_eq!(deg["nodes"][0]["id"], "hub");
+        // Kept nodes are hub, a, b -> edges e1, e2, e4
+        assert_eq!(deg["edges"].as_array().unwrap().len(), 3);
+
+        let pr = project_top_k_skeleton(&skel, 2, "pagerank");
+        assert_eq!(pr["truncated"], true);
+        assert_eq!(pr["rank"], "pagerank");
+        assert_eq!(pr["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(pr["nodes"][0]["id"], "hub");
+
+        let full = project_top_k_skeleton(&skel, 10, "degree");
+        assert_eq!(full["truncated"], false);
+        assert_eq!(full["nodes"].as_array().unwrap().len(), 5);
+    }
+}
+

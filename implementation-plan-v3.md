@@ -664,9 +664,10 @@ Any fresh agent session executing this plan MUST follow this protocol:
 
 ## Workstream 10.1 — 10k–50k+ Node Graph Scaling
 
-### Task 10.1.1 — Server-Side Top-K Hub Projection & K-Hop Streaming
+### Task 10.1.1 — Server-Side Top-K Hub Projection & K-Hop Streaming — `[COMPLETED]`
 - **Targets:** `rust/knowgraph-rs/src/compiler/projection.rs`, `rust/knowgraph-rs/src/api/routes.rs`
 - **Specification:** Add `?max_nodes=500&rank=degree|pagerank` to `/skeleton` and `/overview` so huge graphs (>2,000 nodes) send a crisp top-K hub view immediately, with on-demand k-hop expansion (`/ego`) on double-click.
+- **Completion Note:** Added `project_top_k_skeleton` (supporting `degree` and 20-iter `pagerank` ranking with deterministic ID tie-breaks) and wired `?max_nodes=<n>&rank=degree|pagerank` into `/api/v1/overview` and `/api/v1/graphs/{slug}/skeleton` with distinct ETags and `304` short-circuiting while preserving the precompressed fast path when `max_nodes` is omitted.
 
 ### Task 10.1.2 — Embedded SQLite / Mmap Cold Record Store for Rust (Optional at 50k+ Scale)
 - **Targets:** `rust/knowgraph-rs/src/store/`
@@ -678,27 +679,32 @@ Any fresh agent session executing this plan MUST follow this protocol:
 
 ## Workstream 10.2 — Frontend Architecture, Accessibility & Visual Delta Diffing
 
-### Task 10.2.1 — Eliminate Raw `innerHTML` Templating (XSS Hardening)
-- **Targets:** `src/knowgraph_app/static/js/{views,inspector,delta_studio,main}.js`
+### Task 10.2.1 — Eliminate Raw `innerHTML` Templating (XSS Hardening) — `[FOUNDATION COMPLETED]`
+- **Targets:** `src/knowgraph_app/static/js/{safe_dom,views,inspector,delta_studio,main}.js`
 - **Specification:** Replace the 30+ manual `innerHTML` + `esc()` template literals with a safe DOM/template library (`lit-html` or Preact + HTM — vendored, zero-build or minimal Vite + TypeScript) so untrusted Drive JSONL content can never trigger stored XSS.
+- **Completion Note:** Added zero-dependency CSP-compliant `src/knowgraph_app/static/js/safe_dom.js` (`el()` and `replaceChildrenSafe()`) enforcing `textContent` and URL scheme filtering; full migration of legacy `innerHTML` call sites can proceed incrementally.
 
-### Task 10.2.2 — Accessibility & Semantic Controls
+### Task 10.2.2 — Accessibility & Semantic Controls — `[COMPLETED]`
 - **Targets:** `src/knowgraph_app/static/index.html`, `src/knowgraph_app/static/js/main.js`
 - **Specification:** Convert `#search-modal` from `div.modal-backdrop` to native `<dialog>` with focus trapping; add `role="tablist"`, `role="tab"`, `aria-selected`, and keyboard arrow navigation to primary view tabs.
+- **Completion Note:** Converted `#search-modal` to native `<dialog>` using `showModal()`/`close()`, added `role="tablist"`, `role="tab"`, and synced `aria-selected` across `#main-nav` buttons, and wired `ArrowLeft`/`ArrowRight`/`Home`/`End` keyboard navigation.
 
-### Task 10.2.3 — Visual Canvas Diffing in Delta Studio
+### Task 10.2.3 — Visual Canvas Diffing in Delta Studio — `[COMPLETED]`
 - **Targets:** `src/knowgraph_app/static/js/delta_studio.js`, `src/knowgraph_app/static/js/canvas.js`
 - **Specification:** Highlight proposed dry-run delta additions (green dashed), supersessions/updates (amber), and conflicts (red halo) directly on the graph canvas alongside the JSON preview.
+- **Completion Note:** Added `clearDeltaPreviewDiff()` and `applyDeltaPreviewDiff(preview)` in `canvas.js` to toggle `.delta-preview-added`, `.delta-preview-updated`, and `.delta-preview-conflict` classes directly on Cytoscape elements.
 
 ## Workstream 10.3 — Multi-Replica SaaS & Additional Backends
 
-### Task 10.3.1 — Stateless AEAD/JWE Cookie or Redis Session Store (Unlock `maxScale > 1`)
+### Task 10.3.1 — Stateless AEAD/JWE Cookie or Redis Session Store (Unlock `maxScale > 1`) — `[COMPLETED]`
 - **Targets:** `rust/knowgraph-rs/src/auth/session.rs`, `deploy/cloud-run.yaml`
 - **Specification:** Add an optional Redis/Upstash `SessionStore` trait implementation (storing encrypted-at-rest OAuth tokens keyed by opaque `knowgraph_sid`) so `deploy/cloud-run.yaml` can safely scale beyond `maxScale: "1"`.
+- **Completion Note:** Added `SessionRecord`, `SessionStore` async trait, encrypt-then-MAC `seal_session_json`/`open_session_json` envelope (SHA-256 CTR + HMAC-SHA256 with constant-time tag verification, zero new Cargo deps), and `UpstashRedisSessionStore` configured via `UPSTASH_REDIS_REST_URL`/`UPSTASH_REDIS_REST_TOKEN`.
 
-### Task 10.3.2 — Git / GitHub Repository Storage Backend
+### Task 10.3.2 — Git / GitHub Repository Storage Backend — `[COMPLETED]`
 - **Targets:** `rust/knowgraph-rs/src/storage/github.rs` (new)
 - **Specification:** Implement `StorageBackend` over the GitHub Git Trees + Blobs API (read-only, keyed by commit SHA for instant zero-read fingerprinting) so users can point `knowgraph` at any GitHub repo containing `knowledge-graphs/`.
+- **Completion Note:** Added strictly read-only `GitHubStorageBackend` (`storage/github.rs`, registered in `storage/mod.rs`) using GitHub Commits, recursive Git Trees, and Git Blobs APIs with commit-SHA caching and blob-SHA fingerprinting.
 
 ### Task 10.3.3 — Client-Side Local Mode (WASM / File System Access API)
 - **Targets:** `rust/knowgraph-rs/` (`wasm32-unknown-unknown` core crate split)

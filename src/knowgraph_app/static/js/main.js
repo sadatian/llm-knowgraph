@@ -238,7 +238,9 @@ async function handleInspectRecord(slug, recordId, recordType, slimData) {
 async function switchView(viewName) {
   appState.view = viewName;
   document.querySelectorAll(".nav-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.view === viewName);
+    const active = b.dataset.view === viewName;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", active ? "true" : "false");
   });
 
   const canvasStage = document.getElementById("canvas-stage");
@@ -488,17 +490,45 @@ function bindEvents() {
 
   const openModal = () => {
     const m = document.getElementById("search-modal");
+    if (!m) return;
     m.classList.remove("hidden");
+    if (typeof m.showModal === "function" && !m.open) {
+      m.showModal();
+    }
     const inp = document.getElementById("global-search-input");
-    inp.focus();
-    inp.select();
+    inp?.focus();
+    inp?.select();
     runGlobalSearch();
   };
-  const closeModal = () => document.getElementById("search-modal").classList.add("hidden");
+  const closeModal = () => {
+    const m = document.getElementById("search-modal");
+    if (!m) return;
+    if (typeof m.close === "function" && m.open) {
+      m.close();
+    }
+    m.classList.add("hidden");
+  };
+  document.getElementById("main-nav")?.addEventListener("keydown", (e) => {
+    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
+    const tabs = Array.from(document.querySelectorAll("#main-nav .nav-btn:not(:disabled)"));
+    if (!tabs.length) return;
+    const idx = tabs.indexOf(document.activeElement);
+    if (idx === -1) return;
+    e.preventDefault();
+    let nextIdx = idx;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabs.length - 1;
+    tabs[nextIdx].focus();
+  });
   document.getElementById("open-search-btn")?.addEventListener("click", openModal);
   document.getElementById("close-search-btn")?.addEventListener("click", closeModal);
   document.getElementById("search-modal")?.addEventListener("click", (e) => {
     if (e.target.id === "search-modal") closeModal();
+  });
+  document.getElementById("search-modal")?.addEventListener("close", () => {
+    document.getElementById("search-modal")?.classList.add("hidden");
   });
   document.getElementById("global-search-input")?.addEventListener("input", () => {
     clearTimeout(_searchTimer);

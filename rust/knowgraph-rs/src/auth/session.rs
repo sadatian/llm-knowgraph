@@ -442,4 +442,223 @@ mod tests {
         assert!(!sm.has_active_sessions_for_user("user-multi"));
         assert_eq!(purged.lock().as_slice(), &["user-multi".to_string()]);
     }
+
+    #[test]
+    fn session_envelope_roundtrip_and_tamper_rejection() {
+        let key = [0x42u8; 32];
+        let payload = br#"{"session_id":"sid-1","access_token":"secret-oauth-tok"}"#;
+        let sealed = seal_session_json(&key, payload).expect("seal succeeds");
+        assert!(!sealed.contains("secret-oauth-tok"));
+
+        let opened = open_session_json(&key, &sealed).expect("open succeeds");
+        assert_eq!(opened, payload);
+
+        // Wrong key fails
+        let bad_key = [0x99u8; 32];
+        assert!(open_session_json(&bad_key, &sealed).is_none());
+
+        // Tampered ciphertext fails MAC check
+        let mut tampered = sealed.clone();
+        let last = if tampered.ends_with('a') { 'b' } else { 'a' };
+        tampered.pop();
+        tampered.push(last);
+        assert!(open_session_json(&key, &tampered).is_none());
+    }
 }
+
+/// Serializable snapshot of a user session stored encrypted-at-rest in external SessionStore backends.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SessionRecord {
+    pub session_id: String,
+    pub csrf_token: String,
+    pub user_sub: String,
+    pub email: String,
+    pub name: String,
+    pub picture: Option<String>,
+    pub created_at: u64,
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: u64,
+    pub selected_folder_id: Option<String>,
+    pub selected_folder_name: Option<String>,
+    pub active_mode: String,
+    pub last_seen_at: u64,
+}
+
+/// Pluggable session storage trait enabling multi-replica deployments (`maxScale > 1`).
+/// OAuth access/refresh tokens MUST be encrypted at rest before leaving server memory.
+#[async_trait::async_trait]
+pub trait SessionStore: Send + Sync {
+    async fn put(&self, sid: &str, record: &SessionRecord, ttl_seconds: u64) -> Result<(), String>;
+    async fn get(&self, sid: &str) -> Result<Option<SessionRecord>, String>;
+    async fn delete(&self, sid: &str) -> Result<(), String>;
+}
+
+fn keystream_xor(key: &[u8; 32], nonce: &[u8; 16], input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    for (counter, chunk) in (0_u64..).zip(input.chunks(32)) {
+        let mut hasher = Sha256::new();
+        hasher.update(key);
+        hasher.update(nonce);
+        hasher.update(counter.to_le_bytes());
+        let block = hasher.finalize();
+        for (b, k) in chunk.iter().zip(block.iter()) {
+            out.push(b ^ k);
+        }
+    }
+    out
+}
+
+/// Encrypt-then-MAC envelope: `base64url(nonce[16] || ciphertext || hmac_sha256[32])`.
+pub fn seal_session_json(key: &[u8; 32], plaintext: &[u8]) -> Result<String, String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|e| format!("CSPRNG error: {e}"))?;
+    let ciphertext = keystream_xor(key, &nonce, plaintext);
+    let mut mac = HmacSha256::new_from_slice(key).map_err(|e| e.to_string())?;
+    mac.update(&nonce);
+    mac.update(&ciphertext);
+    let tag = mac.finalize().into_bytes();
+
+    let mut blob = Vec::with_capacity(16 + ciphertext.len() + 32);
+    blob.extend_from_slice(&nonce);
+    blob.extend_from_slice(&ciphertext);
+    blob.extend_from_slice(&tag);
+    Ok(URL_SAFE_NO_PAD.encode(blob))
+}
+
+/// Verify HMAC-SHA256 in constant time and decrypt a sealed session envelope.
+pub fn open_session_json(key: &[u8; 32], encoded: &str) -> Option<Vec<u8>> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+
+    let blob = URL_SAFE_NO_PAD.decode(encoded.as_bytes()).ok()?;
+    if blob.len() < 16 + 32 {
+        return None;
+    }
+    let (nonce_bytes, rest) = blob.split_at(16);
+    let (ciphertext, tag) = rest.split_at(rest.len() - 32);
+    let mut mac = HmacSha256::new_from_slice(key).ok()?;
+    mac.update(nonce_bytes);
+    mac.update(ciphertext);
+    let expected = mac.finalize().into_bytes();
+    if expected.as_slice().ct_eq(tag).unwrap_u8() != 1 {
+        return None;
+    }
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(nonce_bytes);
+    Some(keystream_xor(key, &nonce, ciphertext))
+}
+
+/// Upstash Redis REST API `SessionStore` implementation with encrypted-at-rest OAuth tokens.
+/// Configured via `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
+pub struct UpstashRedisSessionStore {
+    client: reqwest::Client,
+    base_url: String,
+    token: String,
+    enc_key: [u8; 32],
+    key_prefix: String,
+}
+
+impl UpstashRedisSessionStore {
+    pub fn new(
+        client: reqwest::Client,
+        base_url: String,
+        token: String,
+        secret: &[u8; 32],
+    ) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"knowgraph-session-enc-v1:");
+        hasher.update(secret);
+        let mut enc_key = [0u8; 32];
+        enc_key.copy_from_slice(&hasher.finalize());
+        Self {
+            client,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            token,
+            enc_key,
+            key_prefix: "kg:sid:".to_string(),
+        }
+    }
+
+    pub fn from_env(client: reqwest::Client, secret: &[u8; 32]) -> Option<Self> {
+        let url = std::env::var("UPSTASH_REDIS_REST_URL").ok()?;
+        let token = std::env::var("UPSTASH_REDIS_REST_TOKEN").ok()?;
+        let url = url.trim().to_string();
+        let token = token.trim().to_string();
+        if url.is_empty() || token.is_empty() {
+            return None;
+        }
+        Some(Self::new(client, url, token, secret))
+    }
+
+    fn redis_key(&self, sid: &str) -> String {
+        let digest = Sha256::digest(sid.as_bytes());
+        format!("{}{}", self.key_prefix, hex::encode(&digest[..16]))
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for UpstashRedisSessionStore {
+    async fn put(&self, sid: &str, record: &SessionRecord, ttl_seconds: u64) -> Result<(), String> {
+        let plaintext = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+        let sealed = seal_session_json(&self.enc_key, &plaintext)?;
+        let key = self.redis_key(sid);
+        let url = format!("{}/set/{key}?EX={ttl_seconds}", self.base_url);
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.token)
+            .body(sealed)
+            .send()
+            .await
+            .map_err(|e| format!("Redis SET error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Redis SET failed with HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    async fn get(&self, sid: &str) -> Result<Option<SessionRecord>, String> {
+        let key = self.redis_key(sid);
+        let url = format!("{}/get/{key}", self.base_url);
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| format!("Redis GET error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Redis GET failed with HTTP {}", resp.status()));
+        }
+        let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        let Some(encoded) = body.get("result").and_then(|v| v.as_str()) else {
+            return Ok(None);
+        };
+        let Some(plaintext) = open_session_json(&self.enc_key, encoded) else {
+            return Err("Failed to decrypt or authenticate session record".to_string());
+        };
+        let rec: SessionRecord = serde_json::from_slice(&plaintext).map_err(|e| e.to_string())?;
+        Ok(Some(rec))
+    }
+
+    async fn delete(&self, sid: &str) -> Result<(), String> {
+        let key = self.redis_key(sid);
+        let url = format!("{}/del/{key}", self.base_url);
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| format!("Redis DEL error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Redis DEL failed with HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+}
+

@@ -506,3 +506,40 @@ export function focusElement(recordId, slug = null) {
     cy.animate({ center: { eles: ele }, zoom: Math.max(cy.zoom(), 1.15) }, { duration: 220 });
   }
 }
+
+/**
+ * Highlight dry-run Delta Studio preview diffs directly on the Cytoscape canvas:
+ * - additions: green dashed border/line
+ * - updates/supersessions: amber border/line
+ * - conflicts: red halo/underlay
+ */
+export function clearDeltaPreviewDiff() {
+  if (!cy) return;
+  cy.batch(() => {
+    cy.elements(".delta-preview-added, .delta-preview-updated, .delta-preview-conflict")
+      .removeClass("delta-preview-added delta-preview-updated delta-preview-conflict");
+    cy.elements("[data-delta-preview='true']").remove();
+  });
+}
+
+export function applyDeltaPreviewDiff(preview) {
+  if (!cy || !preview || typeof preview !== "object") return;
+  clearDeltaPreviewDiff();
+  const added = Array.isArray(preview.added_ids) ? preview.added_ids : [];
+  const updated = Array.isArray(preview.updated_ids) ? preview.updated_ids : [];
+  const conflicts = Array.isArray(preview.conflict_ids) ? preview.conflict_ids : [];
+  cy.batch(() => {
+    for (const id of added) {
+      const el = cy.getElementById(id);
+      if (el && el.length > 0) el.addClass("delta-preview-added");
+    }
+    for (const id of updated) {
+      const el = cy.getElementById(id);
+      if (el && el.length > 0) el.addClass("delta-preview-updated");
+    }
+    for (const id of conflicts) {
+      const el = cy.getElementById(id);
+      if (el && el.length > 0) el.addClass("delta-preview-conflict");
+    }
+  });
+}

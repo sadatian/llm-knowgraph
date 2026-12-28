@@ -306,7 +306,50 @@ async fn get_meta(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
     json_bytes_response(&headers, bytes, Some(&etag), enc, ctx.is_private)
 }
 
-async fn get_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct OverviewQuery {
+    max_nodes: Option<usize>,
+    #[serde(default = "default_rank")]
+    rank: String,
+}
+
+fn default_rank() -> String {
+    "degree".to_string()
+}
+
+fn validate_rank(rank: &str) -> Result<(), Response> {
+    if rank != "degree" && rank != "pagerank" {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid rank (expected 'degree' or 'pagerank')",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_max_nodes(max_nodes: Option<usize>) -> Result<(), Response> {
+    if let Some(m) = max_nodes {
+        if m == 0 {
+            return Err(error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "max_nodes must be >= 1",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn get_overview(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<OverviewQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = validate_rank(&q.rank) {
+        return r;
+    }
+    if let Err(r) = validate_max_nodes(q.max_nodes) {
+        return r;
+    }
     let ctx = match resolve_context(&state, &headers, true).await {
         Ok(Some(c)) => c,
         Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
@@ -316,6 +359,24 @@ async fn get_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         Ok(s) => s,
         Err(r) => return r,
     };
+    if let Some(max_nodes) = q.max_nodes {
+        let etag = store.get_etag(
+            None,
+            Some(&format!("overview:k={max_nodes}:r={}", q.rank)),
+            Some(&ctx.tenant_key),
+        );
+        if etag_matches(
+            headers.get("if-none-match").and_then(|v| v.to_str().ok()),
+            Some(&etag),
+        ) {
+            return json_bytes_response(&headers, axum::body::Bytes::new(), Some(&etag), None, ctx.is_private);
+        }
+        let Ok(raw_val) = serde_json::from_slice::<Value>(&store.overview_supergraph.raw) else {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Invalid overview artifact");
+        };
+        let projected = crate::compiler::projection::project_top_k_skeleton(&raw_val, max_nodes, &q.rank);
+        return json_obj_response(&headers, &projected, Some(&etag), ctx.is_private);
+    }
     let (bytes, enc) = store.overview_supergraph.select(accept_encoding_str(&headers));
     let etag = store.get_etag(
         None,
@@ -331,6 +392,9 @@ struct SkeletonQuery {
     mode: String,
     #[serde(default = "default_force")]
     layout: String,
+    max_nodes: Option<usize>,
+    #[serde(default = "default_rank")]
+    rank: String,
 }
 
 fn default_folded() -> String {
@@ -355,6 +419,12 @@ async fn get_graph_skeleton(
     if !matches!(q.layout.as_str(), "force" | "hierarchical" | "concentric") {
         return error_response(StatusCode::UNPROCESSABLE_ENTITY, "Invalid layout");
     }
+    if let Err(r) = validate_rank(&q.rank) {
+        return r;
+    }
+    if let Err(r) = validate_max_nodes(q.max_nodes) {
+        return r;
+    }
     let ctx = match resolve_context(&state, &headers, true).await {
         Ok(Some(c)) => c,
         Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
@@ -375,6 +445,24 @@ async fn get_graph_skeleton(
     let Some(art) = mdata.get_skeleton(&q.layout, state.config.precompress_gzip) else {
         return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
     };
+    if let Some(max_nodes) = q.max_nodes {
+        let etag = store.get_etag(
+            Some(&slug),
+            Some(&format!("skel:{}:{}:k={max_nodes}:r={}", q.mode, q.layout, q.rank)),
+            Some(&ctx.tenant_key),
+        );
+        if etag_matches(
+            headers.get("if-none-match").and_then(|v| v.to_str().ok()),
+            Some(&etag),
+        ) {
+            return json_bytes_response(&headers, axum::body::Bytes::new(), Some(&etag), None, ctx.is_private);
+        }
+        let Ok(raw_val) = serde_json::from_slice::<Value>(&art.raw) else {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Invalid skeleton artifact");
+        };
+        let projected = crate::compiler::projection::project_top_k_skeleton(&raw_val, max_nodes, &q.rank);
+        return json_obj_response(&headers, &projected, Some(&etag), ctx.is_private);
+    }
     let (bytes, enc) = art.select(accept_encoding_str(&headers));
     let etag = store.get_etag(
         Some(&slug),

@@ -1,6 +1,7 @@
-//! Strictly read-only storage backends (LocalFS and async HTTP/2 Google Drive).
+//! Strictly read-only storage backends (LocalFS, async HTTP/2 Google Drive, and GitHub Trees/Blobs).
 
 pub mod gdrive;
+pub mod github;
 pub mod local_fs;
 
 use async_trait::async_trait;

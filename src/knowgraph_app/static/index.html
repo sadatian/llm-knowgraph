@@ -18,16 +18,16 @@
         <span>knowgraph-app</span>
         <span class="badge-ro" id="app-version">READ-ONLY</span>
       </div>
-      <nav class="nav-tabs" id="main-nav">
-        <button class="nav-btn active" data-view="meta">Meta-Graph</button>
-        <button class="nav-btn" data-view="overview">Big Image</button>
-        <button class="nav-btn" data-view="graph" id="nav-graph-btn" disabled>Subgraph</button>
-        <button class="nav-btn" data-view="table">Table</button>
-        <button class="nav-btn" data-view="deltas">Deltas</button>
-        <button class="nav-btn" data-view="audit">Audit</button>
-        <button class="nav-btn" data-view="schema">Schema</button>
-        <button class="nav-btn" data-view="archive">Archive</button>
-        <button class="nav-btn nav-btn-accent" data-view="delta-studio">Delta Studio</button>
+      <nav class="nav-tabs" id="main-nav" role="tablist" aria-label="Primary views">
+        <button class="nav-btn active" role="tab" aria-selected="true" data-view="meta">Meta-Graph</button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-view="overview">Big Image</button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-view="graph" id="nav-graph-btn" disabled>Subgraph</button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-view="table">Table</button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-view="deltas">Deltas</button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-view="audit">Audit</button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-view="schema">Schema</button>
+        <button class="nav-btn" role="tab" aria-selected="false" data-view="archive">Archive</button>
+        <button class="nav-btn nav-btn-accent" role="tab" aria-selected="false" data-view="delta-studio">Delta Studio</button>
       </nav>
     </div>
 
@@ -140,7 +140,7 @@
   </main>
 
   <!-- Global Ctrl+K FTS5 Search Modal -->
-  <div class="modal-backdrop hidden" id="search-modal">
+  <dialog class="modal-backdrop hidden" id="search-modal" aria-label="Global cross-graph search">
     <div class="modal-card">
       <div class="modal-header">
         <input type="text" id="global-search-input" class="modal-search-input" placeholder="Search nodes, edges, conflicts, properties across all graphs (SQLite FTS5)..." autocomplete="off" />
@@ -165,7 +165,7 @@
       </div>
       <div id="search-results" class="search-results"></div>
     </div>
-  </div>
+  </dialog>
 
   <!-- Google Drive OAuth Login & Directory Picker Modal -->
   <dialog id="gdrive-dialog" class="gdrive-dialog" closedby="any" aria-labelledby="gdrive-dialog-title">
