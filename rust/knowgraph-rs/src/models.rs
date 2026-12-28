@@ -1,7 +1,7 @@
 //! Schema v1.1.1 constants, regex validators, and compile-time record validation.
 
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -258,8 +258,30 @@ pub fn validate_record_model(record_type: &str, data: &Map<String, Value>) -> Ve
     errs
 }
 
-fn default_actor() -> String {
-    "user".to_string()
+/// Allowed actor values for Delta Draft Studio submissions (matching Python Literal["user", "gemini", "script"]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeltaActor {
+    #[default]
+    User,
+    Gemini,
+    Script,
+}
+
+impl DeltaActor {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Gemini => "gemini",
+            Self::Script => "script",
+        }
+    }
+}
+
+impl std::fmt::Display for DeltaActor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 fn default_source_chat() -> String {
@@ -274,8 +296,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DeltaDraftRequest {
     pub target_graph: String,
-    #[serde(default = "default_actor")]
-    pub actor: String,
+    #[serde(default)]
+    pub actor: DeltaActor,
     #[serde(default = "default_source_chat")]
     pub source_chat: String,
     pub summary: String,
@@ -309,5 +331,39 @@ mod tests {
         assert!(xref_re().is_match("xref:beta_domain:concept:drift"));
         assert!(delta_filename_re().is_match("alpha_pipeline__20260102T000000Z__user.jsonl"));
         assert!(archive_filename_re().is_match("alpha_pipeline__archived_20260101T000000Z.jsonl"));
+    }
+
+    #[test]
+    fn test_delta_actor_deserialization() {
+        let default_req: DeltaDraftRequest = serde_json::from_str(
+            r#"{"target_graph":"alpha_pipeline","summary":"test"}"#,
+        )
+        .unwrap();
+        assert_eq!(default_req.actor, DeltaActor::User);
+        assert_eq!(default_req.actor.to_string(), "user");
+
+        let gemini_req: DeltaDraftRequest = serde_json::from_str(
+            r#"{"target_graph":"alpha_pipeline","actor":"gemini","summary":"test"}"#,
+        )
+        .unwrap();
+        assert_eq!(gemini_req.actor, DeltaActor::Gemini);
+        assert_eq!(gemini_req.actor.to_string(), "gemini");
+
+        let script_req: DeltaDraftRequest = serde_json::from_str(
+            r#"{"target_graph":"alpha_pipeline","actor":"script","summary":"test"}"#,
+        )
+        .unwrap();
+        assert_eq!(script_req.actor, DeltaActor::Script);
+        assert_eq!(script_req.actor.to_string(), "script");
+
+        let bad_req: Result<DeltaDraftRequest, _> = serde_json::from_str(
+            r#"{"target_graph":"alpha_pipeline","actor":"../../evil","summary":"test"}"#,
+        );
+        assert!(bad_req.is_err());
+
+        let upper_req: Result<DeltaDraftRequest, _> = serde_json::from_str(
+            r#"{"target_graph":"alpha_pipeline","actor":"User","summary":"test"}"#,
+        );
+        assert!(upper_req.is_err());
     }
 }

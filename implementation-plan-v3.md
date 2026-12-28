@@ -1,6 +1,6 @@
 # `llm-knowgraph` — Implementation Plan v3.0 (Hardening, Efficiency & Single-Runtime Consolidation)
 
-- **Status:** `IN_PROGRESS` — **Phase 5 `[COMPLETED]`** (2026-12-27); **Phase 6** next (`READY_FOR_HANDOFF`)
+- **Status:** `IN_PROGRESS` — **Phases 5 & 6 `[COMPLETED]`** (2026-12-27); **Phase 7** next (`READY_FOR_HANDOFF`)
 - **Supersedes / Continues:** [`implementation-plan-v2.md`](./implementation-plan-v2.md)
 - **Source Inputs:** Synthesized from 3 independent red-team audits (Completeness & Alignment, Redundancy/Compute/Performance, Mile-High Strategic Architecture) + Architectural Decisions `D1–D3`.
 
@@ -229,13 +229,21 @@ Any fresh agent session executing this plan MUST follow this protocol:
 
 ---
 
-# Phase 6 — Security Hardening, Input Parity, Supply Chain & CI Verification Gate (`P0/P1`)
+# Phase 6 — Security Hardening, Input Parity, Supply Chain & CI Verification Gate (`P0/P1`) — `[COMPLETED]`
 
 **Goal:** Close every security, validation, supply-chain, and CI blind spot so parity and security invariants are mechanically enforced on every commit.
 
-## Workstream 6.1 — Rust Input Validation, SSRF & CSRF Parity
+> **Phase 6 Verification Summary (2026-12-27):**
+> - **Python:** `uv run --extra dev --extra gdrive python -m pytest -v` → **76 passed, 1 warning** (includes `test_ws61_validation.py`, `test_ws62_security_posture.py`, `test_rust_parity.py`, and 11 scaling/latency benchmarks in `test_benchmarks.py`).
+> - **Strict Parity Gate:** `KNOWGRAPH_REQUIRE_RUST_PARITY=1 uv run --extra dev --extra gdrive python -m pytest tests/test_rust_parity.py -v` → **1 passed, 0 skipped**.
+> - **Rust:** `cargo test` & `cargo test --no-default-features` → **19 unit + 2 integration + 18 `security_isolation_test` = 39 passed, 0 failed** (target ≥ 25); `cargo clippy --no-default-features --all-targets -- -D warnings` → **0 warnings, 0 errors**.
+> - **Lint / JS / Supply Chain:** `uv run --extra dev ruff check src tests` → **All checks passed!**; `node --check` passed on all 9 app JS files + all 6 vendored JS files; `rg "unpkg\.com" src/knowgraph_app/static/ --glob '!**/VENDOR_VERSIONS.md'` → **0 matches**.
+> - **Docs / Config:** `KNOWGRAPH_REQUIRE_AUTH` synced across `config.py`, `config.rs`, `deploy/cloud-run.yaml`, `render.yaml`, `.env.example`, and `README.md`.
+> - **CodeGraph:** `codegraph sync` synced cleanly (19 changed files in initial pass + 2 clippy-fix files).
 
-### Task 6.1.1 — Enforce Strict Query & Payload Validation Parity in Rust (`M1`)
+## Workstream 6.1 — Rust Input Validation, SSRF & CSRF Parity — `[COMPLETED]`
+
+### Task 6.1.1 — Enforce Strict Query & Payload Validation Parity in Rust (`M1`) — `[COMPLETED]`
 - **Targets:**
   - `rust/knowgraph-rs/src/api/routes.rs` (lines 294–762)
   - `rust/knowgraph-rs/src/models.rs` (`DeltaDraftRequest`, lines 275–286)
@@ -244,65 +252,73 @@ Any fresh agent session executing this plan MUST follow this protocol:
   1. Validate `mode` (`"folded" | "canonical"`), `sort_dir` (`"asc" | "desc"`), `hops` (`1..=2`), `min_confidence` (`0.0..=1.0`), `offset` (`>= 0`), `limit` (`1..=500` for records, `1..=200` for search), `src`/`dst` (non-empty), and `line_start`/`line_end` (`>= 1`, `line_end >= line_start`), returning `422 Unprocessable Entity` (matching Python FastAPI) on invalid input instead of silently coercing.
   2. Change `DeltaDraftRequest.actor` from `String` to a typed enum `enum DeltaActor { User, Gemini, Script }` (`#[serde(rename_all = "lowercase")]`) so untrusted strings cannot be interpolated into `suggested_filename`.
 - **Verification:** `tests/test_rust_parity.py` asserts identical `422` responses for invalid query params and invalid `actor` values across Python and Rust.
+- **Completion Note:** Added `validate_mode`, `validate_sort_dir`, `validate_min_confidence`, `validate_non_empty`, and `validate_line_bounds` returning `422` across `routes.rs`, switched numeric query fields to `i64` so negatives return `422`, and replaced `DeltaDraftRequest.actor: String` with `pub enum DeltaActor { User, Gemini, Script }` (`#[serde(rename_all = "lowercase", default)]`). `delta_studio.rs` required no edits. Covered by 5 Rust unit tests.
 
-### Task 6.1.2 — Validate `token_uri` Against `ALLOWED_GOOGLE_HOSTS` in Rust `ServerTokenProvider` (`L1`)
+### Task 6.1.2 — Validate `token_uri` Against `ALLOWED_GOOGLE_HOSTS` in Rust `ServerTokenProvider` (`L1`) — `[COMPLETED]`
 - **Targets:** `rust/knowgraph-rs/src/storage/gdrive.rs` (`ServerTokenProvider::access_token` lines 191, 232)
 - **Specification:** Apply the same `validate_google_endpoint_url()` host allowlist check used in `auth/oauth.rs:101,109` before posting credentials/assertions to `token_uri` loaded from token or service-account JSON.
 - **Verification:** Rust unit test rejects a crafted `token_uri: "https://evil.example.com/token"` with a security error.
+- **Completion Note:** Added `ALLOWED_GOOGLE_HOSTS` and `validate_google_endpoint_url()` in `storage/gdrive.rs` and enforced it before both `AuthorizedUser` refresh and `ServiceAccount` JWT exchanges in `ServerTokenProvider::access_token`. Covered by 2 Rust unit tests.
 
-### Task 6.1.3 — Enforce `Sec-Fetch-Site: cross-site` Consistently on `auth_routes` (`M3`)
+### Task 6.1.3 — Enforce `Sec-Fetch-Site: cross-site` Consistently on `auth_routes` (`M3`) — `[COMPLETED]`
 - **Targets:** `src/knowgraph_app/api/auth_routes.py`, `rust/knowgraph-rs/src/api/auth_routes.rs`
 - **Specification:** Reject `Sec-Fetch-Site: cross-site` on state-changing `POST` endpoints (`/api/v1/auth/gdrive/logout`, `/api/v1/gdrive/select`, `/api/v1/gdrive/reset`) in both runtimes (in addition to `X-CSRF-Token`), matching `routes.py`/`routes.rs`.
 - **Verification:** Tests in `test_security_isolation.py` and Rust integration tests confirm `403` on cross-site `POST` to auth endpoints.
+- **Completion Note:** Added case-insensitive `Sec-Fetch-Site: cross-site` → `403` rejection in both runtimes across all 3 existing POST auth routes: `/api/v1/auth/gdrive/logout`, `/api/v1/gdrive/select`, and `/api/v1/gdrive/use-local`. *(Deviation: neither runtime defines `/api/v1/gdrive/reset`; `/api/v1/gdrive/use-local` is the actual 3rd POST route.)* Covered by 12 tests in `tests/test_ws61_validation.py` and `test_reject_cross_site_header` in Rust.
 
 ---
 
-## Workstream 6.2 — Cloud Deployment Security Posture & Abuse Protection
+## Workstream 6.2 — Cloud Deployment Security Posture & Abuse Protection — `[COMPLETED]`
 
-### Task 6.2.1 — Fix Horizontal Scaling & Cookie Security in `deploy/cloud-run.yaml` & `render.yaml`
+### Task 6.2.1 — Fix Horizontal Scaling & Cookie Security in `deploy/cloud-run.yaml` & `render.yaml` — `[COMPLETED]`
 - **Targets:** `deploy/cloud-run.yaml`, `render.yaml`
 - **Specification:**
   1. Pin `deploy/cloud-run.yaml` `autoscaling.knative.dev/maxScale: "1"` (with a clear comment referencing Phase `10.3.1` stateless/Redis sessions) so in-memory OAuth PKCE transactions and sessions never fail across replicas.
   2. Set `KNOWGRAPH_COOKIE_SECURE: "true"` in both `render.yaml` and `deploy/cloud-run.yaml`.
   3. Add `KNOWGRAPH_SESSION_SECRET` (`generateValue: true` in `render.yaml`; Secret Manager ref in `deploy/cloud-run.yaml`) so restarts/redeployments don't silently use ephemeral random secrets unless intended.
 - **Verification:** YAML validation + manifest inspection confirming `maxScale: "1"`, `KNOWGRAPH_COOKIE_SECURE: "true"`, and `KNOWGRAPH_SESSION_SECRET`.
+- **Completion Note:** Updated both manifests with `KNOWGRAPH_COOKIE_SECURE: "true"`, `KNOWGRAPH_SESSION_SECRET` (`secretKeyRef` in Cloud Run, `generateValue: true` in Render), `KNOWGRAPH_REQUIRE_AUTH: "true"`, and `maxScale: "1"` (with Phase `10.3.1` comment) in `deploy/cloud-run.yaml`. Verified in `tests/test_ws62_security_posture.py`.
 
-### Task 6.2.2 — Add Request Body Limits & Per-IP / Per-Session Rate Limiting on Expensive Endpoints
+### Task 6.2.2 — Add Request Body Limits & Per-IP / Per-Session Rate Limiting on Expensive Endpoints — `[COMPLETED]`
 - **Targets:** `rust/knowgraph-rs/src/api/mod.rs`, `src/knowgraph_app/api/app.py`
 - **Specification:**
   1. Enforce `DefaultBodyLimit::max(2 * 1024 * 1024)` (2 MiB) in Axum (and equivalent body-size guard in FastAPI) to prevent memory exhaustion on `POST /api/v1/delta-studio/validate`.
   2. Add a lightweight in-memory token-bucket rate limiter (keyed by session ID or client IP) on CPU/I/O-heavy routes: `POST /api/v1/reload` (e.g., 6/min), `GET /api/v1/graphs/{slug}/replay` (e.g., 60/min), and `POST /api/v1/delta-studio/validate` (e.g., 30/min), returning `429 Too Many Requests` with `Retry-After`.
 - **Verification:** Integration tests confirm oversized body returns `413` and burst requests return `429`.
+- **Completion Note:** Enforced 2 MiB body limit (`413`) and thread-safe bounded token-bucket rate limiter (max 4,096 buckets, stale eviction >600 s; `/reload` 6/min, `/replay` 60/min, `/delta-studio/validate` 30/min → `429` + `Retry-After`) in both `app.py` and `mod.rs`. Fixed `clippy::eq_op` (`60.0 / 60.0` → `1.0`) in coordinator pass. Verified in `tests/test_ws62_security_posture.py` and Rust unit tests.
 
-### Task 6.2.3 — Guard Public Exposure of Server-Wide Drive Token (`default_ctx`)
+### Task 6.2.3 — Guard Public Exposure of Server-Wide Drive Token (`default_ctx`) — `[COMPLETED]`
 - **Targets:** `src/knowgraph_app/config.py`, `rust/knowgraph-rs/src/config.rs`, `render.yaml`, `deploy/cloud-run.yaml`
 - **Specification:**
   1. Add `KNOWGRAPH_REQUIRE_AUTH=true|false` (default `false` for local dev, documented and recommended `true` for cloud multi-tenant deployments).
   2. When `KNOWGRAPH_REQUIRE_AUTH=true`, require an authenticated `knowgraph_sid` session on all `/api/v1/*` data routes (exempting `/healthz`, `/readyz`, `/api/v1/health`, and `/api/v1/auth/gdrive/*`), preventing accidental public exposure of a server-wide `KNOWGRAPH_GDRIVE_TOKEN_JSON` folder.
 - **Verification:** Unit test verifies unauthenticated `GET /api/v1/meta` returns `401` when `KNOWGRAPH_REQUIRE_AUTH=true`.
+- **Completion Note:** Added `require_auth` (`KNOWGRAPH_REQUIRE_AUTH`, default `false`) to `config.py`/`config.rs`, middleware guards to `app.py`/`mod.rs`, and docs/env entries in `.env.example` and `README.md`. Fixed `clippy::field_reassign_with_default` in `mod.rs` test during coordinator pass.
 
 ---
 
-## Workstream 6.3 — Frontend Supply-Chain Hardening
+## Workstream 6.3 — Frontend Supply-Chain Hardening — `[COMPLETED]`
 
-### Task 6.3.1 — Vendor Cytoscape & Layout Scripts Locally Under `/static/vendor/` & Lazy-Load Dynamic Layouts
+### Task 6.3.1 — Vendor Cytoscape & Layout Scripts Locally Under `/static/vendor/` & Lazy-Load Dynamic Layouts — `[COMPLETED]`
 - **Targets:** `src/knowgraph_app/static/index.html` (lines 10–15), `src/knowgraph_app/static/js/canvas.js`, `src/knowgraph_app/static/vendor/` (new)
 - **Specification:**
   1. Download and vendor exact pinned minified builds of `cytoscape.min.js` + the 5 dynamic layout plugins (`layout-base`, `cose-base`, `cytoscape-fcose`, `dagre`, `cytoscape-dagre`) under `src/knowgraph_app/static/vendor/` with a `VENDOR_VERSIONS.md` containing exact versions, licenses, and SHA-384 hashes.
   2. Load **only** `/static/vendor/cytoscape.min.js` eagerly in `index.html`.
   3. Dynamically inject the 5 layout plugin `<script>` tags on demand in `canvas.js` **only** when the user explicitly selects `"Dynamic fCoSE"` or `"Dynamic Dagre"` (saving ~200+ KB and 5 HTTP requests on initial load).
 - **Verification:** `rg "unpkg\.com" src/knowgraph_app/static/` returns zero matches; offline browser load renders canvas with 0 network failures.
+- **Completion Note:** Vendored all 6 pinned MIT-licensed builds (`cytoscape` 3.30.2, `layout-base` 2.0.1, `cose-base` 2.2.0, `cytoscape-fcose` 2.2.0, `dagre` 0.8.5, `cytoscape-dagre` 2.5.0) with SHA-384 hashes in `VENDOR_VERSIONS.md`. Updated `index.html` to load only `cytoscape.min.js` eagerly and `canvas.js` to lazy-load plugin scripts in strict dependency order with cached Promises and `cose` fallback. Zero `unpkg.com` code references remain.
 
-### Task 6.3.2 — Tighten Content-Security-Policy to `script-src 'self'`
+### Task 6.3.2 — Tighten Content-Security-Policy to `script-src 'self'` — `[COMPLETED]`
 - **Targets:** `src/knowgraph_app/api/app.py` (line 249), `rust/knowgraph-rs/src/api/mod.rs` (line 181)
 - **Specification:** Remove `https://unpkg.com` from `script-src` in both Python and Rust CSP headers so `script-src 'self'` is strictly enforced.
 - **Verification:** `tests/test_cloud_and_hardening.py` and Rust tests assert `script-src 'self'` without `unpkg.com`.
+- **Completion Note:** Removed `https://unpkg.com` from CSP `script-src` in both `app.py` and `mod.rs` (`CSP_HEADER_VALUE`). Verified by `test_csp_header_tightened_to_script_src_self` (Python) and `csp_enforces_script_src_self_without_unpkg` (Rust).
 
 ---
 
-## Workstream 6.4 — CI Parity Gate, Rust Security Tests & CI Caching (`H5`)
+## Workstream 6.4 — CI Parity Gate, Rust Security Tests & CI Caching (`H5`) — `[COMPLETED]`
 
-### Task 6.4.1 — Add Rust Unit & Integration Tests for OAuth, CSRF, Cookie Signing & Multi-User Isolation
+### Task 6.4.1 — Add Rust Unit & Integration Tests for OAuth, CSRF, Cookie Signing & Multi-User Isolation — `[COMPLETED]`
 - **Targets:** `rust/knowgraph-rs/tests/security_isolation_test.rs` (new), `rust/knowgraph-rs/src/auth/*.rs`
 - **Specification:** Port the full security test suite from `tests/test_security_isolation.py` and `tests/test_gdrive_auth.py` to Rust, covering:
   - PKCE S256 generation/verification & single-use state nonce replay rejection
@@ -312,23 +328,26 @@ Any fresh agent session executing this plan MUST follow this protocol:
   - Zero cross-user leakage across `TenantManager`, ETags, `304`, `/reload`, `/raw`, `/archive`, `/search`
   - Re-authentication token rebinding (`Task 5.3.1`) & logout cache purge (`Task 5.3.4`)
 - **Verification:** `(cd rust/knowgraph-rs && cargo test)` passes with ≥ 25 tests.
+- **Completion Note:** Added 18 integration tests in `rust/knowgraph-rs/tests/security_isolation_test.rs` (plus minimal `pub fn insert_context` helper in `src/auth/tenant.rs`), bringing the crate total to **39 passing tests** (19 unit + 2 integration + 18 security isolation). Fixed `clippy::unnecessary_to_owned` in coordinator pass.
 
-### Task 6.4.2 — Expand `tests/test_rust_parity.py` to Cover All 26 Endpoints & Error Codes
+### Task 6.4.2 — Expand `tests/test_rust_parity.py` to Cover All 26 Endpoints & Error Codes — `[COMPLETED]`
 - **Targets:** `tests/test_rust_parity.py`
 - **Specification:**
   1. Expand parity assertions to cover `/api/v1/schema`, `/api/v1/graphs/{slug}/records` (pagination/filtering/sorting), `/api/v1/graphs/{slug}/raw`, `/api/v1/archive/{filename}`, `/api/v1/reload`, `mode=canonical` across `audit`/`records`/`ego`/`path`, search facets, `400`/`401`/`403`/`404`/`422` error status codes, `br`/`gzip` negotiation, and mocked OAuth/Drive route shapes.
   2. Add `--strict-parity` / env `KNOWGRAPH_REQUIRE_RUST_PARITY=1` mode that **fails** instead of calling `pytest.skip()` if the Rust binary is missing.
 - **Verification:** `KNOWGRAPH_REQUIRE_RUST_PARITY=1 uv run pytest tests/test_rust_parity.py -v` passes with 0 skips.
+- **Completion Note:** Fixed pre-existing `ruff I001` import order, added `KNOWGRAPH_REQUIRE_RUST_PARITY=1` fail-on-skip gate, and expanded parity assertions across all core/auth/error/compression endpoints. Passed cleanly with 0 skips.
 
-### Task 6.4.3 — Wire Cross-Runtime Parity & `--no-default-features` into `.github/workflows/ci.yml`
+### Task 6.4.3 — Wire Cross-Runtime Parity & `--no-default-features` into `.github/workflows/ci.yml` — `[COMPLETED]`
 - **Targets:** `.github/workflows/ci.yml`
 - **Specification:**
   1. In `rust-test-and-pico-docker`, run **both** `cargo test` AND `cargo test --no-default-features` + `cargo clippy --no-default-features --all-targets -- -D warnings` (testing the exact `Dockerfile.render` feature set).
   2. Add a `cross-runtime-parity` job (or run inside `rust-test-and-pico-docker`) that builds `knowgraph-rs` and executes `KNOWGRAPH_REQUIRE_RUST_PARITY=1 uv run pytest tests/test_rust_parity.py -v`.
   3. Add security dependency checks: `cargo audit` (or `cargo deny`) and `uv run pip-audit`.
 - **Verification:** Inspect workflow YAML + run all CI commands locally.
+- **Completion Note:** Added `--no-default-features` test & clippy gates, dedicated `cross-runtime-parity` job, and `security-audit` job (`pip-audit` + `rustsec/audit-check@v2`) to `.github/workflows/ci.yml`. YAML validated (6 jobs).
 
-### Task 6.4.4 — Add CI Caching & Expand Benchmarks (60–75% Faster CI)
+### Task 6.4.4 — Add CI Caching & Expand Benchmarks (60–75% Faster CI) — `[COMPLETED]`
 - **Targets:** `.github/workflows/ci.yml`, `tests/test_benchmarks.py`
 - **Specification:**
   1. Add `enable-cache: true` to `astral-sh/setup-uv@v4`.
@@ -337,6 +356,7 @@ Any fresh agent session executing this plan MUST follow this protocol:
   4. Move `ruff check` out of the Python 3.12/3.13 matrix into a single lint step.
   5. Refactor `tests/test_benchmarks.py` to use a session-scoped compiled fixture and add scaling benchmarks ($N = 500, 1000$ nodes) for layout, audit, `/replay`, and Rust loopback latency.
 - **Verification:** `uv run pytest tests/test_benchmarks.py -v`
+- **Completion Note:** Added `setup-uv` caching, `rust-cache@v2`, Docker Buildx GHA caching, and standalone `lint` job in `ci.yml`. Refactored `tests/test_benchmarks.py` with session-scoped fixtures and $N = 500, 1000$ scaling + Rust loopback `/meta` benchmarks (all 11 benchmarks passed in full pytest run; baseline `audit[1000]` ~15 ms, `layout[1000]` ~2.38 s, `replay[1000]` ~1.78 s, Rust loopback `/meta` ~1.24 ms).
 
 ---
 

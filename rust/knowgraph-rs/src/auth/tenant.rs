@@ -156,6 +156,13 @@ impl TenantManager {
         self.contexts.write().retain(|(sub, _), _| sub != user_sub);
         self.token_providers.write().retain(|(sub, _), _| sub != user_sub);
     }
+
+    /// Insert a pre-built tenant context directly (for deterministic isolation tests).
+    pub fn insert_context(&self, user_sub: &str, folder_id: &str, ctx: Arc<TenantContext>) {
+        self.contexts
+            .write()
+            .insert((user_sub.to_string(), folder_id.to_string()), ctx);
+    }
 }
 
 #[cfg(test)]

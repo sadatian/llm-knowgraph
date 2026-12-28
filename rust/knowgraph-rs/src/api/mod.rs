@@ -4,10 +4,10 @@ pub mod auth_routes;
 pub mod routes;
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{
     self, HeaderName, HeaderValue, ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE,
-    COOKIE, ETAG, IF_NONE_MATCH, PRAGMA, VARY,
+    COOKIE, ETAG, IF_NONE_MATCH, PRAGMA, RETRY_AFTER, VARY,
 };
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -15,10 +15,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use bytes::Bytes;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
@@ -31,12 +33,106 @@ use crate::storage::create_storage_backend;
 use crate::store::compiled::StoreHandle;
 use crate::VERSION;
 
+pub const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+const RATE_LIMIT_MAX_BUCKETS: usize = 4096;
+const RATE_LIMIT_STALE_DURATION: Duration = Duration::from_secs(600);
+pub const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+/// Thread-safe bounded in-memory token-bucket rate limiter.
+pub struct TokenBucketLimiter {
+    buckets: Mutex<HashMap<(String, String), (f64, Instant)>>,
+    max_buckets: usize,
+    stale_after: Duration,
+}
+
+impl Default for TokenBucketLimiter {
+    fn default() -> Self {
+        Self::new(RATE_LIMIT_MAX_BUCKETS, RATE_LIMIT_STALE_DURATION)
+    }
+}
+
+impl TokenBucketLimiter {
+    pub fn new(max_buckets: usize, stale_after: Duration) -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            max_buckets,
+            stale_after,
+        }
+    }
+
+    /// Consume 1 token for `(rule, key)`. Returns `Ok(())` if allowed, or `Err(retry_after_secs)`.
+    pub fn allow(
+        &self,
+        rule: &str,
+        key: &str,
+        capacity: f64,
+        refill_per_sec: f64,
+        now: Instant,
+    ) -> Result<(), u64> {
+        let mut map = self.buckets.lock();
+        if map.len() >= self.max_buckets {
+            map.retain(|_, (_, last_ts)| now.saturating_duration_since(*last_ts) <= self.stale_after);
+            if map.len() >= self.max_buckets {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (_, last_ts))| *last_ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+        }
+
+        let bucket_key = (rule.to_string(), key.to_string());
+        let (tokens, last_ts) = map.get(&bucket_key).copied().unwrap_or((capacity, now));
+        let elapsed = now.saturating_duration_since(last_ts).as_secs_f64();
+        let refilled = (tokens + elapsed * refill_per_sec).min(capacity);
+        if refilled >= 1.0 {
+            map.insert(bucket_key, (refilled - 1.0, now));
+            Ok(())
+        } else {
+            map.insert(bucket_key, (refilled, now));
+            let wait_secs = ((1.0 - refilled) / refill_per_sec).ceil().max(1.0) as u64;
+            Err(wait_secs)
+        }
+    }
+}
+
+pub fn rate_limit_rule(method: &Method, path: &str) -> Option<(&'static str, f64, f64)> {
+    if *method == Method::POST && path == "/api/v1/reload" {
+        Some(("reload", 6.0, 6.0 / 60.0))
+    } else if *method == Method::GET
+        && path.starts_with("/api/v1/graphs/")
+        && path.ends_with("/replay")
+    {
+        Some(("replay", 60.0, 1.0))
+    } else if *method == Method::POST && path == "/api/v1/delta-studio/validate" {
+        Some(("validate", 30.0, 30.0 / 60.0))
+    } else {
+        None
+    }
+}
+
+pub fn is_auth_exempt_path(path: &str) -> bool {
+    if !path.starts_with("/api/v1/") {
+        return true;
+    }
+    if path == "/api/v1/health" {
+        return true;
+    }
+    if path == "/api/v1/auth/gdrive" || path.starts_with("/api/v1/auth/gdrive/") {
+        return true;
+    }
+    false
+}
+
 pub struct AppState {
     pub config: AppConfig,
     pub http_client: reqwest::Client,
     pub oauth_client: GDriveOAuthClient,
     pub session_manager: Arc<SessionManager>,
     pub tenant_manager: Arc<TenantManager>,
+    pub rate_limiter: TokenBucketLimiter,
     pub ready: AtomicBool,
     pub build_error: RwLock<Option<String>>,
 }
@@ -135,6 +231,7 @@ pub async fn init_app_state(config: AppConfig, auto_build: bool) -> Arc<AppState
         oauth_client,
         session_manager,
         tenant_manager,
+        rate_limiter: TokenBucketLimiter::default(),
         ready: AtomicBool::new(initial_ready),
         build_error: RwLock::new(initial_error),
     })
@@ -155,7 +252,17 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     }
 
     // Dynamic compression for non-precompressed responses (skips already-encoded responses)
-    app = app.layer(CompressionLayer::new().br(true).gzip(true));
+    app = app
+        .layer(CompressionLayer::new().br(true).gzip(true))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            rate_limit_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_auth_middleware,
+        ))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES));
 
     if !state.config.cors_origins.is_empty() {
         let origins: Vec<HeaderValue> = state
@@ -175,6 +282,63 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+async fn require_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if state.config.require_auth && !is_auth_exempt_path(req.uri().path()) {
+        let cookie = extract_cookie(req.headers(), SESSION_COOKIE);
+        if state
+            .session_manager
+            .get_session(cookie.as_deref())
+            .await
+            .is_none()
+        {
+            return error_response(StatusCode::UNAUTHORIZED, "Authentication required");
+        }
+    }
+    next.run(req).await
+}
+
+async fn rate_limit_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Some((rule, capacity, refill_per_sec)) = rate_limit_rule(req.method(), req.uri().path())
+    {
+        let key = if let Some(sid) =
+            extract_cookie(req.headers(), SESSION_COOKIE).filter(|s| !s.is_empty())
+        {
+            format!("sid:{sid}")
+        } else if let Some(xff) = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            format!("ip:{xff}")
+        } else {
+            "ip:unknown".to_string()
+        };
+        if let Err(retry_after) =
+            state
+                .rate_limiter
+                .allow(rule, &key, capacity, refill_per_sec, Instant::now())
+        {
+            let mut resp = error_response(StatusCode::TOO_MANY_REQUESTS, "Too many requests");
+            if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(RETRY_AFTER, hv);
+            }
+            return resp;
+        }
+    }
+    next.run(req).await
+}
+
 async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
@@ -192,11 +356,7 @@ async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response
         .or_insert_with(|| HeaderValue::from_static("camera=(), microphone=(), geolocation=()"));
     headers
         .entry(HeaderName::from_static("content-security-policy"))
-        .or_insert_with(|| {
-            HeaderValue::from_static(
-                "default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
-            )
-        });
+        .or_insert_with(|| HeaderValue::from_static(CSP_HEADER_VALUE));
     resp
 }
 
@@ -503,4 +663,110 @@ pub fn append_private_no_store(headers: &mut HeaderMap) {
     );
     headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     headers.insert(header::VARY, HeaderValue::from_static("Cookie"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    #[test]
+    fn csp_enforces_script_src_self_without_unpkg() {
+        assert!(CSP_HEADER_VALUE.contains("script-src 'self';"));
+        assert!(!CSP_HEADER_VALUE.contains("unpkg.com"));
+    }
+
+    #[test]
+    fn auth_exempt_paths_match_spec() {
+        assert!(is_auth_exempt_path("/healthz"));
+        assert!(is_auth_exempt_path("/readyz"));
+        assert!(is_auth_exempt_path("/"));
+        assert!(is_auth_exempt_path("/static/app.js"));
+        assert!(is_auth_exempt_path("/api/v1/health"));
+        assert!(is_auth_exempt_path("/api/v1/auth/gdrive/status"));
+        assert!(is_auth_exempt_path("/api/v1/auth/gdrive/login"));
+        assert!(!is_auth_exempt_path("/api/v1/meta"));
+        assert!(!is_auth_exempt_path("/api/v1/graphs"));
+        assert!(!is_auth_exempt_path("/api/v1/reload"));
+    }
+
+    #[test]
+    fn rate_limit_rules_match_spec() {
+        assert_eq!(
+            rate_limit_rule(&Method::POST, "/api/v1/reload"),
+            Some(("reload", 6.0, 6.0 / 60.0))
+        );
+        assert_eq!(
+            rate_limit_rule(&Method::GET, "/api/v1/graphs/demo/replay"),
+            Some(("replay", 60.0, 60.0 / 60.0))
+        );
+        assert_eq!(
+            rate_limit_rule(&Method::POST, "/api/v1/delta-studio/validate"),
+            Some(("validate", 30.0, 30.0 / 60.0))
+        );
+        assert_eq!(rate_limit_rule(&Method::GET, "/api/v1/meta"), None);
+    }
+
+    #[test]
+    fn token_bucket_limits_refills_and_bounds() {
+        let limiter = TokenBucketLimiter::new(2, Duration::from_secs(600));
+        let t0 = Instant::now();
+        for _ in 0..6 {
+            assert_eq!(limiter.allow("reload", "ip:1.2.3.4", 6.0, 6.0 / 60.0, t0), Ok(()));
+        }
+        let err = limiter.allow("reload", "ip:1.2.3.4", 6.0, 6.0 / 60.0, t0);
+        assert!(matches!(err, Err(s) if s >= 1));
+
+        // After 10 seconds, 1 token should have refilled (6/min = 0.1/sec)
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(limiter.allow("reload", "ip:1.2.3.4", 6.0, 6.0 / 60.0, t1), Ok(()));
+        assert!(limiter.allow("reload", "ip:1.2.3.4", 6.0, 6.0 / 60.0, t1).is_err());
+
+        // Adding distinct keys stays bounded at max_buckets = 2
+        assert_eq!(limiter.allow("reload", "ip:2", 6.0, 0.1, t1), Ok(()));
+        assert_eq!(limiter.allow("reload", "ip:3", 6.0, 0.1, t1), Ok(()));
+        assert!(limiter.buckets.lock().len() <= 2);
+    }
+
+    #[tokio::test]
+    async fn require_auth_guards_data_routes_and_exempts_health_and_oauth() {
+        let cfg = AppConfig {
+            require_auth: true,
+            root: std::path::PathBuf::from("/nonexistent-ws62-test-root"),
+            ..AppConfig::default()
+        };
+        let state = init_app_state(cfg, false).await;
+        let app = create_router(state);
+
+        // /api/v1/meta -> 401 with tightened CSP
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/meta")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("script-src 'self';"));
+        assert!(!csp.contains("unpkg.com"));
+
+        // Exempt routes are not blocked with 401
+        for uri in ["/healthz", "/api/v1/health", "/api/v1/auth/gdrive/status"] {
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_ne!(r.status(), StatusCode::UNAUTHORIZED, "uri={uri}");
+        }
+    }
 }

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import threading
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,7 +25,7 @@ from knowgraph_app._json import dumps_bytes
 from knowgraph_app.api.auth_routes import auth_router
 from knowgraph_app.api.routes import router as v1_router
 from knowgraph_app.auth.oauth import GDriveOAuthClient, GDriveOAuthConfig
-from knowgraph_app.auth.session import SessionManager, UserSession
+from knowgraph_app.auth.session import SESSION_COOKIE, SessionManager, UserSession
 from knowgraph_app.auth.tenant_cache import TenantCacheManager, TenantContext
 from knowgraph_app.compiler.builder import CompilerBuilder
 from knowgraph_app.config import AppConfig
@@ -96,6 +99,147 @@ class BrotliMiddleware:
                         await send({"type": "http.response.body", "body": raw_body, "more_body": False})
 
         await self.app(scope, receive, send_wrapper)
+
+
+MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
+_RATE_LIMIT_MAX_BUCKETS = 4096
+_RATE_LIMIT_STALE_SECONDS = 600.0
+
+
+class BodySizeLimitMiddleware:
+    """Reject HTTP request bodies exceeding max_bytes with 413 Payload Too Large."""
+
+    def __init__(self, app: ASGIApp, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        cl_raw = headers.get("content-length")
+        if cl_raw is not None:
+            try:
+                if int(cl_raw) > self.max_bytes:
+                    await self._send_413(send)
+                    return
+            except ValueError:
+                pass
+
+        method = scope.get("method", "GET")
+        if method in {"POST", "PUT", "PATCH"} and cl_raw is None:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
+                if message["type"] == "http.request":
+                    body = message.get("body", b"")
+                    total += len(body)
+                    if total > self.max_bytes:
+                        await self._send_413(send)
+                        return
+                    if body:
+                        chunks.append(body)
+                    if not message.get("more_body", False):
+                        break
+            buffered = b"".join(chunks)
+            replayed = False
+
+            async def replay_receive() -> Message:
+                nonlocal replayed
+                if not replayed:
+                    replayed = True
+                    return {"type": "http.request", "body": buffered, "more_body": False}
+                return await receive()
+
+            await self.app(scope, replay_receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _send_413(send: Send) -> None:
+        payload = dumps_bytes({"detail": "Request body too large"})
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": payload, "more_body": False})
+
+
+def _rate_limit_rule(method: str, path: str) -> tuple[str, float, float] | None:
+    """Return (rule_name, capacity, refill_per_second) for rate-limited endpoints."""
+    if method == "POST" and path == "/api/v1/reload":
+        return ("reload", 6.0, 6.0 / 60.0)
+    if method == "GET" and path.startswith("/api/v1/graphs/") and path.endswith("/replay"):
+        return ("replay", 60.0, 60.0 / 60.0)
+    if method == "POST" and path == "/api/v1/delta-studio/validate":
+        return ("validate", 30.0, 30.0 / 60.0)
+    return None
+
+
+def _is_auth_exempt_path(path: str) -> bool:
+    if not path.startswith("/api/v1/"):
+        return True
+    if path == "/api/v1/health":
+        return True
+    if path == "/api/v1/auth/gdrive" or path.startswith("/api/v1/auth/gdrive/"):
+        return True
+    return False
+
+
+class _TokenBucketRateLimiter:
+    """Thread-safe bounded in-memory token-bucket rate limiter."""
+
+    def __init__(
+        self,
+        max_buckets: int = _RATE_LIMIT_MAX_BUCKETS,
+        stale_seconds: float = _RATE_LIMIT_STALE_SECONDS,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._buckets: dict[tuple[str, str], tuple[float, float]] = {}
+        self._max_buckets = max_buckets
+        self._stale_seconds = stale_seconds
+
+    def allow(
+        self,
+        rule: str,
+        key: str,
+        capacity: float,
+        refill_per_sec: float,
+        now: float | None = None,
+    ) -> tuple[bool, int]:
+        ts = time.monotonic() if now is None else now
+        bucket_key = (rule, key)
+        with self._lock:
+            if len(self._buckets) >= self._max_buckets:
+                cutoff = ts - self._stale_seconds
+                stale = [k for k, (_, last_ts) in self._buckets.items() if last_ts < cutoff]
+                for k in stale:
+                    del self._buckets[k]
+                if len(self._buckets) >= self._max_buckets:
+                    oldest_key = min(self._buckets, key=lambda k: self._buckets[k][1])
+                    del self._buckets[oldest_key]
+
+            tokens, last_ts = self._buckets.get(bucket_key, (capacity, ts))
+            elapsed = max(0.0, ts - last_ts)
+            tokens = min(capacity, tokens + elapsed * refill_per_sec)
+            if tokens >= 1.0:
+                self._buckets[bucket_key] = (tokens - 1.0, ts)
+                return (True, 0)
+            self._buckets[bucket_key] = (tokens, ts)
+            retry_after = max(1, math.ceil((1.0 - tokens) / refill_per_sec))
+            return (False, retry_after)
 
 
 def create_app(
@@ -242,10 +386,11 @@ def create_app(
     # Brotli runs outermost for dynamic routes when client accepts br; GZip handles gzip fallback
     app.add_middleware(GZipMiddleware, minimum_size=512)
     app.add_middleware(BrotliMiddleware, minimum_size=512)
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
 
-    @app.middleware("http")
-    async def add_security_headers(request: Request, call_next) -> Response:
-        response: Response = await call_next(request)
+    rate_limiter = _TokenBucketRateLimiter()
+
+    def _apply_security_headers(response: Response) -> Response:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -254,7 +399,7 @@ def create_app(
             "Content-Security-Policy",
             (
                 "default-src 'self'; "
-                "script-src 'self' https://unpkg.com; "
+                "script-src 'self'; "
                 "style-src 'self' 'unsafe-inline'; "
                 "img-src 'self' data: https:; "
                 "connect-src 'self'; "
@@ -265,6 +410,46 @@ def create_app(
         )
         return response
 
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next) -> Response:
+        path = request.url.path
+        if cfg.require_auth and not _is_auth_exempt_path(path):
+            sid_cookie = request.cookies.get(SESSION_COOKIE)
+            if session_manager.get_session(sid_cookie) is None:
+                resp = Response(
+                    content=dumps_bytes({"detail": "Authentication required"}),
+                    status_code=401,
+                    media_type="application/json",
+                )
+                return _apply_security_headers(resp)
+
+        rule = _rate_limit_rule(request.method, path)
+        if rule is not None:
+            rule_name, capacity, refill_per_sec = rule
+            sid_cookie = request.cookies.get(SESSION_COOKIE)
+            if sid_cookie:
+                client_key = f"sid:{sid_cookie}"
+            else:
+                xff = request.headers.get("x-forwarded-for", "")
+                if xff:
+                    client_key = f"ip:{xff.split(',')[0].strip()}"
+                elif request.client is not None:
+                    client_key = f"ip:{request.client.host}"
+                else:
+                    client_key = "ip:unknown"
+            allowed, retry_after = rate_limiter.allow(rule_name, client_key, capacity, refill_per_sec)
+            if not allowed:
+                resp = Response(
+                    content=dumps_bytes({"detail": "Too many requests"}),
+                    status_code=429,
+                    media_type="application/json",
+                    headers={"Retry-After": str(retry_after)},
+                )
+                return _apply_security_headers(resp)
+
+        response: Response = await call_next(request)
+        return _apply_security_headers(response)
+
     app.state.config = cfg
     app.state.storage = backend
     app.state.builder = builder
@@ -273,6 +458,7 @@ def create_app(
     app.state.oauth_client = resolved_oauth
     app.state.session_manager = session_manager
     app.state.tenant_manager = tenant_manager
+    app.state.rate_limiter = rate_limiter
     app.state.ready = bool(initial_report is not None or not auto_build or builder is None)
     app.state.build_error = None
 

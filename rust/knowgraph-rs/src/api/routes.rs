@@ -61,6 +61,76 @@ fn validate_slug(slug: &str) -> Result<(), Response> {
     Ok(())
 }
 
+fn validate_mode(mode: &str) -> Result<(), Response> {
+    if mode != "folded" && mode != "canonical" {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid mode (expected 'folded' or 'canonical')",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_sort_dir(sort_dir: &str) -> Result<(), Response> {
+    if sort_dir != "asc" && sort_dir != "desc" {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid sort_dir (expected 'asc' or 'desc')",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_min_confidence(min_confidence: Option<f64>) -> Result<(), Response> {
+    if let Some(c) = min_confidence {
+        if !c.is_finite() || !(0.0..=1.0).contains(&c) {
+            return Err(error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "min_confidence must be a finite number between 0.0 and 1.0",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_non_empty(field: &str, value: &str) -> Result<(), Response> {
+    if value.is_empty() {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("{field} must not be empty"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_line_bounds(line_start: i64, line_end: Option<i64>) -> Result<(usize, Option<usize>), Response> {
+    if line_start < 1 {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "line_start must be >= 1",
+        ));
+    }
+    let end_usize = match line_end {
+        Some(end) => {
+            if end < 1 {
+                return Err(error_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "line_end must be >= 1",
+                ));
+            }
+            if end < line_start {
+                return Err(error_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "line_end must be >= line_start",
+                ));
+            }
+            Some(end as usize)
+        }
+        None => None,
+    };
+    Ok((line_start as usize, end_usize))
+}
+
 fn require_store(ctx: &crate::auth::tenant::TenantContext) -> Result<Arc<CompiledStore>, Response> {
     ctx.store_handle
         .load()
@@ -297,9 +367,9 @@ struct ListRecordsQuery {
     #[serde(default = "default_sort_dir")]
     sort_dir: String,
     #[serde(default)]
-    offset: usize,
+    offset: i64,
     #[serde(default = "default_limit_100")]
-    limit: usize,
+    limit: i64,
 }
 
 fn default_sort_by() -> String {
@@ -308,7 +378,7 @@ fn default_sort_by() -> String {
 fn default_sort_dir() -> String {
     "asc".to_string()
 }
-fn default_limit_100() -> usize {
+fn default_limit_100() -> i64 {
     100
 }
 
@@ -320,6 +390,24 @@ async fn list_graph_records(
 ) -> Response {
     if let Err(r) = validate_slug(&slug) {
         return r;
+    }
+    if let Err(r) = validate_mode(&q.mode) {
+        return r;
+    }
+    if let Err(r) = validate_sort_dir(&q.sort_dir) {
+        return r;
+    }
+    if let Err(r) = validate_min_confidence(q.min_confidence) {
+        return r;
+    }
+    if q.offset < 0 {
+        return error_response(StatusCode::UNPROCESSABLE_ENTITY, "offset must be >= 0");
+    }
+    if !(1..=500).contains(&q.limit) {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "limit must be between 1 and 500",
+        );
     }
     let ctx = match resolve_context(&state, &headers, true).await {
         Ok(Some(c)) => c,
@@ -372,8 +460,8 @@ async fn list_graph_records(
             q: q.q.as_deref(),
             sort_by: &q.sort_by,
             sort_dir: &q.sort_dir,
-            offset: q.offset,
-            limit: q.limit,
+            offset: q.offset as usize,
+            limit: q.limit as usize,
         },
     );
     json_obj_response(&headers, &res, Some(&etag), ctx.is_private)
@@ -392,6 +480,9 @@ async fn get_graph_record(
     headers: HeaderMap,
 ) -> Response {
     if let Err(r) = validate_slug(&slug) {
+        return r;
+    }
+    if let Err(r) = validate_mode(&q.mode) {
         return r;
     }
     let ctx = match resolve_context(&state, &headers, true).await {
@@ -426,7 +517,7 @@ async fn get_graph_record(
 #[derive(Deserialize)]
 struct ReplayQuery {
     #[serde(default)]
-    up_to_delta: usize,
+    up_to_delta: i64,
 }
 
 async fn replay_graph(
@@ -437,6 +528,12 @@ async fn replay_graph(
 ) -> Response {
     if let Err(r) = validate_slug(&slug) {
         return r;
+    }
+    if q.up_to_delta < 0 {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "up_to_delta must be >= 0",
+        );
     }
     let ctx = match resolve_context(&state, &headers, true).await {
         Ok(Some(c)) => c,
@@ -455,19 +552,19 @@ async fn replay_graph(
     let Some(sdata) = store.slugs.get(&slug) else {
         return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
     };
-    let proj = replay_graph_up_to(&store, sdata, q.up_to_delta);
+    let proj = replay_graph_up_to(&store, sdata, q.up_to_delta as usize);
     json_obj_response(&headers, &proj, Some(&etag), ctx.is_private)
 }
 
 #[derive(Deserialize)]
 struct EgoQuery {
     #[serde(default = "default_hops")]
-    hops: usize,
+    hops: i64,
     #[serde(default = "default_folded")]
     mode: String,
 }
 
-fn default_hops() -> usize {
+fn default_hops() -> i64 {
     1
 }
 
@@ -479,6 +576,15 @@ async fn get_graph_ego(
 ) -> Response {
     if let Err(r) = validate_slug(&slug) {
         return r;
+    }
+    if let Err(r) = validate_mode(&q.mode) {
+        return r;
+    }
+    if !(1..=2).contains(&q.hops) {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "hops must be 1 or 2",
+        );
     }
     let ctx = match resolve_context(&state, &headers, true).await {
         Ok(Some(c)) => c,
@@ -502,7 +608,7 @@ async fn get_graph_ego(
         Some(&format!("ego:{}:{}:{node_id}", q.mode, q.hops)),
         Some(&ctx.tenant_key),
     );
-    let res = extract_ego(mdata, &node_id, q.hops);
+    let res = extract_ego(mdata, &node_id, q.hops as usize);
     json_obj_response(&headers, &res, Some(&etag), ctx.is_private)
 }
 
@@ -521,6 +627,15 @@ async fn get_shortest_path(
     headers: HeaderMap,
 ) -> Response {
     if let Err(r) = validate_slug(&slug) {
+        return r;
+    }
+    if let Err(r) = validate_non_empty("src", &q.src) {
+        return r;
+    }
+    if let Err(r) = validate_non_empty("dst", &q.dst) {
+        return r;
+    }
+    if let Err(r) = validate_mode(&q.mode) {
         return r;
     }
     let ctx = match resolve_context(&state, &headers, true).await {
@@ -585,14 +700,14 @@ struct RawQuery {
     #[serde(default = "default_graph_file")]
     file: String,
     #[serde(default = "default_line_start")]
-    line_start: usize,
-    line_end: Option<usize>,
+    line_start: i64,
+    line_end: Option<i64>,
 }
 
 fn default_graph_file() -> String {
     "graph".to_string()
 }
-fn default_line_start() -> usize {
+fn default_line_start() -> i64 {
     1
 }
 
@@ -605,6 +720,10 @@ async fn get_graph_raw(
     if let Err(r) = validate_slug(&slug) {
         return r;
     }
+    let (line_start, line_end) = match validate_line_bounds(q.line_start, q.line_end) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let ctx = match resolve_context(&state, &headers, true).await {
         Ok(Some(c)) => c,
         Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
@@ -646,19 +765,19 @@ async fn get_graph_raw(
 
     let etag = store.get_etag(
         Some(&slug),
-        Some(&format!("raw:{relpath}:{}:{:?}", q.line_start, q.line_end)),
+        Some(&format!("raw:{relpath}:{line_start}:{line_end:?}")),
         Some(&ctx.tenant_key),
     );
     let (sliced, total) = match ctx
         .storage
-        .read_lines(&relpath, q.line_start.max(1), q.line_end)
+        .read_lines(&relpath, line_start, line_end)
         .await
     {
         Ok(v) => v,
         Err(e) => return error_response(StatusCode::NOT_FOUND, e.0),
     };
-    let clamped_end = match q.line_end {
-        Some(e) => total.min(q.line_start.max(1).max(e)),
+    let clamped_end = match line_end {
+        Some(e) => total.min(line_start.max(e)),
         None => total,
     };
     let lines: Vec<Value> = sliced
@@ -670,7 +789,7 @@ async fn get_graph_raw(
         &json!({
             "relpath": relpath,
             "total_lines": total,
-            "line_start": q.line_start.max(1),
+            "line_start": line_start,
             "line_end": clamped_end,
             "lines": lines,
         }),
@@ -695,6 +814,9 @@ async fn get_audit(
         if let Err(r) = validate_slug(s) {
             return r;
         }
+    }
+    if let Err(r) = validate_mode(&q.mode) {
+        return r;
     }
     let ctx = match resolve_context(&state, &headers, true).await {
         Ok(Some(c)) => c,
@@ -726,10 +848,10 @@ struct SearchParams {
     evidence_tier: Option<String>,
     min_confidence: Option<f64>,
     #[serde(default = "default_limit_40")]
-    limit: usize,
+    limit: i64,
 }
 
-fn default_limit_40() -> usize {
+fn default_limit_40() -> i64 {
     40
 }
 
@@ -738,6 +860,15 @@ async fn search_records(
     Query(p): Query<SearchParams>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(r) = validate_min_confidence(p.min_confidence) {
+        return r;
+    }
+    if !(1..=200).contains(&p.limit) {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "limit must be between 1 and 200",
+        );
+    }
     let ctx = match resolve_context(&state, &headers, true).await {
         Ok(Some(c)) => c,
         Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Authentication required"),
@@ -772,7 +903,7 @@ async fn search_records(
         polarity: p.polarity.as_deref(),
         evidence_tier: p.evidence_tier.as_deref(),
         min_confidence: p.min_confidence,
-        limit: p.limit,
+        limit: p.limit as usize,
     });
     json_obj_response(
         &headers,
@@ -990,3 +1121,84 @@ async fn post_delta_studio_validate(
     let res = validate_and_preview_delta(&draft, &store);
     json_obj_response(&headers, &res, None, ctx.is_private)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_mode_and_sort_dir() {
+        assert!(validate_mode("folded").is_ok());
+        assert!(validate_mode("canonical").is_ok());
+        assert_eq!(
+            validate_mode("invalid").unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        assert!(validate_sort_dir("asc").is_ok());
+        assert!(validate_sort_dir("desc").is_ok());
+        assert_eq!(
+            validate_sort_dir("sideways").unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[test]
+    fn test_validate_min_confidence() {
+        assert!(validate_min_confidence(None).is_ok());
+        assert!(validate_min_confidence(Some(0.0)).is_ok());
+        assert!(validate_min_confidence(Some(0.75)).is_ok());
+        assert!(validate_min_confidence(Some(1.0)).is_ok());
+        assert_eq!(
+            validate_min_confidence(Some(-0.1)).unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            validate_min_confidence(Some(1.1)).unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            validate_min_confidence(Some(f64::NAN)).unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            validate_min_confidence(Some(f64::INFINITY))
+                .unwrap_err()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[test]
+    fn test_validate_non_empty() {
+        assert!(validate_non_empty("src", "node:a").is_ok());
+        assert_eq!(
+            validate_non_empty("src", "").unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[test]
+    fn test_validate_line_bounds() {
+        assert_eq!(validate_line_bounds(1, None).unwrap(), (1, None));
+        assert_eq!(validate_line_bounds(2, Some(5)).unwrap(), (2, Some(5)));
+        assert_eq!(validate_line_bounds(3, Some(3)).unwrap(), (3, Some(3)));
+        assert_eq!(
+            validate_line_bounds(0, None).unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            validate_line_bounds(-1, None).unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            validate_line_bounds(1, Some(0)).unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            validate_line_bounds(10, Some(5)).unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+}
+

@@ -43,6 +43,7 @@ class AppConfig:
     reload_token: str | None = None
     hide_paths: bool = False
     lazy_build: bool = False
+    require_auth: bool = False
 
     @classmethod
     def from_env(cls) -> AppConfig:
@@ -109,6 +110,8 @@ class AppConfig:
             reload_token=os.environ.get("KNOWGRAPH_RELOAD_TOKEN") or None,
             hide_paths=hide_paths,
             lazy_build=os.environ.get("KNOWGRAPH_LAZY_BUILD", "false").lower() in {"1", "true", "yes"},
+            require_auth=os.environ.get("KNOWGRAPH_REQUIRE_AUTH", "false").strip().lower()
+            in {"1", "true", "yes"},
         )
 
     def resolved_cache_dir(self) -> Path:

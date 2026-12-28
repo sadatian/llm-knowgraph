@@ -11,7 +11,8 @@ spec:
     metadata:
       annotations:
         autoscaling.knative.dev/minScale: "0"
-        autoscaling.knative.dev/maxScale: "4"
+        # Pinned to 1 because sessions/rate-limits are in-memory; lift after Phase 10.3.1 (stateless/Redis sessions)
+        autoscaling.knative.dev/maxScale: "1"
         run.googleapis.com/cpu-throttling: "false"
         run.googleapis.com/startup-cpu-boost: "true"
     spec:
@@ -34,12 +35,22 @@ spec:
               value: "/cache"
             - name: KNOWGRAPH_LAZY_BUILD
               value: "true"
+            - name: KNOWGRAPH_COOKIE_SECURE
+              value: "true"
+            # Recommended "true" for multi-tenant cloud deployments so server-wide Drive tokens are not exposed unauthenticated
+            - name: KNOWGRAPH_REQUIRE_AUTH
+              value: "true"
             - name: KNOWGRAPH_GDRIVE_FOLDER_ID
               value: "REPLACE_WITH_GDRIVE_FOLDER_ID"
             - name: KNOWGRAPH_GDRIVE_TOKEN_JSON
               valueFrom:
                 secretKeyRef:
                   name: knowgraph-gdrive-token
+                  key: latest
+            - name: KNOWGRAPH_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: knowgraph-session-secret
                   key: latest
             - name: KNOWGRAPH_RELOAD_TOKEN
               valueFrom:

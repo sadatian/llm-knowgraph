@@ -70,7 +70,23 @@ async fn require_session(
         })
 }
 
+fn reject_cross_site(headers: &HeaderMap) -> Result<(), Response> {
+    let fetch_site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if fetch_site == "cross-site" {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "Cross-site POST request blocked",
+        ));
+    }
+    Ok(())
+}
+
 fn require_csrf(state: &AppState, headers: &HeaderMap, sess: &UserSession) -> Result<(), Response> {
+    reject_cross_site(headers)?;
     let provided = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
     if !state.session_manager.verify_csrf(sess, provided) {
         return Err(error_response(
@@ -273,6 +289,9 @@ async fn gdrive_oauth_logout(
     Query(q): Query<LogoutQuery>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(r) = reject_cross_site(&headers) {
+        return r;
+    }
     let raw_cookie = extract_cookie(&headers, SESSION_COOKIE);
     if let Some(sess) = state.session_manager.get_session(raw_cookie.as_deref()).await {
         if let Err(r) = require_csrf(&state, &headers, &sess) {
@@ -372,6 +391,9 @@ async fn post_gdrive_select_folder(
     headers: HeaderMap,
     Json(body): Json<SelectFolderRequest>,
 ) -> Response {
+    if let Err(r) = reject_cross_site(&headers) {
+        return r;
+    }
     let sess = match require_session(&state, &headers).await {
         Ok(s) => s,
         Err(r) => return r,
@@ -439,6 +461,9 @@ async fn post_gdrive_use_local(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(r) = reject_cross_site(&headers) {
+        return r;
+    }
     let sess = match require_session(&state, &headers).await {
         Ok(s) => s,
         Err(r) => return r,
@@ -457,4 +482,24 @@ async fn post_gdrive_use_local(
         inner.active_mode = "local".to_string();
     }
     private_json(json!({ "status": "ok", "active_mode": "local" }), StatusCode::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reject_cross_site_header() {
+        let mut h = HeaderMap::new();
+        assert!(reject_cross_site(&h).is_ok());
+
+        h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(reject_cross_site(&h).is_ok());
+
+        h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert_eq!(reject_cross_site(&h).unwrap_err().status(), StatusCode::FORBIDDEN);
+
+        h.insert("sec-fetch-site", HeaderValue::from_static(" Cross-Site "));
+        assert_eq!(reject_cross_site(&h).unwrap_err().status(), StatusCode::FORBIDDEN);
+    }
 }

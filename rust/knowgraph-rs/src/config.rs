@@ -57,6 +57,7 @@ pub struct AppConfig {
     pub reload_token: Option<String>,
     pub hide_paths: bool,
     pub lazy_build: bool,
+    pub require_auth: bool,
 }
 
 impl Default for AppConfig {
@@ -91,6 +92,7 @@ impl Default for AppConfig {
             reload_token: None,
             hide_paths: false,
             lazy_build: false,
+            require_auth: false,
         }
     }
 }
@@ -193,6 +195,10 @@ impl AppConfig {
             .and_then(|v| parse_bool_str(&v))
             .unwrap_or(false);
 
+        let require_auth = env_non_empty("KNOWGRAPH_REQUIRE_AUTH")
+            .and_then(|v| parse_bool_str(&v))
+            .unwrap_or(false);
+
         Self {
             root,
             cache_dir,
@@ -228,6 +234,7 @@ impl AppConfig {
             reload_token: env_non_empty("KNOWGRAPH_RELOAD_TOKEN"),
             hide_paths,
             lazy_build,
+            require_auth,
         }
     }
 

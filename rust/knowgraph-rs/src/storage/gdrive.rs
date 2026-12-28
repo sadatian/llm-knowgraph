@@ -23,6 +23,29 @@ pub const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 pub const GOOGLE_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 pub const DRIVE_READONLY_SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
 const KNOWN_SUBDIRS: &[&str] = &["graphs", "deltas", "archive"];
+const ALLOWED_GOOGLE_HOSTS: &[&str] = &[
+    "accounts.google.com",
+    "oauth2.googleapis.com",
+    "openidconnect.googleapis.com",
+    "www.googleapis.com",
+];
+
+fn validate_google_endpoint_url(url_str: &str) -> Result<String, StorageError> {
+    let parsed = Url::parse(url_str)
+        .map_err(|_| StorageError("Blocked untrusted token_uri: invalid URL".to_string()))?;
+    if parsed.scheme() != "https" {
+        return Err(StorageError(
+            "Blocked untrusted token_uri: HTTPS is required".to_string(),
+        ));
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if !ALLOWED_GOOGLE_HOSTS.contains(&host) {
+        return Err(StorageError(format!(
+            "Blocked untrusted token_uri host: {host}"
+        )));
+    }
+    Ok(url_str.to_string())
+}
 
 fn drive_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -188,10 +211,12 @@ impl AccessTokenProvider for ServerTokenProvider {
                 if let (Some(cid), Some(csec), Some(rtok)) =
                     (&info.client_id, &info.client_secret, &info.refresh_token)
                 {
-                    let uri = info.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI);
+                    let uri = validate_google_endpoint_url(
+                        info.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI),
+                    )?;
                     let resp = self
                         .client
-                        .post(uri)
+                        .post(&uri)
                         .form(&[
                             ("grant_type", "refresh_token"),
                             ("refresh_token", rtok.as_str()),
@@ -229,11 +254,13 @@ impl AccessTokenProvider for ServerTokenProvider {
                 Err(StorageError("OAuth token JSON missing access_token/refresh_token".to_string()))
             }
             ServerCredKind::ServiceAccount(sa) => {
-                let aud = sa.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI);
+                let aud = validate_google_endpoint_url(
+                    sa.token_uri.as_deref().unwrap_or(GOOGLE_TOKEN_URI),
+                )?;
                 let claims = SaJwtClaims {
                     iss: &sa.client_email,
                     scope: DRIVE_READONLY_SCOPE,
-                    aud,
+                    aud: &aud,
                     iat: now,
                     exp: now + 3600,
                 };
@@ -243,7 +270,7 @@ impl AccessTokenProvider for ServerTokenProvider {
                     .map_err(|e| StorageError(format!("Failed signing service account JWT: {e}")))?;
                 let resp = self
                     .client
-                    .post(aud)
+                    .post(&aud)
                     .form(&[
                         ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
                         ("assertion", assertion.as_str()),
@@ -847,5 +874,52 @@ mod tests {
         assert_eq!(params.get("includeItemsFromAllDrives").map(String::as_str), Some("true"));
         assert_eq!(params.get("supportsAllDrives").map(String::as_str), Some("true"));
         assert_eq!(params.get("spaces").map(String::as_str), Some("drive"));
+    }
+
+    #[test]
+    fn validate_google_endpoint_url_rejects_untrusted_hosts_and_http() {
+        assert!(validate_google_endpoint_url(GOOGLE_TOKEN_URI).is_ok());
+        assert!(validate_google_endpoint_url("https://accounts.google.com/o/oauth2/token").is_ok());
+
+        let err = validate_google_endpoint_url("https://evil.example.com/token").unwrap_err();
+        assert!(err.0.contains("Blocked untrusted token_uri"));
+
+        let err_http = validate_google_endpoint_url("http://oauth2.googleapis.com/token").unwrap_err();
+        assert!(err_http.0.contains("HTTPS"));
+
+        let err_bad = validate_google_endpoint_url("not-a-url").unwrap_err();
+        assert!(err_bad.0.contains("invalid URL"));
+    }
+
+    #[tokio::test]
+    async fn server_token_provider_rejects_evil_token_uri() {
+        let client = reqwest::Client::new();
+
+        let provider_user = ServerTokenProvider {
+            client: client.clone(),
+            kind: ServerCredKind::AuthorizedUser(AuthorizedUserJson {
+                client_id: Some("cid".to_string()),
+                client_secret: Some("csec".to_string()),
+                refresh_token: Some("rtok".to_string()),
+                token: None,
+                access_token: None,
+                token_uri: Some("https://evil.example.com/token".to_string()),
+            }),
+            cache: Mutex::new(None),
+        };
+        let err = provider_user.access_token().await.unwrap_err();
+        assert!(err.0.contains("Blocked untrusted token_uri"));
+
+        let provider_sa = ServerTokenProvider {
+            client,
+            kind: ServerCredKind::ServiceAccount(ServiceAccountJson {
+                client_email: "svc@example.iam.gserviceaccount.com".to_string(),
+                private_key: "unused".to_string(),
+                token_uri: Some("https://evil.example.com/token".to_string()),
+            }),
+            cache: Mutex::new(None),
+        };
+        let err_sa = provider_sa.access_token().await.unwrap_err();
+        assert!(err_sa.0.contains("Blocked untrusted token_uri"));
     }
 }

@@ -53,7 +53,14 @@ def _require_session(request: Request) -> UserSession:
     return sess
 
 
+def _reject_cross_site(request: Request) -> None:
+    fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if fetch_site == "cross-site":
+        raise HTTPException(status_code=403, detail="Cross-site POST request blocked")
+
+
 def _require_csrf(request: Request, session: UserSession) -> None:
+    _reject_cross_site(request)
     session_manager = request.app.state.session_manager
     provided = request.headers.get("x-csrf-token")
     if not session_manager.verify_csrf(session, provided):
@@ -211,6 +218,7 @@ def gdrive_oauth_logout(
     clear_cache: bool = Query(True),
 ) -> Response:
     """Sign out of Google Drive, revoke token, clear session cookie, and optionally purge user's disk cache."""
+    _reject_cross_site(request)
     session_manager = request.app.state.session_manager
     tenant_manager = request.app.state.tenant_manager
     raw_cookie = request.cookies.get(SESSION_COOKIE)
@@ -287,6 +295,7 @@ def post_gdrive_select_folder(
     body: SelectFolderRequest,
 ) -> Response:
     """Bind a Drive directory to the caller's isolated session and compile its AOT cache."""
+    _reject_cross_site(request)
     sess = _require_session(request)
     _require_csrf(request, sess)
     session_manager = request.app.state.session_manager
@@ -345,6 +354,7 @@ def post_gdrive_select_folder(
 @auth_router.post("/gdrive/use-local")
 def post_gdrive_use_local(request: Request) -> Response:
     """Switch the caller's session back to local backend (when available) without signing out."""
+    _reject_cross_site(request)
     sess = _require_session(request)
     _require_csrf(request, sess)
     tenant_manager = request.app.state.tenant_manager

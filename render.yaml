@@ -21,9 +21,16 @@ services:
         value: "true"
       - key: KNOWGRAPH_HIDE_PATHS
         value: "true"
+      - key: KNOWGRAPH_COOKIE_SECURE
+        value: "true"
+      # Recommended "true" for multi-tenant cloud deployments so server-wide Drive tokens are not exposed unauthenticated
+      - key: KNOWGRAPH_REQUIRE_AUTH
+        value: "true"
       - key: KNOWGRAPH_GDRIVE_FOLDER_ID
         sync: false
       - key: KNOWGRAPH_GDRIVE_TOKEN_JSON
         sync: false
+      - key: KNOWGRAPH_SESSION_SECRET
+        generateValue: true
       - key: KNOWGRAPH_RELOAD_TOKEN
         generateValue: true

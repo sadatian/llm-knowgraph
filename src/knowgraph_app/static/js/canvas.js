@@ -54,9 +54,9 @@ function mountCy(elements, { hideEdgesOnViewport = false } = {}) {
   }
   if (typeof window.cytoscape !== "function") {
     if (container) {
-      container.innerHTML = `<div class="empty-state" style="padding:32px;">Graph canvas library (Cytoscape.js) failed to load (offline or CDN blocked). Table, Audit, Deltas, Schema, Archive, and Delta Studio views remain fully operational.</div>`;
+      container.innerHTML = `<div class="empty-state" style="padding:32px;">Graph canvas library (Cytoscape.js) failed to load. Table, Audit, Deltas, Schema, Archive, and Delta Studio views remain fully operational.</div>`;
     }
-    setHud("Canvas unavailable (Cytoscape.js CDN not loaded) — use Table / Audit / Deltas tabs");
+    setHud("Canvas unavailable (Cytoscape.js not loaded) — use Table / Audit / Deltas tabs");
     return null;
   }
   const t0 = performance.now();
@@ -331,16 +331,93 @@ export async function switchPresetLayout(layoutKey) {
   cy.fit(undefined, 36);
 }
 
-export function runDynamicLayout(name) {
+const DYNAMIC_LAYOUT_SCRIPTS = {
+  fcose: [
+    "/static/vendor/layout-base.js",
+    "/static/vendor/cose-base.js",
+    "/static/vendor/cytoscape-fcose.js",
+  ],
+  dagre: [
+    "/static/vendor/dagre.min.js",
+    "/static/vendor/cytoscape-dagre.js",
+  ],
+};
+
+const scriptLoadPromises = new Map();
+const layoutLoadPromises = new Map();
+
+function loadScriptOnce(src) {
+  if (scriptLoadPromises.has(src)) {
+    return scriptLoadPromises.get(src);
+  }
+  const existing = document.querySelector(`script[src="${src}"]`);
+  if (existing && existing.dataset.loaded === "true") {
+    const resolved = Promise.resolve();
+    scriptLoadPromises.set(src, resolved);
+    return resolved;
+  }
+  const promise = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = src;
+    script.async = false;
+    script.addEventListener("load", () => {
+      script.dataset.loaded = "true";
+      resolve();
+    });
+    script.addEventListener("error", () => {
+      scriptLoadPromises.delete(src);
+      script.remove();
+      reject(new Error(`Failed to load layout script: ${src}`));
+    });
+    document.head.appendChild(script);
+  });
+  scriptLoadPromises.set(src, promise);
+  return promise;
+}
+
+function ensureDynamicLayoutLoaded(name) {
+  const scripts = DYNAMIC_LAYOUT_SCRIPTS[name];
+  if (!scripts) {
+    return Promise.reject(new Error(`Unknown dynamic layout: ${name}`));
+  }
+  if (layoutLoadPromises.has(name)) {
+    return layoutLoadPromises.get(name);
+  }
+  const promise = (async () => {
+    for (const src of scripts) {
+      await loadScriptOnce(src);
+    }
+    // Browser UMD builds auto-register on window.cytoscape; explicitly ensure registration as a safeguard.
+    if (typeof window.cytoscape?.use === "function") {
+      if (name === "fcose" && typeof window.cytoscapeFcose === "function") {
+        window.cytoscape.use(window.cytoscapeFcose);
+      } else if (name === "dagre" && typeof window.cytoscapeDagre === "function") {
+        window.cytoscape.use(window.cytoscapeDagre);
+      }
+    }
+  })().catch((err) => {
+    layoutLoadPromises.delete(name);
+    throw err;
+  });
+  layoutLoadPromises.set(name, promise);
+  return promise;
+}
+
+export async function runDynamicLayout(name) {
   if (!cy) return;
   const opts =
     name === "fcose"
       ? { name: "fcose", animate: true, animationDuration: 450, randomize: false, idealEdgeLength: 110 }
       : { name: "dagre", animate: true, animationDuration: 400, rankDir: "TB", nodeSep: 45 };
   try {
+    if (!layoutLoadPromises.has(name)) {
+      setHud(`Loading ${name === "fcose" ? "fCoSE" : "Dagre"} layout plugin...`);
+    }
+    await ensureDynamicLayoutLoaded(name);
     cy.layout(opts).run();
   } catch {
-    // Graceful fallback if CDN layout extension is blocked offline
+    // Graceful fallback if vendored layout extension fails to load
+    setHud(`Fallback to built-in CoSE layout (${name} unavailable)`);
     cy.layout({ name: "cose", animate: true, animationDuration: 350 }).run();
   }
 }
