@@ -160,7 +160,7 @@ flowchart LR
   - `.github/workflows/ci.yml`
 - **Action:**
   1. Add optional `wasm` Cargo feature to `rust/knowgraph-core` pulling in `wasm-bindgen` + `serde-wasm-bindgen` (and `getrandom/js` if needed), exporting:
-     - `wasm_compile_workspace(files_json)` → deterministic Schema v1.1.1 fold (all 7 ops, deep-merge, set-union, null-delete, symmetric `src < dst`, `delta_collision`, `_lineage`) + `force`/`hierarchical`/`concentric` layouts + cross-graph `meta.edges` + `index_drift`
+     - `wasm_compile_workspace(files_json)` → deterministic Schema v1.2.0 fold (all 8 ops incl. `update_edge`, deep-merge, set-union, null-delete, symmetric `src < dst` + `edge.id` rewrite, `ts`-ordered `delta_collision`, `_lineage`) + `force`/`hierarchical`/`concentric` layouts + cross-graph `meta.edges` + `index_drift`
      - `wasm_audit_workspace(files_json)` → full Section 7 hygiene audit
      - `wasm_replay_graph(graph_json, deltas_json, up_to)` → Delta Scrubber replay
      - `wasm_validate_delta(graph_json, deltas_json, draft_json)` → full Delta Studio dry-run + visual diff `preview`

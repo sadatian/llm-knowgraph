@@ -3,11 +3,11 @@
 [![Release v3.0.0](https://img.shields.io/badge/release-v3.0.0-6366f1.svg)](#versioning--release-policy)
 [![Rust knowgraph-rs](https://img.shields.io/badge/Rust-knowgraph--rs-dea584.svg)](#3-rust-deployment-knowgraph-rs-canonical)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab.svg)](https://www.python.org/downloads/)
-[![Schema v1.1.1](https://img.shields.io/badge/schema-v1.1.1-0ea5e9.svg)](#expected-data-store-layout)
+[![Schema v1.2.0](https://img.shields.io/badge/schema-v1.2.0-0ea5e9.svg)](#expected-data-store-layout)
 [![Mode: Read-Only](https://img.shields.io/badge/mode-read--only-22c55e.svg)](#design-principles--non-goals)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](#license)
 
-A strictly **read-only**, high-performance Ahead-of-Time (AOT) explorer, hygiene auditor, MCP server, and **Delta Draft Studio** for schema `v1.1.1` JSONL Labeled Property Graphs (`knowledge-graphs/`).
+A strictly **read-only**, high-performance Ahead-of-Time (AOT) explorer, hygiene auditor, MCP server, and **Delta Draft Studio** for schema `v1.2.0` (additive-compatible with `v1.1.1`) JSONL Labeled Property Graphs (`knowledge-graphs/`).
 
 > **Zero-Mutation Guarantee:** Neither the canonical Rust runtime (`knowgraph-rs`) nor the Python compatibility runtime (`knowgraph`) ever writes to or modifies your `knowledge-graphs/` store. `knowgraph-rs` compiles in memory (with optional `0700`/`0600` temp SQLite cold-store offloading via `--features sqlite-cold-store`), while Python writes only to a disposable, gitignored `.knowgraph_cache/` directory updated atomically via `os.replace`.
 
@@ -53,12 +53,12 @@ A strictly **read-only**, high-performance Ahead-of-Time (AOT) explorer, hygiene
   1. **Level 0 Meta-Graph:** One hub node per discovered graph + inter-graph `xref` edges, KPIs, and index drift alerts.
   2. **Global "Big Image" Overview (`#/overview`):** All graphs clustered in spatially separated bounding boxes connected by cross-graph `xref` bridges.
   3. **Level 1 Domain Subgraph (`#/graph/<slug>`):** Instant preset layout with `Folded Live` vs. `Canonical Base` toggle, delta-diff highlighting, LOD semantic zoom, 1–2 hop ego extraction, shortest-path search, and on-demand dynamic `fCoSE` / `dagre` layouts.
-- **Deterministic Section 6 Delta Fold & Time-Travel Scrubber:** In-memory materialization of all 7 schema `v1.1.1` delta operations (`add_node`, `update_node`, `add_edge`, `supersede_edge`, `retract_edge`, `flag_conflict`, `resolve_conflict`) with `src < dst` symmetric canonicalization, deep-merged `properties`, set-unioned array fields, `delta_collision` detection, and interactive `0..N` replay.
+- **Deterministic Section 6 Delta Fold & Time-Travel Scrubber:** In-memory materialization of all 8 schema `v1.2.0` delta operations (`add_node`, `update_node`, `add_edge`, `update_edge`, `supersede_edge`, `retract_edge`, `flag_conflict`, `resolve_conflict`) with `src < dst` symmetric canonicalization (including `edge.id` rewrite), deep-merged `properties`, set-unioned array fields, `ts`-ordered `delta_collision` detection, and interactive `0..N` replay.
 - **Hygiene Audit, Schema Explorer & Archive Diffs:** Pre-computed Section 7 hygiene checks (canonical, folded, and repo-wide) + SARIF 2.1.0 CI gate (`knowgraph-rs audit --ci`), interactive schema/visual-legend browser, and stem-grouped `archive/` browser with on-demand structural diffs against live graphs.
 - **Browser Local Mode (`Local Folder (Preview — Pure-JS)`):** Open a local `knowledge-graphs/` directory directly in Chromium via the File System Access API (`mode: "read"`) with zero server requests.
 
 ### Read-Only Delta Draft Studio
-- Compose any of the 7 schema `v1.1.1` delta operations in the browser or validate local `.jsonl` files via CLI (`knowgraph-rs validate-delta <file> [--strict]`).
+- Compose any of the 8 schema `v1.2.0` delta operations in the browser or validate local `.jsonl` files via CLI (`knowgraph-rs validate-delta <file> [--strict]`).
 - Enforces ID regexes, enums, confidence bounds (`[0.0, 1.0]`), character caps, and forbidden `::` aliases, with optional auto-canonicalization of symmetric edges.
 - Runs an in-memory dry-run fold, returns `preview: { added_ids, updated_ids, conflict_ids }` for **Preview Diff on Canvas** visual highlighting, and exports a ready-to-upload `deltas/<slug>__<timestamp>__<actor>.jsonl` file (zero storage mutations).
 
@@ -98,7 +98,7 @@ flowchart LR
 
 ## Expected Data Store Layout
 
-Point `--root` (or `--gdrive-folder-id` / `KNOWGRAPH_GITHUB_OWNER` + `KNOWGRAPH_GITHUB_REPO`) at a schema `v1.1.1` `knowledge-graphs/` directory:
+Point `--root` (or `--gdrive-folder-id` / `KNOWGRAPH_GITHUB_OWNER` + `KNOWGRAPH_GITHUB_REPO`) at a schema `v1.2.0` (additive-compatible with `v1.1.1`) `knowledge-graphs/` directory:
 
 ```text
 knowledge-graphs/
@@ -114,7 +114,7 @@ knowledge-graphs/
 
 A self-contained sample dataset is bundled at [`tests/fixtures/sample_kg/`](tests/fixtures/sample_kg/) for immediate local exploration and testing.
 
-The canonical LLM source data generator specification (`knowledge-graph-drive` v2.1.0 | Schema v1.1.1) is stored at [`docs/SKILL.md`](docs/SKILL.md).
+The canonical LLM source data generator specification (`knowledge-graph-drive` v2.1.0 | Schema v1.2.0) is stored at [`docs/SKILL.md`](docs/SKILL.md).
 
 ---
 
@@ -211,7 +211,7 @@ knowgraph serve --root ./knowledge-graphs --watch --host 127.0.0.1 --port 8420
 # Run Section 7 hygiene audit (--strict exits 1 if any fail-severity finding exists)
 knowgraph audit --root ./knowledge-graphs [--slug <slug>] [--mode folded|canonical] [--json] [--strict]
 
-# Validate a local delta .jsonl file against schema v1.1.1
+# Validate a local delta .jsonl file against schema v1.2.0
 knowgraph validate-delta ./path/to/delta.jsonl
 
 # Authenticate and verify read-only Google Drive access
@@ -478,7 +478,7 @@ llm-knowgraph/
 ├── src/knowgraph_app/              # Python v3.0.0 compatibility runtime & shared static SPA
 │   ├── cli.py                      # `knowgraph` CLI subcommands
 │   ├── config.py                   # AppConfig & KNOWGRAPH_* env loader
-│   ├── models.py                   # Schema v1.1.1 Pydantic v2 models & regexes
+│   ├── models.py                   # Schema v1.2.0 Pydantic v2 models & regexes
 │   ├── storage/                    # LocalFSBackend & GDriveBackend (drive.readonly)
 │   ├── compiler/                   # Fingerprint, orjson loader, Section 6 fold, layout, projection, audit, SQLite
 │   ├── engine/                     # CacheReader, analytics, Delta Studio, watchfiles
@@ -496,7 +496,7 @@ llm-knowgraph/
 ├── render.yaml                     # Render blueprint (multi-tenant OAuth default + fail-closed /metrics)
 ├── pyproject.toml                  # Hatchling/uv package config (v3.0.0) & CLI entrypoint (`knowgraph`)
 └── tests/                          # Python unit/API/security suites, strict Rust parity & version alignment guards
-    ├── fixtures/sample_kg/         # Bundled v1.1.1 sample knowledge-graphs/ store
+    ├── fixtures/sample_kg/         # Bundled v1.2.0 sample knowledge-graphs/ store
     ├── test_rust_parity.py         # Strict cross-runtime API/status/preview parity suite
     ├── test_version_alignment.py   # Lockstep 3.0.0 version & .env.example/README env-var sync guard
     ├── test_security_isolation.py  # Multi-tenant isolation, PKCE, CSRF & cookie security tests

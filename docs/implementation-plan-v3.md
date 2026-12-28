@@ -639,7 +639,7 @@ Any fresh agent session executing this plan MUST follow this protocol:
      - `search_kg(query, slug?, limit?)` — BM25 search across folded nodes/edges/conflicts.
      - `get_ego(slug, node_id, hops?, mode?)` — k-hop neighborhood with confidence/evidence tiers.
      - `get_conflicts(slug?)` — unresolved epistemic conflicts and `RULE_TRUTH` drift items.
-     - `get_audit(slug?)` — schema v1.1.1 hygiene audit report.
+     - `get_audit(slug?)` — schema v1.2.0 hygiene audit report.
      - `validate_delta(slug, operations)` — dry-run Delta Studio validation returning schema errors + preview diff (zero write-back).
   2. Support `stdio` transport (default for Claude Desktop / Cursor / Gemini CLI / Antigravity) and optional Streamable HTTP transport.
 - **Acceptance Criteria:** End-to-end JSON-RPC stdio test invokes all 6 MCP tools against `tests/fixtures/sample_kg` and returns valid MCP tool responses in `< 10 ms`.
