@@ -1,4 +1,4 @@
-// Read-Only Delta Draft Studio UI: build, validate, dry-run fold, and download schema v1.1.1 delta JSONL
+// Read-Only Delta Draft Studio UI: build, validate, dry-run fold, and download schema v1.2.0 delta JSONL
 
 import { api } from "./api.js";
 import { applyDeltaPreviewDiff, clearDeltaPreviewDiff } from "./canvas.js";
@@ -112,7 +112,7 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
     el(
       "div",
       { class: "view-toolbar" },
-      el("strong", null, "Read-Only Delta Draft Studio (Schema v1.1.1)"),
+      el("strong", null, "Read-Only Delta Draft Studio (Schema v1.2.0)"),
       el("span", { class: "pill pill-ok" }, "ZERO WRITES TO knowledge-graphs/")
     ),
     el(
@@ -203,7 +203,7 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
             { class: "empty-state" },
             "Click ",
             el("strong", null, "Validate & Dry-Run Fold"),
-            " to check schema v1.1.1 compliance, preview exact graph impact without mutating storage, and generate a downloadable .jsonl delta file."
+            " to check schema v1.2.0 compliance, preview exact graph impact without mutating storage, and generate a downloadable .jsonl delta file."
           )
         )
       )
@@ -407,7 +407,7 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
           el(
             "span",
             { class: `pill pill-${res.valid ? "ok" : "fail"}` },
-            res.valid ? "VALID v1.1.1 DELTA" : `INVALID (${res.errors.length} error(s))`
+            res.valid ? "VALID v1.2.0 DELTA" : `INVALID (${res.errors.length} error(s))`
           ),
           el("span", { class: "pill pill-warn" }, `${res.warnings.length} warning(s)`)
         ),

@@ -100,7 +100,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_audit",
-            "description": "Return the schema v1.1.1 hygiene audit report (folded mode) for one graph or the whole repository.",
+            "description": "Return the schema v1.2.0 hygiene audit report (folded mode) for one graph or the whole repository.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

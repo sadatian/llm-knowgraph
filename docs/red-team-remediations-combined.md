@@ -7,8 +7,9 @@
   2. [`docs/red-team-completeness-report.md`](./red-team-completeness-report.md) — **7 deep-dive findings** (`Comp-F1`–`Comp-F7`) + traceability matrix deltas (`Comp-6.4.3`, `Comp-8.1.2`, `Comp-8.4.1`)
   3. [`docs/red-team-alignment-report.md`](./red-team-alignment-report.md) — **26 findings** (`ALN-C1`–`ALN-C4`, `ALN-H1`–`ALN-H9`, `ALN-H9-REG`, `ALN-M1`–`ALN-M8`, `ALN-L1`–`ALN-L5`)
 - **Derived Execution Plans:**
-  - **v3.0.0 Pre-Release Plan:** [`docs/implementation-plan-v3-prerelease.md`](./implementation-plan-v3-prerelease.md) — Critical, High, and Medium release-gate items + project-wide `3.0.0` versioning alignment + post-`3.0.0` SemVer / Conventional Commits policy
-  - **v4.0.0 Roadmap Plan:** [`docs/implementation-plan-v4.md`](./implementation-plan-v4.md) — All Low-priority items + deferred non-critical heavy lifts + automated release pipeline
+  - **v3.0.0 Pre-Release Plan:** [`docs/implementation-plan-v3-prerelease.md`](./implementation-plan-v3-prerelease.md) — Critical, High, and Medium release-gate items + project-wide `3.0.0` versioning alignment + post-`3.0.0` SemVer / Conventional Commits policy (**[COMPLETED]**)
+  - **v4.0.0 Roadmap Plan:** [`docs/implementation-plan-v4.md`](./implementation-plan-v4.md) — All Low-priority items + deferred non-critical heavy lifts + automated release pipeline (**[COMPLETED — `WS-4.1`–`WS-4.5`]**)
+- **Ledger Status:** **37 / 37 canonical remediations (`REM-001`–`REM-037`) resolved** across `v3.0.0` GA and `v4.0.0` (`WS-4.1`–`WS-4.5`).
 
 ---
 

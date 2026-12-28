@@ -1,8 +1,8 @@
 # `llm-knowgraph` — Implementation Plan `v4.0.0` (Post-v3 Hardening, Single-Runtime Consolidation, WASM & Scale)
 
-- **Document Version:** `4.0.0-draft` (Post-`v3.0.0` GA Roadmap)
+- **Document Version:** `4.0.0` (Post-`v3.0.0` GA Roadmap — Executed)
 - **Date:** 2026-12-28
-- **Status:** `[PLANNED — POST v3.0.0 GA]`
+- **Status:** `[COMPLETED — WS-4.1 THROUGH WS-4.5 SHIPPED]`
 - **Versioning Governance:** Follows **Semantic Versioning 2.0.0 + Conventional Commits 1.0.0** established at `v3.0.0` GA (non-breaking workstreams may ship early as `3.1.0` / `3.2.0`; breaking removals such as retiring the Python HTTP server and relocating static assets trigger `4.0.0`).
 - **Inputs:**
   - Master Combined Ledger: [`docs/red-team-remediations-combined.md`](./red-team-remediations-combined.md)

@@ -539,7 +539,7 @@ docker run -p 8080:8080 -e KNOWGRAPH_BACKEND=local \
 
 **Render (default `render.yaml`):** builds `Dockerfile` with `KNOWGRAPH_BACKEND=gdrive`, `KNOWGRAPH_REQUIRE_AUTH=true`, `KNOWGRAPH_TRUST_PROXY=true`, `LAZY_BUILD`, `PRECOMPRESS_GZIP`, and `HIDE_PATHS`. In the Render dashboard set `KNOWGRAPH_GDRIVE_CLIENT_ID`, `KNOWGRAPH_GDRIVE_CLIENT_SECRET`, and `KNOWGRAPH_GDRIVE_REDIRECT_URI` (`KNOWGRAPH_SESSION_SECRET`, `KNOWGRAPH_RELOAD_TOKEN`, and `KNOWGRAPH_METRICS_TOKEN` are auto-generated). For a single-tenant headless deployment instead, switch `KNOWGRAPH_REQUIRE_AUTH` to `false` and set `KNOWGRAPH_GDRIVE_FOLDER_ID` + `KNOWGRAPH_GDRIVE_TOKEN_JSON` as documented in `render.yaml`.
 
-Measured on the sample graph (release, `--no-default-features`): **6.3 MB** stripped binary, ~9 MB RSS, ~7 ms AOT compile, ~0.5 ms median skeleton response over loopback. The distroless container image measures **48.7 MB** (`46.4 MiB`, `12.7 MB` compressed content size) (`docker images`, `gcr.io/distroless/cc-debian12:nonroot` base). The image defines no Dockerfile `HEALTHCHECK` (distroless has no shell/curl); orchestrators should probe `/healthz` (liveness) and `/readyz` (readiness) — as configured in `render.yaml` and `deploy/cloud-run.yaml`.
+Measured on the sample graph (release, `--no-default-features`): **6.3 MB** stripped binary, ~9 MB RSS, ~7 ms AOT compile, ~0.5 ms median skeleton response over loopback. The distroless container image measures **50.1 MB** (including vendored `knowgraph-core` WASM assets; `docker images`, `gcr.io/distroless/cc-debian12:nonroot` base pinned by `@sha256:` digest). The image defines no Dockerfile `HEALTHCHECK` (distroless has no shell/curl); orchestrators should probe `/healthz` (liveness) and `/readyz` (readiness) — as configured in `render.yaml` and `deploy/cloud-run.yaml`.
 
 ---
 
@@ -553,7 +553,7 @@ Starting with **`v3.0.0`**, this repository maintains a single lockstep version 
 | `feat:` | `MINOR` (`3.x.0`) | `feat(ui): highlight delta preview diff on canvas` |
 | `feat!:` / `BREAKING CHANGE:` | `MAJOR` (`x.0.0`) | `feat!: move static UI assets to top-level web/` |
 
-*(Automated `release-please` PRs, changelog generation, and multi-arch release artifact publishing are planned for `v4.0.0`.)*
+Automated `release-please` PRs, `CHANGELOG.md` generation, `commitlint` PR title checks, and Dependabot updates (`docker`, `cargo`, `github-actions`) are active under `.github/`.
 
 ---
 

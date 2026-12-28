@@ -654,7 +654,7 @@ export async function renderDeltasView(container, slug, { onOpenReplay }) {
       el(
         "div",
         { id: "scrubber-preview", class: "muted-note" },
-        "Move slider to preview historical counts from SQLite cache (zero storage reads).",
+        "Move slider to preview historical counts from the in-memory compiled store (zero storage reads).",
       ),
     ),
     el("div", { class: "card-grid" }, deltaCards),

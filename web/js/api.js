@@ -169,7 +169,7 @@ export const api = {
         return Promise.resolve(localModeProvider.replay(slug, upToDelta));
       }
       return Promise.reject(
-        new Error("Delta replay requires knowgraph-rs server (WASM support planned in v4)")
+        new Error("Delta replay requires knowgraph-rs server (WASM local mode provider required)")
       );
     }
     return apiGet(`/api/v1/graphs/${encodeURIComponent(slug)}/replay?up_to_delta=${upToDelta}`, {
@@ -213,7 +213,7 @@ export const api = {
         return Promise.resolve(localModeProvider.archiveFile(filename, diffWithLive));
       }
       return Promise.reject(
-        new Error("Archive diff requires knowgraph-rs server (WASM support planned in v4)")
+        new Error("Archive diff requires knowgraph-rs server (WASM local mode provider required)")
       );
     }
     return apiGet(
@@ -245,7 +245,7 @@ export const api = {
             index: -1,
             field: "local_mode",
             message:
-              "Delta Studio validation requires knowgraph-rs server (WASM support planned in v4)",
+              "Delta Studio validation requires knowgraph-rs server (WASM local mode provider required)",
           },
         ],
         warnings: [],

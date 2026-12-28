@@ -251,7 +251,6 @@ fn generate_slug_jsonl(slug: &str, node_count: usize, marker: Option<&str>) -> S
 
 #[tokio::test]
 async fn incremental_reload_reuses_clean_search_partitions_across_20_slugs() {
-    use knowgraph_rs::store::compiled::graph_state_reconstruct_count;
     use knowgraph_rs::store::search::SearchQuery;
 
     let tmp = TempDir::new().unwrap();
@@ -282,8 +281,6 @@ async fn incremental_reload_reuses_clean_search_partitions_across_20_slugs() {
     assert_eq!(rep_full.total_slugs, slug_count);
     let store1 = handle.load().unwrap();
 
-    let reconstruct_before = graph_state_reconstruct_count();
-
     // Modify exactly 1 slug with strictly new content & marker token.
     let dirty_slug = "slug_07";
     let updated_content = generate_slug_jsonl(
@@ -294,24 +291,28 @@ async fn incremental_reload_reuses_clean_search_partitions_across_20_slugs() {
     fs::write(root.join(format!("graphs/{dirty_slug}.jsonl")), updated_content).unwrap();
 
     let rep_inc = handle.build(false).await.unwrap();
-    let reconstruct_after = graph_state_reconstruct_count();
     let store2 = handle.load().unwrap();
 
     assert!(!rep_inc.cache_hit);
     assert!(!rep_inc.full_rebuild);
     assert_eq!(rep_inc.dirty_slugs, vec![dirty_slug.to_string()]);
     assert_eq!(
-        reconstruct_after, reconstruct_before,
+        rep_inc.clean_slug_reconstructions, 0,
         "incremental reload must not reconstruct GraphState for clean slugs"
     );
 
-    // Every clean slug reuses the exact same Arc<SlugSearchIndex> partition.
+    // Every clean slug reuses the exact same Arc<CompiledSlug> and Arc<SlugSearchIndex> partition.
     for i in 0..slug_count {
         let slug = format!("slug_{i:02}");
         assert!(store2.search_index.is_slug_in_ram(&slug));
         if slug == dirty_slug {
+            assert!(!Arc::ptr_eq(&store1.slugs[&slug], &store2.slugs[&slug]));
             assert!(!store2.search_index.slug_ptr_eq(&store1.search_index, &slug));
         } else {
+            assert!(
+                Arc::ptr_eq(&store1.slugs[&slug], &store2.slugs[&slug]),
+                "clean slug {slug} must reuse Arc<CompiledSlug>"
+            );
             assert!(
                 store2.search_index.slug_ptr_eq(&store1.search_index, &slug),
                 "clean slug {slug} must share Arc<SlugSearchIndex>"

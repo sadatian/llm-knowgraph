@@ -43,6 +43,7 @@ pub struct BuildReport {
     pub elapsed_ms: f64,
     pub global_hash: String,
     pub built_at: String,
+    pub clean_slug_reconstructions: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -726,6 +727,7 @@ impl StoreHandle {
                     elapsed_ms,
                     global_hash: fp.global_hash,
                     built_at: prev.built_at.clone(),
+                    clean_slug_reconstructions: 0,
                 });
             }
         }
@@ -1131,6 +1133,7 @@ impl StoreHandle {
                 elapsed_ms,
                 global_hash: fp_for_cpu.global_hash.clone(),
                 built_at: built_at.clone(),
+                clean_slug_reconstructions: 0,
             };
 
             let schema_version = schema_data
