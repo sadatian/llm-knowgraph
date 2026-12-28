@@ -23,31 +23,7 @@ impl fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
-/// Metadata for a single file in knowledge-graphs/.
-#[derive(Debug, Clone)]
-pub struct FileStat {
-    pub relpath: String,
-    pub size_bytes: u64,
-    pub mtime_ns: i64,
-    pub checksum: Option<String>,
-    pub mime_type: String,
-    pub file_id: Option<String>,
-    pub duplicate_count: usize,
-}
-
-impl FileStat {
-    pub fn fingerprint_key(&self) -> String {
-        format!(
-            "{}|{}|{}|{}|{}|{}",
-            self.relpath,
-            self.size_bytes,
-            self.mtime_ns,
-            self.checksum.as_deref().unwrap_or(""),
-            self.mime_type,
-            self.duplicate_count
-        )
-    }
-}
+pub use knowgraph_core::models::FileStat;
 
 /// Slice 1-indexed lines from raw UTF-8 bytes matching Python's StorageBackend.read_lines.
 pub fn slice_lines(

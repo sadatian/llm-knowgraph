@@ -1,22 +1,33 @@
 // Main application bootstrap, keyboard shortcuts, Ctrl+K FTS5 search, and view orchestration
 
-import { api, clearClientCache } from "./api.js";
+import { api, clearClientCache, getLocalModeProvider, setLocalModeProvider } from "./api.js";
 import {
   applyCanvasFilters,
   clearHighlights,
+  fitCanvas,
   focusElement,
   getCy,
   highlightSubset,
   initCanvas,
+  LARGE_GRAPH_NODE_THRESHOLD,
+  LARGE_GRAPH_TOP_K,
+  mergeEgoExpansion,
   renderMetaGraph,
   renderOverviewSupergraph,
   renderSubgraph,
   runDynamicLayout,
+  setRendererPreference,
   switchPresetLayout,
+  updateTruncationHud,
 } from "./canvas.js";
 import { renderDeltaStudioView } from "./delta_studio.js";
 import { initGDriveModal, openGDriveModal, refreshGDriveStatus } from "./gdrive_modal.js";
 import { clearInspector, inspectRecord, renderHubInspector } from "./inspector.js";
+import {
+  isLocalFsSupported,
+  loadLocalKnowledgeGraphsWorkspace,
+  pickKnowledgeGraphsDirectory,
+} from "./local_fs_adapter.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { appState, parseInitialHash, syncHash } from "./state.js";
 import {
@@ -28,6 +39,38 @@ import {
 } from "./views.js";
 
 let _reloadRequiresToken = false;
+
+const largeGraphState = {
+  overrideFull: false,
+  rank: "degree",
+  maxNodes: LARGE_GRAPH_TOP_K,
+};
+
+function getKnownNodeCountForOverview() {
+  const kpiTotal = Number(appState.meta?.kpis?.total_nodes);
+  if (Number.isFinite(kpiTotal) && kpiTotal > 0) return kpiTotal;
+  return (appState.meta?.hubs || []).reduce(
+    (acc, h) => acc + (Number(h.folded_counts?.nodes) || 0),
+    0
+  );
+}
+
+function getKnownNodeCountForGraph(slug) {
+  const hub = (appState.meta?.hubs || []).find((h) => h.id === slug);
+  if (!hub) return 0;
+  const counts = appState.mode === "canonical" ? hub.canonical_counts : hub.folded_counts;
+  return Number(counts?.nodes ?? hub.folded_counts?.nodes ?? 0);
+}
+
+function buildAutoScaleOpts(knownNodeCount) {
+  if (!largeGraphState.overrideFull && knownNodeCount > LARGE_GRAPH_NODE_THRESHOLD) {
+    return {
+      max_nodes: largeGraphState.maxNodes,
+      rank: largeGraphState.rank,
+    };
+  }
+  return {};
+}
 
 function updateVersionBadge(health) {
   const raw = health?.version;
@@ -214,6 +257,9 @@ function renderNodeTypeChips() {
 }
 
 async function openGraph(slug, { focusId = null, recordType = "node" } = {}) {
+  if (slug !== appState.activeSlug) {
+    largeGraphState.overrideFull = false;
+  }
   appState.activeSlug = slug;
   appState.view = "graph";
   const sel = document.getElementById("graph-selector");
@@ -244,6 +290,100 @@ async function handleInspectRecord(slug, recordId, recordType, slimData) {
   });
 }
 
+async function handleExpandEgo(slug, nodeId, { mode = appState.mode, isOverview = false } = {}) {
+  if (!slug || !nodeId) return;
+  try {
+    const ego = await api.ego(slug, nodeId, 1, mode || "folded");
+    const egoNodeIds = Array.isArray(ego?.node_ids) ? ego.node_ids : [];
+    const egoEdgeIds = Array.isArray(ego?.edge_ids) ? ego.edge_ids : [];
+
+    const existingNodes = new Set();
+    const existingEdges = new Set();
+    const cyInstance = getCy();
+    if (cyInstance) {
+      cyInstance.nodes().forEach((n) => existingNodes.add(n.id()));
+      cyInstance.edges().forEach((e) => existingEdges.add(e.id()));
+    } else if (!isOverview && appState.currentSkeleton) {
+      for (const n of appState.currentSkeleton.nodes || []) existingNodes.add(n.id);
+      for (const e of appState.currentSkeleton.edges || []) existingEdges.add(e.id);
+    }
+
+    const idFor = (rid) => (isOverview && !String(rid).includes("::") ? `${slug}::${rid}` : rid);
+    const missingNodeIds = egoNodeIds.filter((nid) => !existingNodes.has(idFor(nid)));
+    const missingEdgeIds = egoEdgeIds.filter((eid) => !existingEdges.has(idFor(eid)));
+
+    const MAX_HYDRATE_NODES = 30;
+    const MAX_HYDRATE_EDGES = 40;
+
+    const hydratedNodes = await Promise.allSettled(
+      missingNodeIds.slice(0, MAX_HYDRATE_NODES).map((nid) => api.record(slug, nid, mode || "folded"))
+    );
+    const newNodes = missingNodeIds.map((nid, idx) => {
+      const res = idx < hydratedNodes.length ? hydratedNodes[idx] : null;
+      const rec = res && res.status === "fulfilled" ? res.value?.record || res.value : null;
+      return {
+        id: nid,
+        type: rec?.type || (String(nid).includes(":") ? String(nid).split(":")[0] : "concept"),
+        label: rec?.label || nid,
+        status: rec?.status || "active",
+        delta_state: rec?.delta_state || "base",
+        conflict_flag: Boolean(rec?.conflict_flag),
+        degree: Number(rec?.degree) || 1,
+      };
+    });
+
+    const hydratedEdges = await Promise.allSettled(
+      missingEdgeIds.slice(0, MAX_HYDRATE_EDGES).map((eid) => api.record(slug, eid, mode || "folded"))
+    );
+    const newEdges = [];
+    const linkedNeighbors = new Set();
+    missingEdgeIds.forEach((eid, idx) => {
+      const res = idx < hydratedEdges.length ? hydratedEdges[idx] : null;
+      const rec = res && res.status === "fulfilled" ? res.value?.record || res.value : null;
+      if (rec && rec.src && rec.dst) {
+        linkedNeighbors.add(rec.src);
+        linkedNeighbors.add(rec.dst);
+        newEdges.push({
+          id: eid,
+          src: rec.src,
+          dst: rec.dst,
+          rel: rec.rel || "related_to",
+          dir: rec.dir || "directed",
+          polarity: rec.polarity || "asserted",
+          status: rec.status || "active",
+          delta_state: rec.delta_state || "base",
+          conflict_flag: Boolean(rec.conflict_flag),
+        });
+      }
+    });
+
+    // Ensure any unhydrated missing neighbors still connect visually to the expanded hub
+    for (const nid of missingNodeIds) {
+      if (nid !== nodeId && !linkedNeighbors.has(nid)) {
+        newEdges.push({
+          id: `ego:${nodeId}->${nid}`,
+          src: nodeId,
+          dst: nid,
+          rel: "ego",
+          dir: "directed",
+          polarity: "asserted",
+          status: "active",
+          delta_state: "base",
+        });
+      }
+    }
+
+    mergeEgoExpansion(nodeId, newNodes, newEdges, {
+      egoNodeIds,
+      egoEdgeIds,
+      slug,
+      isOverview,
+    });
+  } catch (err) {
+    console.error("Double-click /ego expansion failed:", err);
+  }
+}
+
 async function switchView(viewName) {
   appState.view = viewName;
   document.querySelectorAll(".nav-btn").forEach((b) => {
@@ -257,6 +397,9 @@ async function switchView(viewName) {
   const isCanvas = viewName === "meta" || viewName === "overview" || viewName === "graph";
   canvasStage.classList.toggle("hidden", !isCanvas);
   secondary.classList.toggle("hidden", isCanvas);
+  if (!isCanvas) {
+    updateTruncationHud(null);
+  }
   syncHash();
 
   try {
@@ -265,11 +408,16 @@ async function switchView(viewName) {
       updateDriftBanner(appState.meta);
       renderMetaGraph(appState.meta);
     } else if (viewName === "overview") {
-      const ov = await api.overview();
+      const ov = await api.overview(buildAutoScaleOpts(getKnownNodeCountForOverview()));
       renderOverviewSupergraph(ov);
     } else if (viewName === "graph") {
       if (!appState.activeSlug) return switchView("meta");
-      const skel = await api.skeleton(appState.activeSlug, appState.mode, appState.layout);
+      const skel = await api.skeleton(
+        appState.activeSlug,
+        appState.mode,
+        appState.layout,
+        buildAutoScaleOpts(getKnownNodeCountForGraph(appState.activeSlug))
+      );
       appState.currentSkeleton = skel;
       updateGraphKpis(skel);
       renderSubgraph(skel);
@@ -437,8 +585,32 @@ function bindEvents() {
       document.querySelectorAll("#layout-toggle .seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       appState.layout = btn.dataset.layout;
-      if (appState.view === "graph") switchPresetLayout(appState.layout);
+      if (appState.view === "graph") {
+        switchPresetLayout(appState.layout, buildAutoScaleOpts(getKnownNodeCountForGraph(appState.activeSlug)));
+      }
     });
+  });
+
+  document.querySelectorAll("#renderer-toggle .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#renderer-toggle .seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      setRendererPreference(btn.dataset.renderer || "auto");
+    });
+  });
+
+  document.getElementById("btn-truncation-rank")?.addEventListener("click", () => {
+    largeGraphState.rank = largeGraphState.rank === "degree" ? "pagerank" : "degree";
+    if (appState.view === "graph" || appState.view === "overview") {
+      switchView(appState.view);
+    }
+  });
+
+  document.getElementById("btn-truncation-full")?.addEventListener("click", () => {
+    largeGraphState.overrideFull = true;
+    if (appState.view === "graph" || appState.view === "overview") {
+      switchView(appState.view);
+    }
   });
 
   document.getElementById("toggle-delta-diff")?.addEventListener("change", (e) => {
@@ -462,7 +634,7 @@ function bindEvents() {
 
   document.getElementById("btn-live-fcose")?.addEventListener("click", () => runDynamicLayout("fcose"));
   document.getElementById("btn-live-dagre")?.addEventListener("click", () => runDynamicLayout("dagre"));
-  document.getElementById("btn-fit")?.addEventListener("click", () => getCy()?.fit(undefined, 36));
+  document.getElementById("btn-fit")?.addEventListener("click", () => fitCanvas());
 
   const runEgo = async (hops) => {
     if (appState.view !== "graph" || !appState.activeSlug || !appState.selectedRecordId) return;
@@ -501,9 +673,74 @@ function bindEvents() {
     }
   });
 
+  const openLocalFolderMode = async (existingHandle = null) => {
+    const pill = document.getElementById("cache-telemetry");
+    const hud = document.getElementById("canvas-hud");
+    if (!existingHandle && !isLocalFsSupported()) {
+      const msg =
+        "Local Folder API (showDirectoryPicker) is unsupported in this browser. Use Chrome/Edge or the local server.";
+      if (pill) {
+        pill.textContent = "Local Folder: unsupported browser";
+        pill.title = msg;
+      }
+      if (hud) hud.textContent = msg;
+      return;
+    }
+    try {
+      const handle = existingHandle || (await pickKnowledgeGraphsDirectory());
+      if (pill) pill.textContent = "Local Mode: reading folder...";
+      const workspace = await loadLocalKnowledgeGraphsWorkspace(handle);
+      setLocalModeProvider(workspace);
+      clearInspector();
+      appState.selectedRecordId = null;
+      appState.activeSlug = null;
+      appState.currentSkeleton = null;
+
+      const health = workspace.health();
+      appState.schema = workspace.schema();
+      appState.meta = workspace.meta();
+      updateVersionBadge(health);
+      updateBuildErrorBanner(health);
+      updateReloadButton(health);
+      updateDriftBanner(appState.meta);
+      if (pill) {
+        pill.style.background = "";
+        pill.style.color = "";
+        pill.style.borderColor = "";
+        pill.title = `Browser-only Read-Only Local Mode (${workspace.folderName})`;
+        pill.textContent = `Local Mode: ${workspace.folderName} (${workspace.elapsedMs} ms) · ${workspace.slugCount} graph${workspace.slugCount === 1 ? "" : "s"}`;
+      }
+      populateGraphSelector(appState.meta);
+      renderNodeTypeChips();
+      await switchView("meta");
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      const msg = `Local folder error: ${err?.message || err}`;
+      if (pill) {
+        pill.textContent = msg;
+        pill.title = msg;
+      }
+      if (hud) hud.textContent = msg;
+    }
+  };
+
+  document.getElementById("btn-open-local-folder")?.addEventListener("click", () => {
+    openLocalFolderMode();
+  });
+
   const reloadBtn = document.getElementById("reload-btn");
   if (reloadBtn) reloadBtn.title = "Check for changes & incrementally recompile (Shift+Click to force full rebuild)";
   reloadBtn?.addEventListener("click", async (e) => {
+    const localProvider = getLocalModeProvider();
+    if (localProvider?.rootHandle) {
+      reloadBtn.textContent = "Reloading...";
+      try {
+        await openLocalFolderMode(localProvider.rootHandle);
+      } finally {
+        reloadBtn.textContent = "Refresh";
+      }
+      return;
+    }
     if (_reloadRequiresToken) return;
     const force = Boolean(e.shiftKey);
     reloadBtn.textContent = force ? "Rebuilding..." : "Checking...";
@@ -606,6 +843,7 @@ function bindEvents() {
 }
 
 async function loadWorkspaceData() {
+  setLocalModeProvider(null);
   clearInspector();
   appState.selectedRecordId = null;
   appState.activeSlug = null;
@@ -657,6 +895,7 @@ async function bootstrap() {
     onOpenGraph: (slug) => openGraph(slug),
     onInspectRecord: handleInspectRecord,
     onInspectHub: (hub) => renderHubInspector(hub, (slug) => openGraph(slug)),
+    onExpandEgo: handleExpandEgo,
   });
   bindEvents();
   initGDriveModal({

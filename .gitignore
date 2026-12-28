@@ -29,6 +29,7 @@ token.json
 !.env.example
 
 # Rust build artifacts
+rust/target/
 rust/*/target/
 rust/knowgraph-core/Cargo.lock
 

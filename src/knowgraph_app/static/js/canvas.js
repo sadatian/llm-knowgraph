@@ -1,9 +1,14 @@
 // Level 0 Meta-Graph, Global Overview Supergraph, and Level 1 Subgraph Canvas Engine
 
 import { api, cancelHoverPrefetch, scheduleHoverPrefetch } from "./api.js";
+import { shouldUseWebGL, WebGLGraphRenderer } from "./canvas_webgl.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { appState } from "./state.js";
 import { buildCytoscapeStyle } from "./styles_cy.js";
+
+export const LARGE_GRAPH_NODE_THRESHOLD = 2000;
+export const LARGE_GRAPH_TOP_K = 500;
+const WEBGL_AUTO_THRESHOLD = 2000;
 
 const DELTA_PREVIEW_DIFF_STYLES = [
   {
@@ -62,10 +67,18 @@ const DELTA_PREVIEW_DIFF_STYLES = [
 ];
 
 let cy = null;
+let webglRenderer = null;
+let webglCleanup = null;
+let webglGraphState = null;
+let rendererPreference = "auto"; // auto | canvas2d | webgl
+let activeRenderer = "canvas2d"; // canvas2d | webgl
+let lastRenderJob = null;
+
 let callbacks = {
   onOpenGraph: () => {},
   onInspectRecord: () => {},
   onInspectHub: () => {},
+  onExpandEgo: () => {},
 };
 
 export function initCanvas(cbs) {
@@ -76,9 +89,95 @@ export function getCy() {
   return cy;
 }
 
+export function getRendererPreference() {
+  return rendererPreference;
+}
+
+export function getActiveRendererType() {
+  return activeRenderer;
+}
+
+export function setRendererPreference(pref) {
+  const next = pref === "webgl" || pref === "canvas2d" ? pref : "auto";
+  rendererPreference = next;
+  updateRendererStatusUI();
+  if (!lastRenderJob) return;
+  if (lastRenderJob.type === "subgraph") {
+    renderSubgraph(lastRenderJob.data);
+  } else if (lastRenderJob.type === "overview") {
+    renderOverviewSupergraph(lastRenderJob.data);
+  } else if (lastRenderJob.type === "meta") {
+    renderMetaGraph(lastRenderJob.data);
+  }
+}
+
+export function fitCanvas() {
+  if (activeRenderer === "webgl" && webglRenderer && webglRenderer.isSupported()) {
+    webglRenderer.fit(36);
+  } else if (cy) {
+    cy.fit(undefined, 36);
+  }
+}
+
 function setHud(text) {
   const hud = document.getElementById("canvas-hud");
   if (hud) hud.textContent = text;
+}
+
+function updateRendererStatusUI(fallbackReason = "") {
+  const statusEl = document.getElementById("renderer-status");
+  if (!statusEl) return;
+  const activeLabel = activeRenderer === "webgl" ? "WebGL" : "Canvas2D";
+  const prefLabel =
+    rendererPreference === "auto"
+      ? "Auto"
+      : rendererPreference === "webgl"
+        ? "WebGL"
+        : "Canvas2D";
+  statusEl.textContent = fallbackReason
+    ? `Active: ${activeLabel} (${fallbackReason})`
+    : `Active: ${activeLabel} (${prefLabel})`;
+}
+
+export function updateTruncationHud(data) {
+  const hud = document.getElementById("canvas-truncation-hud");
+  const txt = document.getElementById("canvas-truncation-text");
+  const rankBtn = document.getElementById("btn-truncation-rank");
+  if (!hud || !txt) return;
+
+  const shownCount = Array.isArray(data?.nodes) ? data.nodes.length : 0;
+  const totalNodes = Number(data?.total_nodes ?? data?.meta?.node_count ?? shownCount);
+  const isTruncated = Boolean(data?.truncated) || (shownCount > 0 && totalNodes > shownCount);
+
+  if (!isTruncated) {
+    hud.classList.add("hidden");
+    return;
+  }
+
+  const rank = data?.rank === "pagerank" ? "pagerank" : "degree";
+  txt.textContent = `Showing top ${shownCount} of ${totalNodes} nodes (${rank}) — double-click a hub to expand /ego`;
+  if (rankBtn) {
+    rankBtn.textContent = `Rank: ${rank}`;
+  }
+  hud.classList.remove("hidden");
+}
+
+function destroyWebGL() {
+  if (webglCleanup) {
+    webglCleanup();
+    webglCleanup = null;
+  }
+  if (webglRenderer) {
+    webglRenderer.destroy();
+    webglRenderer = null;
+  }
+  webglGraphState = null;
+}
+
+function shouldAttemptWebGL(visibleElements) {
+  if (rendererPreference === "webgl") return true;
+  if (rendererPreference === "canvas2d") return false;
+  return shouldUseWebGL(visibleElements, WEBGL_AUTO_THRESHOLD);
 }
 
 function resolveNodePos(n, layoutKey) {
@@ -86,6 +185,176 @@ function resolveNodePos(n, layoutKey) {
     return { x: n.x, y: n.y };
   }
   return n.pos?.[layoutKey] || n.pos?.force || { x: 0, y: 0 };
+}
+
+function resolveSchemaNodeColor(node) {
+  const nodeStyles = appState.schema?.visual?.node_styles || {};
+  const ntype = node.type || (String(node.id || "").includes(":") ? String(node.id).split(":")[0] : "concept");
+  if (node.conflict_flag) return "#ef4444";
+  return nodeStyles[ntype]?.color || "#38bdf8";
+}
+
+function resolveSchemaEdgeColor(edge) {
+  const edgeStyles = appState.schema?.visual?.edge_styles || {};
+  if (edge.conflict_flag) return "#ef4444";
+  if (edge.is_xref) return "#a78bfa";
+  return edgeStyles[edge.rel]?.color || "#64748b";
+}
+
+function withHexAlpha(hex, alphaHex) {
+  if (typeof hex === "string" && /^#[0-9a-f]{6}$/i.test(hex.trim())) {
+    return `${hex.trim()}${alphaHex}`;
+  }
+  return hex;
+}
+
+function buildWebGLPayload(graphState) {
+  const { kind, layoutKey, nodes, edges, highlightNodeIds, highlightEdgeIds } = graphState;
+  const q = kind === "subgraph" ? (appState.localFilter || "").trim().toLowerCase() : "";
+  const visibleNodes = [];
+  const visibleIds = new Set();
+  const hasHighlight = Boolean(highlightNodeIds && highlightNodeIds.size > 0);
+
+  for (const n of nodes) {
+    const ntype = n.type || (String(n.id || "").includes(":") ? String(n.id).split(":")[0] : "concept");
+    if (kind === "subgraph") {
+      if (appState.hiddenNodeTypes.has(ntype)) continue;
+      if (appState.onlyConflicts && !n.conflict_flag) continue;
+      if (appState.hideInactive && (n.status === "superseded" || n.status === "retracted")) continue;
+      if (q && !String(n.id || "").toLowerCase().includes(q) && !String(n.label || "").toLowerCase().includes(q)) {
+        continue;
+      }
+    }
+    const pos = resolveNodePos(n, layoutKey);
+    const baseColor = resolveSchemaNodeColor(n);
+    const isHl = !hasHighlight || highlightNodeIds.has(n.id);
+    visibleIds.add(n.id);
+    visibleNodes.push({
+      id: n.id,
+      x: pos.x,
+      y: pos.y,
+      color: isHl ? baseColor : withHexAlpha(baseColor, "33"),
+      size: Math.min(15, 5 + Math.sqrt(Number(n.degree) || 0) * 1.8) * (hasHighlight && isHl ? 1.25 : 1),
+      label: n.label || n.id,
+      _raw: n,
+    });
+  }
+
+  const visibleEdges = [];
+  for (const e of edges) {
+    if (!visibleIds.has(e.src) || !visibleIds.has(e.dst)) continue;
+    if (kind === "subgraph" && appState.hideInactive && (e.status === "superseded" || e.status === "retracted")) {
+      continue;
+    }
+    const baseColor = resolveSchemaEdgeColor(e);
+    const isHl = !hasHighlight || (highlightEdgeIds && highlightEdgeIds.has(e.id));
+    visibleEdges.push({
+      src: e.src,
+      dst: e.dst,
+      color: isHl ? withHexAlpha(baseColor, "99") : withHexAlpha(baseColor, "1f"),
+    });
+  }
+
+  return { nodes: visibleNodes, edges: visibleEdges };
+}
+
+function mountWebGL(graphState) {
+  const container = document.getElementById("cy");
+  if (!container) return null;
+  if (typeof WebGLGraphRenderer.isSupported === "function" && !WebGLGraphRenderer.isSupported()) {
+    return null;
+  }
+
+  if (cy) {
+    cy.destroy();
+    cy = null;
+  }
+  destroyWebGL();
+  replaceChildrenSafe(container);
+
+  const t0 = performance.now();
+  const renderer = new WebGLGraphRenderer(container, {
+    backgroundColor: "#0b1120",
+    enableInteractions: true,
+  });
+  if (!renderer.isSupported()) {
+    renderer.destroy();
+    return null;
+  }
+
+  webglRenderer = renderer;
+  webglGraphState = graphState;
+  activeRenderer = "webgl";
+
+  const payload = buildWebGLPayload(graphState);
+  webglGraphState._visibleNodes = payload.nodes;
+  renderer.setData(payload);
+  renderer.fit(36);
+
+  const glCanvas = container.querySelector("canvas");
+  if (glCanvas) {
+    let downX = 0;
+    let downY = 0;
+    const pickNearestNode = (event, baseRadiusPx) => {
+      const rect = glCanvas.getBoundingClientRect();
+      const mx = event.clientX - rect.left;
+      const my = event.clientY - rect.top;
+      const { panX, panY, zoom } = renderer.getTransform();
+      const wx = (mx - panX) / (zoom || 1);
+      const wy = (my - panY) / (zoom || 1);
+      const maxDistSq = Math.pow(baseRadiusPx / Math.max(zoom || 1, 0.05), 2);
+      let best = null;
+      let bestDistSq = maxDistSq;
+      for (const n of webglGraphState?._visibleNodes || []) {
+        const dx = n.x - wx;
+        const dy = n.y - wy;
+        const d2 = dx * dx + dy * dy;
+        if (d2 <= bestDistSq) {
+          bestDistSq = d2;
+          best = n;
+        }
+      }
+      return best;
+    };
+
+    const onDown = (evt) => {
+      downX = evt.clientX;
+      downY = evt.clientY;
+    };
+    const onClick = (evt) => {
+      if (Math.hypot(evt.clientX - downX, evt.clientY - downY) > 5) return;
+      const hit = pickNearestNode(evt, 16);
+      if (!hit || !hit._raw) return;
+      const raw = hit._raw;
+      if (graphState.kind === "overview") {
+        callbacks.onInspectRecord(raw.graph_id, raw.record_id, "node", { ...raw, _forceMode: "folded" });
+      } else {
+        callbacks.onInspectRecord(graphState.slug, raw.id, "node", { ...raw, _forceMode: graphState.mode });
+      }
+    };
+    const onDblClick = (evt) => {
+      const hit = pickNearestNode(evt, 18);
+      if (!hit || !hit._raw) return;
+      const raw = hit._raw;
+      if (graphState.kind === "overview") {
+        callbacks.onExpandEgo(raw.graph_id, raw.record_id || raw.id, { mode: "folded", isOverview: true });
+      } else {
+        callbacks.onExpandEgo(graphState.slug, raw.id, { mode: graphState.mode, isOverview: false });
+      }
+    };
+
+    glCanvas.addEventListener("mousedown", onDown);
+    glCanvas.addEventListener("click", onClick);
+    glCanvas.addEventListener("dblclick", onDblClick);
+    webglCleanup = () => {
+      glCanvas.removeEventListener("mousedown", onDown);
+      glCanvas.removeEventListener("click", onClick);
+      glCanvas.removeEventListener("dblclick", onDblClick);
+    };
+  }
+
+  updateRendererStatusUI();
+  return Math.round((performance.now() - t0) * 10) / 10;
 }
 
 let lastHighlightDelta = null;
@@ -115,12 +384,15 @@ function bindLodZoom(instance) {
   applyLod();
 }
 
-function mountCy(elements, { hideEdgesOnViewport = false } = {}) {
+function mountCy(elements, { hideEdgesOnViewport = false, fallbackReason = "" } = {}) {
   const container = document.getElementById("cy");
+  destroyWebGL();
   if (cy) {
     cy.destroy();
     cy = null;
   }
+  activeRenderer = "canvas2d";
+  updateRendererStatusUI(fallbackReason);
   lastHighlightDelta = null;
   if (typeof window.cytoscape !== "function") {
     if (container) {
@@ -152,6 +424,8 @@ function mountCy(elements, { hideEdgesOnViewport = false } = {}) {
 }
 
 export function renderMetaGraph(metaData) {
+  lastRenderJob = { type: "meta", data: metaData };
+  updateTruncationHud(null);
   const elements = [];
   const hubIds = new Set();
   for (const hub of metaData.hubs || []) {
@@ -191,8 +465,15 @@ export function renderMetaGraph(metaData) {
 
   cy.on("mouseover", "node.meta-hub", (evt) => {
     const slug = evt.target.id();
+    const hub = evt.target.data("hub");
+    const counts = appState.mode === "canonical" ? hub?.canonical_counts : hub?.folded_counts;
+    const knownNodes = Number(counts?.nodes || hub?.folded_counts?.nodes || 0);
+    const topKQs =
+      knownNodes > LARGE_GRAPH_NODE_THRESHOLD
+        ? `&max_nodes=${LARGE_GRAPH_TOP_K}&rank=degree`
+        : "";
     scheduleHoverPrefetch(
-      `/api/v1/graphs/${encodeURIComponent(slug)}/skeleton?mode=${appState.mode}&layout=${appState.layout}`,
+      `/api/v1/graphs/${encodeURIComponent(slug)}/skeleton?mode=${appState.mode}&layout=${appState.layout}${topKQs}`,
       150
     );
   });
@@ -209,8 +490,47 @@ export function renderMetaGraph(metaData) {
 }
 
 export function renderOverviewSupergraph(overviewData) {
+  lastRenderJob = { type: "overview", data: overviewData };
+  updateTruncationHud(overviewData);
+
+  const rawNodes = overviewData.nodes || [];
+  const rawEdges = overviewData.edges || [];
+  const nodeIds = new Set(rawNodes.map((n) => n.id));
+  const validEdges = [];
+  let skippedDangling = 0;
+  for (const e of rawEdges) {
+    if (!nodeIds.has(e.src) || !nodeIds.has(e.dst)) {
+      skippedDangling += 1;
+      continue;
+    }
+    validEdges.push(e);
+  }
+
+  const visibleElements = rawNodes.length + validEdges.length;
+  let fallbackReason = "";
+  if (shouldAttemptWebGL(visibleElements)) {
+    const paintMs = mountWebGL({
+      kind: "overview",
+      slug: null,
+      mode: "folded",
+      layoutKey: "force",
+      nodes: rawNodes,
+      edges: validEdges,
+      highlightNodeIds: null,
+      highlightEdgeIds: null,
+      rawData: overviewData,
+    });
+    if (paintMs !== null) {
+      const danglingNote = skippedDangling ? ` · ${skippedDangling} dangling skipped` : "";
+      setHud(
+        `Global Overview [WebGL] · ${overviewData.graph_count} graph(s) · ${rawNodes.length}N · ${validEdges.length}E${danglingNote} · paint ${paintMs} ms`
+      );
+      return;
+    }
+    fallbackReason = "WebGL unsupported";
+  }
+
   const elements = [];
-  const nodeIds = new Set();
   for (const cl of overviewData.clusters || []) {
     elements.push({
       group: "nodes",
@@ -222,8 +542,7 @@ export function renderOverviewSupergraph(overviewData) {
       },
     });
   }
-  for (const n of overviewData.nodes || []) {
-    nodeIds.add(n.id);
+  for (const n of rawNodes) {
     elements.push({
       group: "nodes",
       classes: "kg-node",
@@ -243,12 +562,7 @@ export function renderOverviewSupergraph(overviewData) {
       position: resolveNodePos(n, "force"),
     });
   }
-  let skippedDangling = 0;
-  for (const e of overviewData.edges || []) {
-    if (!nodeIds.has(e.src) || !nodeIds.has(e.dst)) {
-      skippedDangling += 1;
-      continue;
-    }
+  for (const e of validEdges) {
     elements.push({
       group: "edges",
       classes: e.is_xref ? "xref-edge" : "",
@@ -267,11 +581,14 @@ export function renderOverviewSupergraph(overviewData) {
     });
   }
 
-  const paintMs = mountCy(elements, { hideEdgesOnViewport: (overviewData.edges || []).length > 300 });
+  const paintMs = mountCy(elements, {
+    hideEdgesOnViewport: validEdges.length > 300,
+    fallbackReason,
+  });
   if (paintMs === null || !cy) return;
   const danglingNote = skippedDangling ? ` · ${skippedDangling} dangling skipped` : "";
   setHud(
-    `Global Overview · ${overviewData.graph_count} graph(s) · ${(overviewData.nodes || []).length}N · ${(overviewData.edges || []).length - skippedDangling}E${danglingNote} · paint ${paintMs} ms`
+    `Global Overview · ${overviewData.graph_count} graph(s) · ${rawNodes.length}N · ${validEdges.length}E${danglingNote} · paint ${paintMs} ms`
   );
 
   cy.on("mouseover", "node.kg-node, edge", (evt) => {
@@ -289,6 +606,12 @@ export function renderOverviewSupergraph(overviewData) {
     const d = evt.target.data();
     callbacks.onInspectRecord(d.graph_id, d.record_id, "node", { ...d, _forceMode: "folded" });
   });
+  cy.on("dbltap", "node.kg-node", (evt) => {
+    const d = evt.target.data();
+    if (d.graph_id && (d.record_id || d.id)) {
+      callbacks.onExpandEgo(d.graph_id, d.record_id || d.id, { mode: "folded", isOverview: true });
+    }
+  });
   cy.on("tap", "edge", (evt) => {
     const d = evt.target.data();
     if (d.graph_id && d.record_id) {
@@ -302,15 +625,54 @@ export function renderOverviewSupergraph(overviewData) {
 }
 
 export function renderSubgraph(skeleton) {
+  lastRenderJob = { type: "subgraph", data: skeleton };
+  updateTruncationHud(skeleton);
+
   const layoutKey = skeleton.layout || appState.layout || "force";
   const hlClass = appState.highlightDelta ? " delta-hl" : "";
   const isReplay = typeof skeleton.up_to_delta === "number";
   const inspectMode = isReplay ? "folded" : skeleton.mode;
-  const elements = [];
-  const nodeIds = new Set();
+  const rawNodes = skeleton.nodes || [];
+  const rawEdges = skeleton.edges || [];
+  const nodeIds = new Set(rawNodes.map((n) => n.id));
+  const validEdges = [];
+  let skippedDangling = 0;
 
-  for (const n of skeleton.nodes || []) {
-    nodeIds.add(n.id);
+  for (const e of rawEdges) {
+    if (!nodeIds.has(e.src) || !nodeIds.has(e.dst)) {
+      skippedDangling += 1;
+      continue;
+    }
+    validEdges.push(e);
+  }
+
+  const visibleElements = rawNodes.length + validEdges.length;
+  let fallbackReason = "";
+  if (shouldAttemptWebGL(visibleElements)) {
+    const paintMs = mountWebGL({
+      kind: "subgraph",
+      slug: skeleton.graph_id,
+      mode: inspectMode,
+      layoutKey,
+      nodes: rawNodes,
+      edges: validEdges,
+      highlightNodeIds: null,
+      highlightEdgeIds: null,
+      rawData: skeleton,
+    });
+    if (paintMs !== null) {
+      const danglingNote = skippedDangling ? ` · ⚠ ${skippedDangling} dangling edge(s) skipped` : "";
+      const replayNote = isReplay ? ` · replay Δ${skeleton.up_to_delta}/${skeleton.total_deltas}` : "";
+      setHud(
+        `${skeleton.graph_id} (${skeleton.mode}) [WebGL]${replayNote} · ${rawNodes.length}N · ${validEdges.length}E${danglingNote} · preset:${layoutKey} · paint ${paintMs} ms`
+      );
+      return;
+    }
+    fallbackReason = "WebGL unsupported";
+  }
+
+  const elements = [];
+  for (const n of rawNodes) {
     elements.push({
       group: "nodes",
       classes: `kg-node${hlClass}`,
@@ -329,12 +691,7 @@ export function renderSubgraph(skeleton) {
     });
   }
 
-  let skippedDangling = 0;
-  for (const e of skeleton.edges || []) {
-    if (!nodeIds.has(e.src) || !nodeIds.has(e.dst)) {
-      skippedDangling += 1;
-      continue;
-    }
+  for (const e of validEdges) {
     elements.push({
       group: "edges",
       classes: hlClass.trim(),
@@ -352,12 +709,15 @@ export function renderSubgraph(skeleton) {
     });
   }
 
-  const paintMs = mountCy(elements, { hideEdgesOnViewport: (skeleton.edges || []).length > 300 });
+  const paintMs = mountCy(elements, {
+    hideEdgesOnViewport: validEdges.length > 300,
+    fallbackReason,
+  });
   if (paintMs === null || !cy) return;
   const danglingNote = skippedDangling ? ` · ⚠ ${skippedDangling} dangling edge(s) skipped` : "";
   const replayNote = isReplay ? ` · replay Δ${skeleton.up_to_delta}/${skeleton.total_deltas}` : "";
   setHud(
-    `${skeleton.graph_id} (${skeleton.mode})${replayNote} · ${skeleton.nodes.length}N · ${skeleton.edges.length - skippedDangling}E${danglingNote} · preset:${layoutKey} · paint ${paintMs} ms`
+    `${skeleton.graph_id} (${skeleton.mode})${replayNote} · ${rawNodes.length}N · ${validEdges.length}E${danglingNote} · preset:${layoutKey} · paint ${paintMs} ms`
   );
 
   // 150ms hover-intent lazy hydration prefetch
@@ -374,6 +734,10 @@ export function renderSubgraph(skeleton) {
     const d = evt.target.data();
     callbacks.onInspectRecord(skeleton.graph_id, d.id, "node", { ...d, _forceMode: inspectMode });
   });
+  cy.on("dbltap", "node.kg-node", (evt) => {
+    const d = evt.target.data();
+    callbacks.onExpandEgo(skeleton.graph_id, d.id, { mode: inspectMode, isOverview: false });
+  });
   cy.on("tap", "edge", (evt) => {
     const d = evt.target.data();
     callbacks.onInspectRecord(skeleton.graph_id, d.id, "edge", { ...d, _forceMode: inspectMode });
@@ -382,14 +746,19 @@ export function renderSubgraph(skeleton) {
   applyCanvasFilters();
 }
 
-export async function switchPresetLayout(layoutKey) {
-  if (!cy || !appState.activeSlug) return;
+export async function switchPresetLayout(layoutKey, fetchOpts = {}) {
+  if ((!cy && !webglRenderer) || !appState.activeSlug) return;
   let skel = appState.currentSkeleton;
   const isReplay = skel && typeof skel.up_to_delta === "number";
   // Replay snapshots already include all 3 preset coordinates in `pos`; avoid clobbering replay with live skeleton
   if (!isReplay && (!skel || skel.layout !== layoutKey)) {
     try {
-      skel = await api.skeleton(appState.activeSlug, appState.mode, layoutKey);
+      const reqOpts = { ...fetchOpts };
+      if (!reqOpts.max_nodes && skel?.truncated && skel?.max_nodes) {
+        reqOpts.max_nodes = skel.max_nodes;
+        reqOpts.rank = skel.rank || "degree";
+      }
+      skel = await api.skeleton(appState.activeSlug, appState.mode, layoutKey, reqOpts);
       appState.currentSkeleton = skel;
     } catch {
       return;
@@ -399,6 +768,22 @@ export async function switchPresetLayout(layoutKey) {
   for (const n of skel.nodes || []) {
     posMap.set(n.id, resolveNodePos(n, layoutKey));
   }
+  if (activeRenderer === "webgl" && webglRenderer && webglGraphState) {
+    webglGraphState.layoutKey = layoutKey;
+    for (const n of webglGraphState.nodes || []) {
+      const p = posMap.get(n.id);
+      if (p) {
+        n.x = p.x;
+        n.y = p.y;
+      }
+    }
+    const payload = buildWebGLPayload(webglGraphState);
+    webglGraphState._visibleNodes = payload.nodes;
+    webglRenderer.setData(payload);
+    webglRenderer.fit(36);
+    return;
+  }
+  if (!cy) return;
   cy.batch(() => {
     cy.nodes(".kg-node").forEach((ele) => {
       const p = posMap.get(ele.id());
@@ -500,7 +885,15 @@ export async function runDynamicLayout(name) {
 }
 
 export function applyCanvasFilters() {
-  if (!cy || appState.view !== "graph") return;
+  if (appState.view !== "graph") return;
+  if (activeRenderer === "webgl" && webglRenderer && webglGraphState) {
+    const payload = buildWebGLPayload(webglGraphState);
+    webglGraphState._visibleNodes = payload.nodes;
+    webglRenderer.setData(payload);
+    webglRenderer.render();
+    return;
+  }
+  if (!cy) return;
   const q = (appState.localFilter || "").trim().toLowerCase();
   const hlDelta = Boolean(appState.highlightDelta);
   cy.batch(() => {
@@ -537,9 +930,18 @@ export function applyCanvasFilters() {
 }
 
 export function highlightSubset(nodeIds, edgeIds, cls = "highlighted") {
+  const nSet = new Set(nodeIds || []);
+  const eSet = new Set(edgeIds || []);
+  if (activeRenderer === "webgl" && webglRenderer && webglGraphState) {
+    webglGraphState.highlightNodeIds = nSet;
+    webglGraphState.highlightEdgeIds = eSet;
+    const payload = buildWebGLPayload(webglGraphState);
+    webglGraphState._visibleNodes = payload.nodes;
+    webglRenderer.setData(payload);
+    webglRenderer.render();
+    return;
+  }
   if (!cy) return;
-  const nSet = new Set(nodeIds);
-  const eSet = new Set(edgeIds);
   cy.batch(() => {
     cy.elements().removeClass("highlighted path-hl").addClass("dimmed");
     cy.nodes().forEach((n) => {
@@ -552,10 +954,189 @@ export function highlightSubset(nodeIds, edgeIds, cls = "highlighted") {
 }
 
 export function clearHighlights() {
+  if (activeRenderer === "webgl" && webglRenderer && webglGraphState) {
+    webglGraphState.highlightNodeIds = null;
+    webglGraphState.highlightEdgeIds = null;
+    const payload = buildWebGLPayload(webglGraphState);
+    webglGraphState._visibleNodes = payload.nodes;
+    webglRenderer.setData(payload);
+    webglRenderer.render();
+    return;
+  }
   if (!cy) return;
   cy.batch(() => {
     cy.elements().removeClass("dimmed highlighted path-hl");
   });
+}
+
+/**
+ * Merge newly fetched /ego neighborhood nodes and edges into the active canvas
+ * (both Cytoscape Canvas2D and WebGL) and highlight the expanded neighborhood.
+ */
+export function mergeEgoExpansion(
+  centerId,
+  newNodes = [],
+  newEdges = [],
+  { egoNodeIds = [], egoEdgeIds = [], slug = null, isOverview = false } = {}
+) {
+  const idFor = (rid) => (isOverview && slug && !String(rid).includes("::") ? `${slug}::${rid}` : rid);
+  const resolvedCenterId = idFor(centerId);
+  const hlClass = appState.highlightDelta ? " delta-hl" : "";
+
+  let centerPos = { x: 0, y: 0 };
+  if (cy) {
+    const cEle = cy.getElementById(resolvedCenterId);
+    if (cEle && cEle.length > 0) {
+      centerPos = cEle.position();
+    }
+  } else if (webglGraphState) {
+    const found = (webglGraphState.nodes || []).find((n) => n.id === resolvedCenterId);
+    if (found) centerPos = resolveNodePos(found, webglGraphState.layoutKey || "force");
+  }
+
+  let addedNodes = 0;
+  let addedEdges = 0;
+  const totalNew = Math.max(1, newNodes.length);
+  const radius = Math.max(120, Math.min(260, 90 + totalNew * 6));
+
+  const positionedNodes = newNodes.map((n, idx) => {
+    const nid = idFor(n.id);
+    const angle = (2 * Math.PI * idx) / totalNew;
+    const hasPos = typeof n.x === "number" && typeof n.y === "number";
+    const x = hasPos ? n.x : centerPos.x + Math.cos(angle) * radius;
+    const y = hasPos ? n.y : centerPos.y + Math.sin(angle) * radius;
+    return {
+      ...n,
+      id: nid,
+      record_id: n.record_id || n.id,
+      graph_id: n.graph_id || slug || undefined,
+      type: n.type || (String(n.id || "").includes(":") ? String(n.id).split(":")[0] : "concept"),
+      label: n.label || n.id,
+      status: n.status || "active",
+      delta_state: n.delta_state || "base",
+      degree: Number(n.degree) || 1,
+      x,
+      y,
+    };
+  });
+
+  const normalizedEdges = newEdges.map((e) => ({
+    ...e,
+    id: idFor(e.id),
+    record_id: e.record_id || e.id,
+    graph_id: e.graph_id || slug || undefined,
+    src: idFor(e.src),
+    dst: idFor(e.dst),
+    rel: e.rel || "related_to",
+    dir: e.dir || "directed",
+    polarity: e.polarity || "asserted",
+    status: e.status || "active",
+    delta_state: e.delta_state || "base",
+  }));
+
+  // Keep underlying skeleton/job data in sync so renderer toggles retain expanded nodes
+  const targetData = lastRenderJob?.data;
+  if (targetData && Array.isArray(targetData.nodes) && Array.isArray(targetData.edges)) {
+    const existingN = new Set(targetData.nodes.map((n) => n.id));
+    const existingE = new Set(targetData.edges.map((e) => e.id));
+    for (const n of positionedNodes) {
+      if (!existingN.has(n.id)) {
+        targetData.nodes.push(n);
+        existingN.add(n.id);
+      }
+    }
+    for (const e of normalizedEdges) {
+      if (!existingE.has(e.id) && existingN.has(e.src) && existingN.has(e.dst)) {
+        targetData.edges.push(e);
+        existingE.add(e.id);
+      }
+    }
+  }
+
+  if (activeRenderer === "webgl" && webglRenderer && webglGraphState) {
+    const existingN = new Set((webglGraphState.nodes || []).map((n) => n.id));
+    const existingE = new Set((webglGraphState.edges || []).map((e) => e.id));
+    for (const n of positionedNodes) {
+      if (!existingN.has(n.id)) {
+        webglGraphState.nodes.push(n);
+        existingN.add(n.id);
+        addedNodes += 1;
+      }
+    }
+    for (const e of normalizedEdges) {
+      if (!existingE.has(e.id) && existingN.has(e.src) && existingN.has(e.dst)) {
+        webglGraphState.edges.push(e);
+        existingE.add(e.id);
+        addedEdges += 1;
+      }
+    }
+  } else if (cy) {
+    const toAdd = [];
+    const presentNodes = new Set();
+    cy.nodes().forEach((ele) => presentNodes.add(ele.id()));
+    for (const n of positionedNodes) {
+      if (presentNodes.has(n.id)) continue;
+      presentNodes.add(n.id);
+      addedNodes += 1;
+      toAdd.push({
+        group: "nodes",
+        classes: `kg-node${hlClass}`,
+        data: {
+          id: n.id,
+          graph_id: n.graph_id,
+          record_id: n.record_id,
+          type: n.type,
+          label: n.label,
+          status: n.status,
+          audit_status: n.audit_status || "",
+          conflict_flag: n.conflict_flag ? 1 : 0,
+          delta_state: n.delta_state,
+          degree: n.degree,
+          xref_count: n.xref_count || 0,
+        },
+        position: { x: n.x, y: n.y },
+      });
+    }
+    for (const e of normalizedEdges) {
+      if (cy.getElementById(e.id).length > 0) continue;
+      if (!presentNodes.has(e.src) || !presentNodes.has(e.dst)) continue;
+      addedEdges += 1;
+      toAdd.push({
+        group: "edges",
+        classes: hlClass.trim(),
+        data: {
+          id: e.id,
+          source: e.src,
+          target: e.dst,
+          graph_id: e.graph_id,
+          record_id: e.record_id,
+          rel: e.rel,
+          dir: e.dir,
+          polarity: e.polarity,
+          status: e.status,
+          conflict_flag: e.conflict_flag ? 1 : 0,
+          delta_state: e.delta_state,
+        },
+      });
+    }
+    if (toAdd.length > 0) {
+      cy.batch(() => {
+        cy.add(toAdd);
+      });
+      applyCanvasFilters();
+    }
+  }
+
+  const hlNodes = egoNodeIds.map(idFor);
+  const hlEdges = egoEdgeIds.map(idFor);
+  highlightSubset(hlNodes, hlEdges, "highlighted");
+
+  if (targetData) {
+    updateTruncationHud(targetData);
+  }
+  const deltaSummary = addedNodes || addedEdges ? ` (+${addedNodes}N, +${addedEdges}E merged)` : "";
+  setHud(`Expanded /ego for ${centerId} · ${hlNodes.length}N · ${hlEdges.length}E${deltaSummary}`);
+  return { addedNodes, addedEdges };
 }
 
 export function focusElement(recordId, slug = null) {

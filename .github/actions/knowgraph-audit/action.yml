@@ -58,9 +58,9 @@ runs:
             echo "::error::Rust/cargo toolchain not found. Install Rust or provide binary-path."
             exit 1
           fi
-          manifest_dir="${{ github.action_path }}/../../../rust/knowgraph-rs"
-          cargo build --release --no-default-features --manifest-path "${manifest_dir}/Cargo.toml"
-          echo "bin=${manifest_dir}/target/release/knowgraph-rs" >> "$GITHUB_OUTPUT"
+          workspace_dir="${{ github.action_path }}/../../../rust"
+          cargo build -p knowgraph-rs --release --no-default-features --manifest-path "${workspace_dir}/Cargo.toml"
+          echo "bin=${workspace_dir}/target/release/knowgraph-rs" >> "$GITHUB_OUTPUT"
         fi
 
     - name: Run knowgraph-rs audit

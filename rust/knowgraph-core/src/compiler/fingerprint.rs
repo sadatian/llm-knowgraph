@@ -3,8 +3,7 @@
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 
-use crate::models::delta_filename_re;
-use crate::storage::FileStat;
+use crate::models::{delta_filename_re, FileStat};
 use crate::COMPILER_VERSION;
 
 fn hash_lines(lines: &[String]) -> String {

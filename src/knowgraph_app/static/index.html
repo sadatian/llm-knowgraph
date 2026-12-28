@@ -36,6 +36,9 @@
         <span>Search all graphs...</span>
         <kbd>Ctrl+K</kbd>
       </button>
+      <button type="button" class="btn btn-sm" id="btn-open-local-folder" title="Open a local knowledge-graphs/ directory directly in your browser (read-only, zero server or OAuth required)">
+        Open Local Folder
+      </button>
       <button type="button" class="btn btn-sm gdrive-btn" id="gdrive-btn" title="Sign in to Google Drive &amp; pick a knowledge-graphs directory">
         Google Drive
       </button>
@@ -92,6 +95,16 @@
         </div>
       </div>
 
+      <div class="panel-section" id="renderer-controls">
+        <div class="section-title">Canvas Renderer</div>
+        <div class="segmented" id="renderer-toggle" role="group" aria-label="Canvas renderer mode">
+          <button type="button" class="seg-btn active" data-renderer="auto" title="Auto-switch to WebGL when visible elements &ge; 2,000">Auto</button>
+          <button type="button" class="seg-btn" data-renderer="canvas2d" title="Force Cytoscape Canvas2D renderer">Canvas2D</button>
+          <button type="button" class="seg-btn" data-renderer="webgl" title="Force GPU-accelerated WebGL renderer">WebGL</button>
+        </div>
+        <div id="renderer-status" class="muted-note">Active: Canvas2D (Auto)</div>
+      </div>
+
       <div class="panel-section" id="filter-controls">
         <div class="section-title">Filters</div>
         <input type="text" id="local-filter-input" class="text-input" placeholder="Filter visible labels/IDs..." />
@@ -119,6 +132,11 @@
     <section class="viewport">
       <div id="canvas-stage" class="canvas-stage">
         <div id="cy" class="cy-container"></div>
+        <div id="canvas-truncation-hud" class="canvas-truncation-hud hidden" role="status" aria-live="polite" style="position:absolute; top:12px; left:12px; z-index:10; display:flex; align-items:center; gap:8px; background:rgba(17,24,39,0.92); border:1px solid rgba(251,191,36,0.45); color:var(--warn); border-radius:8px; padding:6px 10px; font-family:var(--mono); font-size:11px; backdrop-filter:blur(6px);">
+          <span id="canvas-truncation-text"></span>
+          <button type="button" class="btn btn-xs" id="btn-truncation-rank" title="Switch hub ranking between degree and PageRank">Rank: degree</button>
+          <button type="button" class="btn btn-xs" id="btn-truncation-full" title="Load all nodes without top-K truncation">Load Full</button>
+        </div>
         <div class="canvas-hud" id="canvas-hud"></div>
       </div>
 

@@ -513,13 +513,15 @@ uv run ruff check src tests
 | Variable | Purpose |
 | :--- | :--- |
 | `KNOWGRAPH_ROOT` | Knowledge-graph folder (default for local backend) |
-| `KNOWGRAPH_BACKEND` | `local` or `gdrive` |
+| `KNOWGRAPH_BACKEND` | `local`, `gdrive`, or `github` |
 | `PORT` / `KNOWGRAPH_PORT`, `KNOWGRAPH_HOST` | Bind port/host (host defaults to `0.0.0.0` when `PORT` is set) |
 | `KNOWGRAPH_ENV=production` | Implies headless + hidden filesystem paths |
 | `KNOWGRAPH_LAZY_BUILD`, `KNOWGRAPH_PRECOMPRESS_GZIP`, `KNOWGRAPH_HIDE_PATHS` | Build/serving behaviour |
+| `KNOWGRAPH_COLD_STORE_THRESHOLD` | Record count above which `knowgraph-rs` offloads cold JSON payloads to `ColdRecordStore` while keeping `CsrTopology` in RAM (default: `50000`) |
 | `KNOWGRAPH_RELOAD_TOKEN` | Bearer / `X-Knowgraph-Reload-Token` secret for `POST /api/v1/reload` |
 | `KNOWGRAPH_GDRIVE_FOLDER_ID`, `KNOWGRAPH_GDRIVE_TOKEN_JSON` / `_SERVICE_ACCOUNT` | Drive access (headless) |
 | `KNOWGRAPH_GDRIVE_CLIENT_ID`, `_CLIENT_SECRET`, `_REDIRECT_URI`, `KNOWGRAPH_SESSION_SECRET`, `KNOWGRAPH_COOKIE_SECURE` | Browser OAuth (redirect URI must be `<public-url>/api/v1/auth/gdrive/callback`) |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Optional encrypted-at-rest multi-replica session store (unlocks `maxScale > 1`) |
 
 Health probes for both runtimes: `/healthz` (liveness) and `/readyz` (readiness). See [`.env.example`](.env.example) for the full list.
 
@@ -534,18 +536,20 @@ uv run knowgraph serve --root tests/fixtures/sample_kg --watch     # http://127.
 uv run pytest -m "not benchmark" -v
 uv run ruff check src tests
 
-# Rust (from repo root)
-cd rust/knowgraph-rs
-cargo build --release          # includes the `watch` feature
-KNOWGRAPH_ROOT=../../tests/fixtures/sample_kg \
-KNOWGRAPH_STATIC_DIR=../../src/knowgraph_app/static \
+# Rust workspace (from repo root)
+cd rust
+cargo build -p knowgraph-rs --release          # includes the `watch` feature (add `--features sqlite-cold-store` for 50k+ WAL/FTS5 cold store)
+KNOWGRAPH_ROOT=../tests/fixtures/sample_kg \
+KNOWGRAPH_STATIC_DIR=../src/knowgraph_app/static \
   ./target/release/knowgraph-rs serve --port 8420 --watch
-cargo test && cargo clippy --all-targets -- -D warnings
-cd ../.. && uv run pytest tests/test_rust_parity.py              # Python vs Rust parity (needs built binary)
+cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
+cd .. && KNOWGRAPH_REQUIRE_RUST_PARITY=1 uv run pytest tests/test_rust_parity.py
 
 # Containerized dev (read-only mount of a local folder)
 KNOWGRAPH_ROOT=./tests/fixtures/sample_kg docker compose up --build
 ```
+
+> **Browser-Only Read-Only Local Mode:** In Chromium-based browsers, click **Open Local Folder** in the top bar to open a local `knowledge-graphs/` directory directly via the File System Access API (`mode: "read"`) with zero server or OAuth setup.
 
 For Google Drive locally, run `uv run python scripts/gdrive-auth-setup.py` once (see [Google Drive Setup](#google-drive-setup---backend-gdrive)).
 
@@ -568,14 +572,15 @@ docker run -p 8080:8080 -e PORT=8080 -e KNOWGRAPH_ENV=production \
 
 ### 3. Rust deployment (`knowgraph-rs`) *(Canonical)*
 
-The Rust runtime keeps the compiled graph in memory (no disk cache), so it ignores `KNOWGRAPH_CACHE_DIR`, `KNOWGRAPH_LAYOUT_ENGINE` and `KNOWGRAPH_PARALLEL_WORKERS`. It needs the static UI directory via `KNOWGRAPH_STATIC_DIR` (fallbacks: `/app/static`, `src/knowgraph_app/static`).
+The Rust Cargo workspace (`rust/Cargo.toml`) splits pure-Rust, WASM-ready domain logic into `knowgraph-core` (`models`, `compiler/*`, `delta_studio`) and keeps the Axum HTTP/MCP/CLI runtime in `knowgraph-rs`. By default, `knowgraph-rs` keeps the compiled graph in memory (and supports optional embedded SQLite WAL+mmap+FTS5 cold payload offloading via `--features sqlite-cold-store` above `KNOWGRAPH_COLD_STORE_THRESHOLD`). It needs the static UI directory via `KNOWGRAPH_STATIC_DIR` (fallbacks: `/app/static`, `src/knowgraph_app/static`).
 
 **Bare binary:**
 
 ```bash
-cd rust/knowgraph-rs
-cargo build --release --no-default-features    # pico cloud binary (no file watcher; `--watch` unavailable)
-# cargo build --release                        # with --watch support
+cd rust
+cargo build -p knowgraph-rs --release --no-default-features    # pico cloud binary (6.3 MB, zero SQLite/watch deps)
+# cargo build -p knowgraph-rs --release                        # with --watch support
+# cargo build -p knowgraph-rs --release --features sqlite-cold-store  # with embedded WAL+mmap+FTS5 cold store
 KNOWGRAPH_ROOT=/data/kg KNOWGRAPH_STATIC_DIR=/srv/static ./target/release/knowgraph-rs serve --host 0.0.0.0 --port 8080
 ./target/release/knowgraph-rs build --root /data/kg [--force]                  # compile + print telemetry
 ./target/release/knowgraph-rs audit --root /data/kg [--slug <slug>] [--strict] # hygiene audit
@@ -592,11 +597,11 @@ docker run -p 8080:8080 -e KNOWGRAPH_BACKEND=local \
 
 **Render (default `render.yaml`):** builds `Dockerfile.render` as a free-tier web service with `KNOWGRAPH_BACKEND=gdrive`, `LAZY_BUILD`, `PRECOMPRESS_GZIP`, `HIDE_PATHS`. In the Render dashboard set the secrets `KNOWGRAPH_GDRIVE_FOLDER_ID` and `KNOWGRAPH_GDRIVE_TOKEN_JSON` (`KNOWGRAPH_RELOAD_TOKEN` is auto-generated). For browser OAuth instead, also set the client id/secret/redirect URI and `KNOWGRAPH_SESSION_SECRET`.
 
-Measured on the sample graph (release, `--no-default-features`): 6.4 MB binary, ~9 MB RSS, ~7 ms AOT compile, ~0.5 ms median skeleton response over loopback. (Container image size has not been measured.)
+Measured on the sample graph (release, `--no-default-features`): 6.3 MB binary, ~9 MB RSS, ~7 ms AOT compile, ~0.5 ms median skeleton response over loopback. (Container image size has not been measured.)
 
 | | Python | Rust |
 | :--- | :--- | :--- |
-| Store | SQLite cache on disk | In-memory |
+| Store | SQLite cache on disk | In-memory (optional `--features sqlite-cold-store` WAL+FTS5) |
 | `--watch` | yes | only with default `watch` feature |
 | Image base | `python:3.12-slim` | `distroless/cc-debian12` |
 | Default port | 8420 (local) / `$PORT` | 8420 (local) / `$PORT` (8080 in image) |

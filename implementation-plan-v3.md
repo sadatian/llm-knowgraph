@@ -1,6 +1,6 @@
 # `llm-knowgraph` — Implementation Plan v3.0 (Hardening, Efficiency & Single-Runtime Consolidation)
 
-- **Status:** `IN_PROGRESS` — **Phases 5, 6, 7, 8 & 9 `[COMPLETED]`** (2026-12-27); **Phase 10** next (`READY_FOR_HANDOFF`)
+- **Status:** `COMPLETED` — **Phases 5, 6, 7, 8, 9, 10 & 11 `[COMPLETED]`** (2026-12-27)
 - **Supersedes / Continues:** [`implementation-plan-v2.md`](./implementation-plan-v2.md)
 - **Source Inputs:** Synthesized from 3 independent red-team audits (Completeness & Alignment, Redundancy/Compute/Performance, Mile-High Strategic Architecture) + Architectural Decisions `D1–D3`.
 
@@ -712,3 +712,36 @@ Any fresh agent session executing this plan MUST follow this protocol:
 - **Targets:** `rust/knowgraph-core/` (`wasm32-unknown-unknown` core crate), `src/knowgraph_app/static/js/local_fs_adapter.js`
 - **Specification:** Split `knowgraph-core` (pure Rust `models`, `fold`, `layout`, `audit`, `projection`, `delta_studio`) from the Axum server crate, enabling a browser-only WASM build that opens local `knowledge-graphs/` folders via the File System Access API with zero cloud hosting or OAuth setup.
 - **Completion Note:** Created standalone pure-Rust `rust/knowgraph-core/` crate (`rlib` + `cdylib`, zero Axum/Tokio/Reqwest deps, 3 unit tests passing, clippy clean) and strict-CSP browser File System Access API adapter `src/knowgraph_app/static/js/local_fs_adapter.js` (`mode: "read"`).
+
+---
+
+# Phase 11 — Deep Integration, 50k+ Scale Activation & Full WASM Workspace Split (`P3`) — `[COMPLETED]`
+
+**Goal:** Activate the Phase 10 foundations end-to-end: auto-scaling large-graph UI with WebGL handoff, optional embedded `rusqlite` WAL+mmap+FTS5 cold payload store, full Cargo workspace split (`knowgraph-core` + `knowgraph-rs`) with browser-only Local Mode, and mock-HTTP E2E + frontend regression coverage.
+
+> **Phase 11 Verification Summary (2026-12-27):**
+> - **Rust (`knowgraph-core`):** `cargo test` → **7 passed, 0 failed**; `cargo clippy --all-targets -- -D warnings` → **0 warnings**.
+> - **Rust (`knowgraph-rs`):**
+>   - `cargo test` & `cargo test --no-default-features` → **69 passed, 0 failed** (`35` unit + `4` `audit_ci` + `2` `integration_test` + `3` `mcp` + `1` `metrics` + `3` `phase10_e2e_test` + `3` `phase7_store_perf_test` + `18` `security_isolation_test`).
+>   - `cargo test --features sqlite-cold-store` → **72 passed, 0 failed** (`38` unit + `34` integration).
+>   - `cargo clippy --no-default-features --all-targets -- -D warnings` & `--features sqlite-cold-store` → **0 warnings**.
+>   - `cargo build --release --no-default-features` → **6.3 MB** release binary (`rust/target/release/knowgraph-rs`).
+> - **Python + Parity:** `KNOWGRAPH_REQUIRE_RUST_PARITY=1 uv run --extra dev --extra gdrive python -m pytest -v` → **102 passed, 1 warning** (includes `tests/test_phase10_frontend.py` and strict Rust parity against the workspace release binary).
+> - **Lint / JS / YAML:** `uv run --extra dev ruff check src tests` clean; `node --check src/knowgraph_app/static/js/*.js` clean; `0` executable `innerHTML` references; `ruby -ryaml` clean on `deploy/cloud-run.yaml`.
+
+### Task 11.1 — Frontend Large-Graph Auto-Scaling (`10.1.1` + `10.1.3` UX) — `[COMPLETED]`
+- **Targets:** `src/knowgraph_app/static/js/{api,canvas,main}.js`, `src/knowgraph_app/static/index.html`
+- **Completion Note:** Forwarded `max_nodes` and `rank` (`degree|pagerank`) query params in `api.js`; auto-requested `?max_nodes=500&rank=degree` when node count `> 2,000` with `#canvas-truncation-hud` badge (rank toggle + full-graph override) and double-click `/ego` neighborhood expansion; wired automatic `WebGLGraphRenderer` handoff (`shouldUseWebGL(visibleElements, 2000)`) with manual `Auto`/`Canvas2D`/`WebGL` sidebar toggle (`#renderer-toggle`) and graceful Canvas2D fallback.
+
+### Task 11.2 — Optional Embedded `rusqlite` Cold Record Store (`10.1.2`) — `[COMPLETED]`
+- **Targets:** `rust/knowgraph-rs/Cargo.toml`, `rust/knowgraph-rs/src/store/{cold_store,compiled,mod}.rs`, `rust/knowgraph-rs/src/config.rs`
+- **Completion Note:** Added opt-in `sqlite-cold-store` Cargo feature (`rusqlite` 0.32 bundled, WAL mode, 256 MiB `mmap_size`, FTS5 `records_fts`) implementing `ColdRecordStore` alongside zero-dep `InMemoryColdStore`; wired `KNOWGRAPH_COLD_STORE_THRESHOLD` (default `50_000`) into `CompiledStore` to offload cold JSON payloads while keeping `CsrTopology` in RAM; `--no-default-features` remains zero-SQLite.
+
+### Task 11.3 — Full `knowgraph-core` Workspace Split & WASM Local Mode (`10.3.3`) — `[COMPLETED]`
+- **Targets:** `rust/Cargo.toml`, `rust/knowgraph-core/**`, `rust/knowgraph-rs/**`, `src/knowgraph_app/static/js/{local_fs_adapter,api,main}.js`, `src/knowgraph_app/static/index.html`, `Dockerfile.render`, `.github/workflows/ci.yml`, `.github/actions/knowgraph-audit/action.yml`, `tests/test_rust_parity.py`
+- **Completion Note:** Converted `rust/` into a Cargo workspace (`knowgraph-core` + `knowgraph-rs`), moved pure domain logic (`models`, `compiler/*`, `delta_studio`, `wasm32`-safe `chrono` gating) into `knowgraph-core` with re-exports in `knowgraph-rs`, aligned Docker/CI/parity binary paths to `rust/target/`, and wired read-only browser Local Mode (`#btn-open-local-folder` → `local_fs_adapter.js` with `mode: "read"`).
+
+### Task 11.4 — End-to-End Integration & Mock-HTTP Test Suite — `[COMPLETED]`
+- **Targets:** `rust/knowgraph-rs/tests/phase10_e2e_test.rs`, `tests/test_phase10_frontend.py`
+- **Completion Note:** Added Rust E2E tests covering top-K `/overview` & `/skeleton` truncation + `ETag`/`304` + `422` validation, `GitHubStorageBackend` mock-HTTP commit-SHA caching & multiline base64 blob decoding, and `UpstashRedisSessionStore` mock-HTTP encrypted-at-rest `SET`/`GET`/`DEL`, HMAC tamper rejection, and cross-replica `SessionManager` handoff; added Python static regression tests asserting `0` executable `innerHTML`, native `<dialog id="search-modal">`, ARIA tablist, `.delta-preview-*` Cytoscape styles, zero external CDN scripts, and Phase 11 UI hooks.
+

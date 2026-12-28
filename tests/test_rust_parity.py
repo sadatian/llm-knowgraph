@@ -19,6 +19,8 @@ from knowgraph_app.config import AppConfig
 def _find_rust_binary() -> Path | None:
     repo_root = Path(__file__).resolve().parent.parent
     for candidate in (
+        repo_root / "rust" / "target" / "release" / "knowgraph-rs",
+        repo_root / "rust" / "target" / "debug" / "knowgraph-rs",
         repo_root / "rust" / "knowgraph-rs" / "target" / "release" / "knowgraph-rs",
         repo_root / "rust" / "knowgraph-rs" / "target" / "debug" / "knowgraph-rs",
     ):

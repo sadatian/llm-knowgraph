@@ -25,8 +25,10 @@ use crate::compiler::projection::{
     build_meta_graph, build_overview_supergraph, build_slim_projection_bundle,
     compile_schema_artifact, compute_layout_coords, hydrate_skeleton_layout,
 };
+use crate::config::cold_store_threshold_from_env;
 use crate::models::archive_filename_re;
 use crate::storage::{FileStat, StorageBackend, StorageError};
+use crate::store::cold_store::{create_default_cold_store, ColdRecordStore, CsrTopology};
 use crate::store::precompressed::PrecompressedBytes;
 use crate::store::search::{SearchIndex, SearchQuery};
 use crate::COMPILER_VERSION;
@@ -121,12 +123,38 @@ pub struct ModeData {
     pub force_coords: HashMap<String, [f64; 2]>,
     pub node_ids: Vec<String>,
     pub skeleton_edges: Vec<(String, String, String)>, // (id, src, dst)
+    pub csr_topology: CsrTopology,
+    pub cold_store: Option<Arc<dyn ColdRecordStore>>,
     lazy_layouts: LazyLayoutCache,
     pub audit_summary: Value,
     pub audit_findings: Vec<Value>,
 }
 
 impl ModeData {
+    /// Returns `true` if cold record JSON payloads were offloaded to a [`ColdRecordStore`].
+    pub fn is_cold_offloaded(&self) -> bool {
+        self.cold_store.is_some()
+    }
+
+    /// Resolves the full JSON object for `rec`, transparently reading from the
+    /// [`ColdRecordStore`] when offloaded.
+    pub fn resolve_record_map(&self, rec: &StoredRecord) -> Map<String, Value> {
+        if let Some(ref cold) = self.cold_store {
+            if let Some(payload) = cold.get_payload(&rec.record_id) {
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&payload) {
+                    return map;
+                }
+            }
+        }
+        (*rec.record).clone()
+    }
+
+    /// Searches the offloaded [`ColdRecordStore`] (e.g. SQLite FTS5 when enabled),
+    /// returning `None` if this slug was not offloaded.
+    pub fn search_cold_store(&self, query: &str, limit: usize) -> Option<Vec<String>> {
+        self.cold_store.as_ref().map(|cold| cold.search(query, limit))
+    }
+
     /// Return precompressed skeleton bytes for the requested layout (`force`, `hierarchical`, `concentric`).
     /// `"force"` is computed AOT; `"hierarchical"` and `"concentric"` are computed and memoized lazily on first request.
     pub fn get_skeleton(&self, layout: &str, precompress: bool) -> Option<PrecompressedBytes> {
@@ -283,6 +311,7 @@ impl CompiledStore {
             &sdata.folded
         };
         let rec = mdata.records.get(record_id)?;
+        let record_map = mdata.resolve_record_map(rec);
         let mut out = json!({
             "graph_id": slug,
             "mode": safe_mode,
@@ -291,7 +320,7 @@ impl CompiledStore {
             "delta_state": rec.delta_state,
             "origin_file": rec.origin_file,
             "origin_line": rec.origin_line,
-            "record": *rec.record,
+            "record": record_map,
             "lineage": rec.lineage,
         });
         if rec.record_type == "node" {
@@ -425,7 +454,14 @@ impl CompiledStore {
                     } else {
                         let in_id = r.record_id.to_lowercase().contains(ql);
                         let in_label = !in_id && r.label.to_lowercase().contains(ql);
-                        let in_json = !in_id && !in_label && map_contains_lower(&r.record, ql);
+                        let in_json = !in_id && !in_label && {
+                            if mdata.cold_store.is_some() {
+                                let resolved = mdata.resolve_record_map(r);
+                                map_contains_lower(&resolved, ql)
+                            } else {
+                                map_contains_lower(&r.record, ql)
+                            }
+                        };
                         if !in_id && !in_label && !in_json {
                             return false;
                         }
@@ -477,9 +513,10 @@ impl CompiledStore {
                     "origin_line": r.origin_line,
                 });
                 if include_record {
+                    let record_map = mdata.resolve_record_map(r);
                     item.as_object_mut()
                         .unwrap()
-                        .insert("record".to_string(), json!(*r.record));
+                        .insert("record".to_string(), Value::Object(record_map));
                 }
                 item
             })
@@ -567,18 +604,32 @@ impl CompiledStore {
 pub struct StoreHandle {
     storage: Arc<dyn StorageBackend>,
     precompress: bool,
+    cold_store_threshold: usize,
     current: ArcSwapOption<CompiledStore>,
     build_lock: Mutex<()>,
 }
 
 impl StoreHandle {
     pub fn new(storage: Arc<dyn StorageBackend>, precompress: bool) -> Self {
+        Self::with_cold_store_threshold(storage, precompress, cold_store_threshold_from_env())
+    }
+
+    pub fn with_cold_store_threshold(
+        storage: Arc<dyn StorageBackend>,
+        precompress: bool,
+        cold_store_threshold: usize,
+    ) -> Self {
         Self {
             storage,
             precompress,
+            cold_store_threshold,
             current: ArcSwapOption::empty(),
             build_lock: Mutex::new(()),
         }
+    }
+
+    pub fn cold_store_threshold(&self) -> usize {
+        self.cold_store_threshold
     }
 
     pub fn load(&self) -> Option<Arc<CompiledStore>> {
@@ -687,6 +738,7 @@ impl StoreHandle {
         };
 
         let precompress = self.precompress;
+        let cold_store_threshold = self.cold_store_threshold;
         let full_rebuild = cdiff.full_rebuild;
         let repo_meta_dirty = cdiff.repo_meta_dirty;
         let slugs_changed = !cdiff.dirty_slugs.is_empty() || !cdiff.deleted_slugs.is_empty();
@@ -788,6 +840,7 @@ impl StoreHandle {
                             can_sum,
                             can_find,
                             precompress,
+                            cold_store_threshold,
                         ));
                         (
                             Arc::clone(&shared_mode),
@@ -842,20 +895,28 @@ impl StoreHandle {
                             can_sum,
                             can_find,
                             precompress,
+                            cold_store_threshold,
                         ));
                         let fold_force_val = fold_bundle.base_skeleton;
                         let fold_force_coords =
                             fold_bundle.coords.get("force").cloned().unwrap_or_default();
-                        // Share Arc<Map<String, Value>> with canonical for unchanged ("base") records.
+                        // Share Arc<Map<String, Value>> with canonical for unchanged ("base") records
+                        // unless canonical payloads were offloaded to a ColdRecordStore.
+                        let shared_can_records = if canonical_mode.is_cold_offloaded() {
+                            None
+                        } else {
+                            Some(&canonical_mode.records)
+                        };
                         let folded_mode = Arc::new(build_mode_data(
                             &folded_state,
-                            Some(&canonical_mode.records),
+                            shared_can_records,
                             &fold_force_val,
                             fold_force_coords,
                             fold_bundle.node_ids,
                             fold_sum,
                             fold_find,
                             precompress,
+                            cold_store_threshold,
                         ));
                         (
                             canonical_mode,
@@ -1078,7 +1139,7 @@ fn graph_state_from_mode_data(slug: &str, mdata: &ModeData) -> GraphState {
         let mat = MaterializedRecord {
             record_type: rec.record_type.clone(),
             record_id: rec.record_id.clone(),
-            data: (*rec.record).clone(),
+            data: mdata.resolve_record_map(rec),
             origin_file: rec.origin_file.clone(),
             origin_line: rec.origin_line,
             delta_state: rec.delta_state.clone(),
@@ -1155,6 +1216,7 @@ fn build_mode_data(
     audit_summary: Value,
     audit_findings: Vec<Value>,
     precompress: bool,
+    cold_store_threshold: usize,
 ) -> ModeData {
     let mut records = HashMap::with_capacity(
         1 + state.nodes.len() + state.edges.len() + state.conflicts.len(),
@@ -1271,6 +1333,50 @@ fn build_mode_data(
         );
     }
 
+    // Build compact u32-interned CSR topology in RAM for fast graph traversals.
+    let node_idx_by_id: HashMap<&str, u32> = node_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i as u32))
+        .collect();
+    let csr_edges: Vec<(u32, u32)> = skeleton_edges
+        .iter()
+        .filter_map(|(_, src, dst)| {
+            let s = *node_idx_by_id.get(src.as_str())?;
+            let d = *node_idx_by_id.get(dst.as_str())?;
+            Some((s, d))
+        })
+        .collect();
+    let csr_topology = CsrTopology::from_edges(node_ids.clone(), &csr_edges);
+
+    // Offload cold record JSON payloads when record count exceeds cold_store_threshold.
+    let cold_store: Option<Arc<dyn ColdRecordStore>> = if records.len() > cold_store_threshold {
+        let store = create_default_cold_store(&state.slug);
+        let serialized: Vec<(String, String)> = records
+            .iter()
+            .filter_map(|(id, rec)| {
+                serde_json::to_string(&*rec.record)
+                    .ok()
+                    .map(|payload| (id.clone(), payload))
+            })
+            .collect();
+        let batch_refs: Vec<(&str, &str)> = serialized
+            .iter()
+            .map(|(id, payload)| (id.as_str(), payload.as_str()))
+            .collect();
+        if store.put_batch(&batch_refs).is_ok() {
+            let empty_map = Arc::new(Map::new());
+            for rec in records.values_mut() {
+                rec.record = Arc::clone(&empty_map);
+            }
+            Some(store)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     ModeData {
         records,
         incident_edges,
@@ -1278,6 +1384,8 @@ fn build_mode_data(
         force_coords,
         node_ids,
         skeleton_edges,
+        csr_topology,
+        cold_store,
         lazy_layouts: RwLock::new(HashMap::new()),
         audit_summary,
         audit_findings,
@@ -1391,3 +1499,154 @@ async fn compute_local_archive_diffs(
 pub fn compiler_version() -> &'static str {
     COMPILER_VERSION
 }
+
+#[cfg(test)]
+mod cold_store_threshold_tests {
+    use super::*;
+    use crate::storage::local_fs::LocalFSBackend;
+
+    fn write_sample_repo(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir.join("graphs")).unwrap();
+        let graph_jsonl = concat!(
+            r#"{"record_type":"_meta","graph_id":"demo","title":"Demo Graph","domain":"testing","summary":"Cold store test graph","updated_at":"2026-01-01T00:00:00Z","tags":["test"]}"#,
+            "\n",
+            r#"{"record_type":"node","id":"node:a","type":"concept","label":"Alpha Node","summary":"Quantum resonance payload","status":"active","confidence":0.95}"#,
+            "\n",
+            r#"{"record_type":"node","id":"node:b","type":"concept","label":"Beta Node","summary":"Sparse matrix payload","status":"active","confidence":0.85}"#,
+            "\n",
+            r#"{"record_type":"edge","id":"edge:ab","src":"node:a","dst":"node:b","rel":"influences","status":"active","polarity":"asserted","confidence":0.9}"#,
+            "\n"
+        );
+        std::fs::write(dir.join("graphs/demo.jsonl"), graph_jsonl).unwrap();
+    }
+
+    #[tokio::test]
+    async fn threshold_offloading_preserves_csr_topology_and_transparent_lookups() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_sample_repo(tmp.path());
+
+        let storage: Arc<dyn StorageBackend> = Arc::new(LocalFSBackend::new(tmp.path()).unwrap());
+
+        // 1. Below threshold (default 50_000): payloads remain in RAM, cold_store is None.
+        let handle_hot = StoreHandle::with_cold_store_threshold(Arc::clone(&storage), false, 50_000);
+        handle_hot.build(true).await.unwrap();
+        let store_hot = handle_hot.load().unwrap();
+        let slug_hot = &store_hot.slugs["demo"];
+        assert!(!slug_hot.folded.is_cold_offloaded());
+        assert!(slug_hot.folded.cold_store.is_none());
+        assert_eq!(slug_hot.folded.csr_topology.node_ids.len(), 2);
+
+        // 2. Above threshold (threshold = 2, graph has 4 records): payloads offloaded to cold store.
+        let handle_cold = StoreHandle::with_cold_store_threshold(Arc::clone(&storage), false, 2);
+        handle_cold.build(true).await.unwrap();
+        let store_cold = handle_cold.load().unwrap();
+        let slug_cold = &store_cold.slugs["demo"];
+
+        assert!(slug_cold.folded.is_cold_offloaded());
+        let cold = slug_cold
+            .folded
+            .cold_store
+            .as_ref()
+            .expect("cold_store must be populated above threshold");
+        assert_eq!(cold.len(), 4);
+
+        #[cfg(feature = "sqlite-cold-store")]
+        assert_eq!(cold.backend_name(), "sqlite");
+        #[cfg(not(feature = "sqlite-cold-store"))]
+        assert_eq!(cold.backend_name(), "in-memory");
+
+        // In-RAM StoredRecord.record maps are emptied after offload, while CsrTopology stays in RAM.
+        assert!(slug_cold.folded.records["node:a"].record.is_empty());
+        assert_eq!(slug_cold.folded.csr_topology.node_ids.len(), 2);
+        let idx_a = slug_cold
+            .folded
+            .csr_topology
+            .node_ids
+            .iter()
+            .position(|id| id == "node:a")
+            .unwrap() as u32;
+        assert_eq!(slug_cold.folded.csr_topology.degree(idx_a), 1);
+
+        // Transparent get_record reads full payload from cold store identically to hot store.
+        let rec_hot = store_hot.get_record("demo", "node:a", "folded").unwrap();
+        let rec_cold = store_cold.get_record("demo", "node:a", "folded").unwrap();
+        assert_eq!(rec_cold, rec_hot);
+        assert_eq!(
+            rec_cold["record"]["summary"].as_str(),
+            Some("Quantum resonance payload")
+        );
+
+        // Transparent list_records with include_record=true and text query.
+        let list_cold = store_cold.list_records(
+            "demo",
+            &ListRecordsParams {
+                mode: "canonical",
+                q: Some("resonance"),
+                include_record: true,
+                ..ListRecordsParams::default()
+            },
+        );
+        assert_eq!(list_cold["total"].as_u64(), Some(1));
+        assert_eq!(
+            list_cold["items"][0]["record"]["summary"].as_str(),
+            Some("Quantum resonance payload")
+        );
+
+        // Direct cold store search finds matching record IDs.
+        let cold_hits = slug_cold
+            .folded
+            .search_cold_store("Quantum resonance", 10)
+            .unwrap();
+        assert_eq!(cold_hits, vec!["node:a".to_string()]);
+
+        // Hard invariant: knowledge-graphs directory remains 100% read-only (no extra files written).
+        let entries: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["graphs".to_string()]);
+    }
+
+    #[cfg(feature = "sqlite-cold-store")]
+    #[tokio::test]
+    async fn sqlite_cold_store_threshold_offloading_supports_fts5_and_deltas() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_sample_repo(tmp.path());
+        std::fs::create_dir_all(tmp.path().join("deltas")).unwrap();
+        let delta_jsonl = concat!(
+            r#"{"record_type":"_delta_meta","id":"_delta_meta","target_graph":"demo","author":"tester","ts":"2026-01-02T00:00:00Z"}"#,
+            "\n",
+            r#"{"record_type":"delta","op":"add_node","target_id":"node:c","data":{"record_type":"node","id":"node:c","type":"concept","label":"Gamma Node","summary":"Delta added hyperspace payload","status":"active"}}"#,
+            "\n"
+        );
+        std::fs::write(tmp.path().join("deltas/demo__20260102T000000Z__tester.jsonl"), delta_jsonl).unwrap();
+
+        let storage: Arc<dyn StorageBackend> = Arc::new(LocalFSBackend::new(tmp.path()).unwrap());
+        let handle = StoreHandle::with_cold_store_threshold(storage, false, 2);
+        handle.build(true).await.unwrap();
+        let store = handle.load().unwrap();
+        let slug = &store.slugs["demo"];
+
+        assert_eq!(
+            slug.canonical.cold_store.as_ref().unwrap().backend_name(),
+            "sqlite"
+        );
+        assert_eq!(
+            slug.folded.cold_store.as_ref().unwrap().backend_name(),
+            "sqlite"
+        );
+
+        // Canonical does not have node:c, while folded resolves it from SQLite cold store.
+        assert!(store.get_record("demo", "node:c", "canonical").is_none());
+        let fold_c = store.get_record("demo", "node:c", "folded").unwrap();
+        assert_eq!(
+            fold_c["record"]["summary"].as_str(),
+            Some("Delta added hyperspace payload")
+        );
+
+        // FTS5 search on folded cold store matches the delta-added text.
+        let hits = slug.folded.search_cold_store("hyperspace", 10).unwrap();
+        assert_eq!(hits, vec!["node:c".to_string()]);
+    }
+}
+

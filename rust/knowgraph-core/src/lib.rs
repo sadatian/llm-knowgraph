@@ -3,11 +3,18 @@
 //! Contains zero runtime/network dependencies (`axum`, `tokio`, `reqwest`) so it
 //! can be compiled cleanly for `wasm32-unknown-unknown`.
 
+pub mod compiler;
+pub mod delta_studio;
+pub mod models;
+
 /// Crate name exposed to host environments.
 pub const CORE_NAME: &str = "knowgraph-core";
 
 /// Crate semantic version from `Cargo.toml`.
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Deterministic AOT compiler schema/fingerprint version shared with `knowgraph-rs`.
+pub const COMPILER_VERSION: &str = "3.0.0";
 
 /// Lightweight metadata describing the local-mode core engine.
 #[derive(Debug, Clone, PartialEq, Eq)]

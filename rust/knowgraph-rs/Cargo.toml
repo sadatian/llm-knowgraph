@@ -8,8 +8,12 @@ publish = false
 [features]
 default = ["watch"]
 watch = ["dep:notify"]
+sqlite-cold-store = ["dep:rusqlite"]
 
 [dependencies]
+# Pure-Rust shared domain core
+knowgraph-core = { path = "../knowgraph-core" }
+
 # Async runtime & HTTP server
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs"] }
 axum = { version = "0.8", features = ["query", "json"] }
@@ -53,13 +57,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Optional local file watcher
 notify = { version = "7", optional = true }
 
+# Optional embedded SQLite cold record store (WAL + mmap + FTS5)
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+
 [dev-dependencies]
 tempfile = "3"
 http-body-util = "0.1"
-
-[profile.release]
-opt-level = "z"
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = true

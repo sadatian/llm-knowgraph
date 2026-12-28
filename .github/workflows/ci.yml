@@ -68,7 +68,12 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "rust/knowgraph-rs -> target"
+          workspaces: "rust -> target"
+      - name: Rust knowgraph-core clippy & tests
+        working-directory: rust/knowgraph-core
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
       - name: Rust clippy & tests (default features)
         working-directory: rust/knowgraph-rs
         run: |
@@ -108,7 +113,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "rust/knowgraph-rs -> target"
+          workspaces: "rust -> target"
       - name: Build knowgraph-rs binary
         working-directory: rust/knowgraph-rs
         run: cargo build
@@ -131,4 +136,4 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          working-directory: rust/knowgraph-rs
+          working-directory: rust

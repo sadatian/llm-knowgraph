@@ -31,6 +31,18 @@ impl BackendType {
     }
 }
 
+/// Default record-count threshold above which a slug's cold record payloads are
+/// offloaded to a [`crate::store::cold_store::ColdRecordStore`].
+pub const DEFAULT_COLD_STORE_THRESHOLD: usize = 50_000;
+
+/// Parse `KNOWGRAPH_COLD_STORE_THRESHOLD` from the environment, defaulting to
+/// [`DEFAULT_COLD_STORE_THRESHOLD`] (`50_000`).
+pub fn cold_store_threshold_from_env() -> usize {
+    env_non_empty("KNOWGRAPH_COLD_STORE_THRESHOLD")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_COLD_STORE_THRESHOLD)
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub root: PathBuf,
@@ -71,6 +83,7 @@ pub struct AppConfig {
     pub require_auth: bool,
     pub max_tenants: usize,
     pub tenant_idle_ttl_seconds: u64,
+    pub cold_store_threshold: usize,
 }
 
 impl Default for AppConfig {
@@ -114,6 +127,7 @@ impl Default for AppConfig {
             require_auth: false,
             max_tenants: 8,
             tenant_idle_ttl_seconds: 1800,
+            cold_store_threshold: DEFAULT_COLD_STORE_THRESHOLD,
         }
     }
 }
@@ -229,6 +243,8 @@ impl AppConfig {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(1800);
 
+        let cold_store_threshold = cold_store_threshold_from_env();
+
         Self {
             root,
             cache_dir,
@@ -276,6 +292,7 @@ impl AppConfig {
             require_auth,
             max_tenants,
             tenant_idle_ttl_seconds,
+            cold_store_threshold,
         }
     }
 
