@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Minimal distroless Rust Dockerfile for Render Free Tier (512MB RAM, 0.1 CPU, 15m spin-down)
 
-FROM rust:1-slim-bookworm AS builder
+FROM rust:1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS builder
 
 WORKDIR /build
 
@@ -23,7 +23,7 @@ RUN touch knowgraph-core/src/lib.rs knowgraph-rs/src/main.rs knowgraph-rs/src/li
     && cargo build -p knowgraph-rs --release --no-default-features
 
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS runtime
 
 ENV KNOWGRAPH_ENV=production \
     KNOWGRAPH_HEADLESS=true \

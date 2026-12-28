@@ -83,6 +83,7 @@ pub struct AppConfig {
     pub cold_store_threshold: usize,
     pub trust_proxy: bool,
     pub mcp_token: Option<String>,
+    pub metrics_token: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -126,6 +127,7 @@ impl Default for AppConfig {
             cold_store_threshold: DEFAULT_COLD_STORE_THRESHOLD,
             trust_proxy: false,
             mcp_token: None,
+            metrics_token: None,
         }
     }
 }
@@ -238,6 +240,7 @@ impl AppConfig {
             .unwrap_or(false);
 
         let mcp_token = env_non_empty("KNOWGRAPH_MCP_TOKEN");
+        let metrics_token = env_non_empty("KNOWGRAPH_METRICS_TOKEN");
 
         Self {
             root,
@@ -286,6 +289,7 @@ impl AppConfig {
             cold_store_threshold,
             trust_proxy,
             mcp_token,
+            metrics_token,
         }
     }
 

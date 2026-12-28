@@ -80,8 +80,7 @@ async fn test_metrics_endpoint_and_health_summary_and_bearer_auth() {
         .unwrap();
     assert_eq!(r_meta.status(), StatusCode::OK);
 
-    // 3. Scrape /metrics without KNOWGRAPH_METRICS_TOKEN set
-    std::env::remove_var("KNOWGRAPH_METRICS_TOKEN");
+    // 3. Scrape /metrics with metrics_token unset in non-auth, non-headless mode
     let r_metrics = app
         .clone()
         .oneshot(
@@ -120,10 +119,16 @@ async fn test_metrics_endpoint_and_health_summary_and_bearer_auth() {
     #[cfg(target_os = "linux")]
     assert!(parse_metric_value(&body, "process_resident_memory_bytes").unwrap() > 0.0);
 
-    // 4. Enforce KNOWGRAPH_METRICS_TOKEN Bearer auth when set
-    std::env::set_var("KNOWGRAPH_METRICS_TOKEN", "test-metrics-secret");
+    // 4. Enforce metrics_token Bearer auth via AppConfig
+    let token_cfg = AppConfig {
+        root: sample_kg_path(),
+        metrics_token: Some("test-metrics-secret".to_string()),
+        ..AppConfig::default()
+    };
+    let token_state = init_app_state(token_cfg, true).await;
+    let token_app = create_router(token_state);
 
-    let r_no_tok = app
+    let r_no_tok = token_app
         .clone()
         .oneshot(
             Request::builder()
@@ -135,7 +140,7 @@ async fn test_metrics_endpoint_and_health_summary_and_bearer_auth() {
         .unwrap();
     assert_eq!(r_no_tok.status(), StatusCode::UNAUTHORIZED);
 
-    let r_bad_tok = app
+    let r_bad_tok = token_app
         .clone()
         .oneshot(
             Request::builder()
@@ -148,7 +153,7 @@ async fn test_metrics_endpoint_and_health_summary_and_bearer_auth() {
         .unwrap();
     assert_eq!(r_bad_tok.status(), StatusCode::UNAUTHORIZED);
 
-    let r_good_tok = app
+    let r_good_tok = token_app
         .clone()
         .oneshot(
             Request::builder()
@@ -161,12 +166,11 @@ async fn test_metrics_endpoint_and_health_summary_and_bearer_auth() {
         .unwrap();
     assert_eq!(r_good_tok.status(), StatusCode::OK);
 
-    std::env::remove_var("KNOWGRAPH_METRICS_TOKEN");
-
-    // 5. Fail closed (401) when require_auth=true and KNOWGRAPH_METRICS_TOKEN is unset
+    // 5. Fail closed (401) when require_auth=true and metrics_token is unset
     let auth_cfg = AppConfig {
         root: sample_kg_path(),
         require_auth: true,
+        metrics_token: None,
         ..AppConfig::default()
     };
     let auth_state = init_app_state(auth_cfg, true).await;
@@ -183,11 +187,17 @@ async fn test_metrics_endpoint_and_health_summary_and_bearer_auth() {
         .await
         .unwrap();
     assert_eq!(r_fail_closed.status(), StatusCode::UNAUTHORIZED);
+    let fail_closed_body = body_string(r_fail_closed).await;
+    assert!(
+        fail_closed_body.contains("metrics bearer token must be configured"),
+        "unexpected fail-closed message: {fail_closed_body}"
+    );
 
-    // 6. Fail closed (401) when headless=true and KNOWGRAPH_METRICS_TOKEN is unset
+    // 6. Fail closed (401) when headless=true and metrics_token is unset
     let headless_cfg = AppConfig {
         root: sample_kg_path(),
         headless: true,
+        metrics_token: None,
         ..AppConfig::default()
     };
     let headless_state = init_app_state(headless_cfg, true).await;
@@ -205,9 +215,17 @@ async fn test_metrics_endpoint_and_health_summary_and_bearer_auth() {
         .unwrap();
     assert_eq!(r_headless_closed.status(), StatusCode::UNAUTHORIZED);
 
-    // 7. When KNOWGRAPH_METRICS_TOKEN is set, auth_app returns 200 with valid Bearer token
-    std::env::set_var("KNOWGRAPH_METRICS_TOKEN", "prod-metrics-secret");
-    let r_auth_ok = auth_app
+    // 7. When metrics_token is configured on auth app, valid Bearer token returns 200
+    let auth_tok_cfg = AppConfig {
+        root: sample_kg_path(),
+        require_auth: true,
+        metrics_token: Some("prod-metrics-secret".to_string()),
+        ..AppConfig::default()
+    };
+    let auth_tok_state = init_app_state(auth_tok_cfg, true).await;
+    let auth_tok_app = create_router(auth_tok_state);
+
+    let r_auth_ok = auth_tok_app
         .clone()
         .oneshot(
             Request::builder()
@@ -219,6 +237,162 @@ async fn test_metrics_endpoint_and_health_summary_and_bearer_auth() {
         .await
         .unwrap();
     assert_eq!(r_auth_ok.status(), StatusCode::OK);
+}
 
-    std::env::remove_var("KNOWGRAPH_METRICS_TOKEN");
+struct EnvGuard {
+    key: &'static str,
+    prev: Option<String>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, val: &str) -> Self {
+        let prev = std::env::var(key).ok();
+        std::env::set_var(key, val);
+        Self { key, prev }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let prev = std::env::var(key).ok();
+        std::env::remove_var(key);
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var(self.key, v),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+#[test]
+fn test_config_from_env_parses_metrics_token() {
+    {
+        let _guard = EnvGuard::remove("KNOWGRAPH_METRICS_TOKEN");
+        assert_eq!(AppConfig::from_env().metrics_token, None);
+    }
+    {
+        let _guard = EnvGuard::set("KNOWGRAPH_METRICS_TOKEN", "   ");
+        assert_eq!(AppConfig::from_env().metrics_token, None);
+    }
+    {
+        let _guard = EnvGuard::set("KNOWGRAPH_METRICS_TOKEN", "  env-metrics-secret  ");
+        assert_eq!(
+            AppConfig::from_env().metrics_token.as_deref(),
+            Some("env-metrics-secret")
+        );
+    }
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).expect("create dst dir");
+    for entry in std::fs::read_dir(src).expect("read src dir") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target);
+        } else {
+            std::fs::copy(&path, &target).expect("copy fixture file");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_reload_clears_and_populates_build_error() {
+    let tmp = tempfile::TempDir::new().expect("create tempdir");
+    let root = tmp.path().join("kg");
+    copy_dir_recursive(&sample_kg_path(), &root);
+
+    let cfg = AppConfig {
+        root: root.clone(),
+        ..AppConfig::default()
+    };
+    let state = init_app_state(cfg, true).await;
+    let app = create_router(state.clone());
+
+    // Seed a simulated startup failure and verify /api/v1/health exposes it
+    *state.build_error.write() = Some("simulated startup failure".into());
+    let r_seeded = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_seeded.status(), StatusCode::OK);
+    let seeded_json: Value = serde_json::from_str(&body_string(r_seeded).await).unwrap();
+    assert_eq!(seeded_json["build_error"], "simulated startup failure");
+
+    // Successful POST /api/v1/reload clears build_error to null
+    let r_reload_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/reload")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_reload_ok.status(), StatusCode::OK);
+
+    let r_cleared = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cleared.status(), StatusCode::OK);
+    let cleared_json: Value = serde_json::from_str(&body_string(r_cleared).await).unwrap();
+    assert!(
+        cleared_json["build_error"].is_null(),
+        "expected build_error to be cleared, got: {}",
+        cleared_json["build_error"]
+    );
+
+    // Deleting the root causes POST /api/v1/reload to fail and populate build_error
+    std::fs::remove_dir_all(&root).expect("remove temp kg root");
+    let r_reload_err = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/reload?force=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_reload_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let r_errored = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_errored.status(), StatusCode::OK);
+    let errored_json: Value = serde_json::from_str(&body_string(r_errored).await).unwrap();
+    let err_msg = errored_json["build_error"]
+        .as_str()
+        .expect("expected build_error string after failed reload");
+    assert!(
+        !err_msg.is_empty(),
+        "expected non-empty build_error message after failed reload"
+    );
 }

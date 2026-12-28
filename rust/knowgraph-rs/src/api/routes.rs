@@ -63,13 +63,15 @@ async fn http_metrics_middleware(req: Request<Body>, next: Next) -> Response {
 }
 
 async fn get_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let expected = std::env::var("KNOWGRAPH_METRICS_TOKEN")
-        .ok()
-        .map(|v| v.trim().to_string())
+    let expected = state
+        .config
+        .metrics_token
+        .as_deref()
+        .map(str::trim)
         .filter(|v| !v.is_empty());
     match expected {
         Some(tok) => {
-            if !metrics::verify_metrics_bearer(&headers, &tok) {
+            if !metrics::verify_metrics_bearer(&headers, tok) {
                 return error_response(
                     StatusCode::UNAUTHORIZED,
                     "Invalid or missing metrics bearer token",
@@ -80,7 +82,7 @@ async fn get_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
             if state.config.require_auth || state.config.headless {
                 return error_response(
                     StatusCode::UNAUTHORIZED,
-                    "Metrics endpoint disabled: KNOWGRAPH_METRICS_TOKEN must be configured when auth or headless mode is enabled",
+                    "Metrics endpoint disabled: metrics bearer token must be configured when auth or headless mode is enabled",
                 );
             }
         }
@@ -1358,6 +1360,7 @@ async fn post_reload(
         Ok(rep) => {
             if is_default || !state.tenant_manager.has_default_context() {
                 state.ready.store(true, Ordering::Relaxed);
+                *state.build_error.write() = None;
             }
             json_obj_response(
                 &headers,
@@ -1376,7 +1379,12 @@ async fn post_reload(
                 ctx.is_private,
             )
         }
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e.0),
+        Err(e) => {
+            if is_default || !state.tenant_manager.has_default_context() {
+                *state.build_error.write() = Some(e.0.clone());
+            }
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, e.0)
+        }
     }
 }
 
