@@ -204,6 +204,7 @@ impl ModeData {
 pub struct CompiledSlug {
     pub slug: String,
     pub canonical_state: GraphState,
+    pub canonical_offloaded: bool,
     pub parsed_deltas: Vec<ParsedDeltaFile>,
     pub folded: Arc<ModeData>,
     pub canonical: Arc<ModeData>,
@@ -212,13 +213,25 @@ pub struct CompiledSlug {
 }
 
 impl CompiledSlug {
+    /// Returns the canonical [`GraphState`], borrowing when hot or reconstructing
+    /// on demand from the cold-offloaded `canonical` [`ModeData`].
+    pub fn resolve_canonical_state(&self) -> std::borrow::Cow<'_, GraphState> {
+        if self.canonical_offloaded {
+            let mut state = graph_state_from_mode_data(&self.slug, &self.canonical);
+            state.mode = "canonical".to_string();
+            std::borrow::Cow::Owned(state)
+        } else {
+            std::borrow::Cow::Borrowed(&self.canonical_state)
+        }
+    }
+
     /// Derive processed delta logs on demand (zero retained duplication in CompiledSlug).
     pub fn processed_deltas(&self, schema: Option<&Map<String, Value>>) -> Vec<ProcessedDelta> {
         if self.parsed_deltas.is_empty() {
             return Vec::new();
         }
-        let folded =
-            fold_graph_with_deltas(&self.canonical_state, &self.parsed_deltas, schema, None);
+        let canon = self.resolve_canonical_state();
+        let folded = fold_graph_with_deltas(canon.as_ref(), &self.parsed_deltas, schema, None);
         folded.processed_deltas
     }
 }
@@ -301,6 +314,10 @@ impl<'a> Default for ListRecordsParams<'a> {
 }
 
 impl CompiledStore {
+    pub fn search(&self, query: &SearchQuery<'_>) -> Vec<Value> {
+        self.search_index.search(query)
+    }
+
     pub fn get_etag(
         &self,
         slug: Option<&str>,
@@ -355,11 +372,18 @@ impl CompiledStore {
             "lineage": rec.lineage,
         });
         if rec.record_type == "node" {
-            let inc: Vec<Value> = mdata
-                .incident_edges
-                .get(record_id)
-                .map(|v| v.iter().map(|e| e.to_json()).collect())
-                .unwrap_or_default();
+            let inc: Vec<Value> = if !mdata.incident_edges.is_empty() {
+                mdata
+                    .incident_edges
+                    .get(record_id)
+                    .map(|v| v.iter().map(|e| e.to_json()).collect())
+                    .unwrap_or_default()
+            } else {
+                reconstruct_incident_edges(mdata, record_id)
+                    .into_iter()
+                    .map(|e| e.to_json())
+                    .collect()
+            };
             out.as_object_mut()
                 .unwrap()
                 .insert("incident_edges".to_string(), Value::Array(inc));
@@ -393,8 +417,15 @@ impl CompiledStore {
         let q_raw = params.q.map(str::trim).filter(|s| !s.is_empty());
         let q_lower = q_raw.map(|s| s.to_lowercase());
 
-        // Fast path: route folded-mode text search through SearchIndex inverted index.
-        let search_candidates: Option<HashSet<String>> = if safe_mode == "folded" {
+        // Fast path: route offloaded slugs (both folded and canonical) through cold store FTS5
+        // to avoid full-table SQLite payload scans; route hot folded slugs through SearchIndex.
+        let search_candidates: Option<HashSet<String>> = if mdata.cold_store.is_some() {
+            q_raw.and_then(|qr| {
+                mdata
+                    .search_cold_store(qr, 500)
+                    .map(|ids| ids.into_iter().collect())
+            })
+        } else if safe_mode == "folded" {
             q_raw.and_then(|qr| {
                 let has_alnum = qr.chars().any(|c| c.is_alphanumeric() || c == '_');
                 if !has_alnum {
@@ -873,11 +904,16 @@ impl StoreHandle {
                             precompress,
                             cold_store_threshold,
                         ));
+                        let folded_for_search = if shared_mode.is_cold_offloaded() {
+                            None
+                        } else {
+                            Some(canonical_state.clone())
+                        };
                         (
                             Arc::clone(&shared_mode),
                             shared_mode,
                             summary,
-                            canonical_state.clone(),
+                            folded_for_search,
                             force_val,
                         )
                     } else {
@@ -949,23 +985,38 @@ impl StoreHandle {
                             precompress,
                             cold_store_threshold,
                         ));
+                        let folded_for_search = if folded_mode.is_cold_offloaded() {
+                            None
+                        } else {
+                            Some(folded_state)
+                        };
                         (
                             canonical_mode,
                             folded_mode,
                             summary,
-                            folded_state,
+                            folded_for_search,
                             fold_force_val,
                         )
                     };
 
-                dirty_folded_states.insert(slug.clone(), folded_state_for_search);
+                if let Some(fs) = folded_state_for_search {
+                    dirty_folded_states.insert(slug.clone(), fs);
+                }
                 dirty_force_projs.insert(slug.clone(), force_proj_val);
+
+                let canonical_offloaded = canonical_mode.is_cold_offloaded();
+                let retained_canonical_state = if canonical_offloaded {
+                    build_canonical_state(None, slug)
+                } else {
+                    canonical_state
+                };
 
                 new_slugs.insert(
                     slug.clone(),
                     Arc::new(CompiledSlug {
                         slug: slug.clone(),
-                        canonical_state,
+                        canonical_state: retained_canonical_state,
+                        canonical_offloaded,
                         parsed_deltas,
                         folded: folded_mode,
                         canonical: canonical_mode,
@@ -1015,26 +1066,55 @@ impl StoreHandle {
             let overview_val = build_overview_supergraph(&folded_projs_map);
             let schema_compiled_val = compile_schema_artifact(schema_data.as_ref());
 
-            // Task 7.3.6: Skip SearchIndex rebuild when no slugs changed on incremental builds.
+            // Task 7.3.6 & 4.3.1 (REM-016): Skip SearchIndex rebuild when unchanged, or
+            // incrementally patch only dirty/deleted slugs while reusing clean Arc<SlugSearchIndex>
+            // partitions (zero graph_state_from_mode_data reconstructions for clean slugs).
             let search_index = if !full_rebuild && !slugs_changed {
                 if let Some(ref prev) = prev_for_cpu {
                     Arc::clone(&prev.search_index)
                 } else {
-                    Arc::new(SearchIndex::build(std::iter::empty()))
+                    Arc::new(SearchIndex::default())
+                }
+            } else if !full_rebuild {
+                if let Some(ref prev) = prev_for_cpu {
+                    let mut idx = (*prev.search_index).clone();
+                    for slug in &deleted_sorted_for_cpu {
+                        idx.remove_slug(slug);
+                    }
+                    for slug in &dirty_sorted_for_cpu {
+                        if let Some(sdata) = new_slugs.get(slug) {
+                            if let Some(ref cold) = sdata.folded.cold_store {
+                                idx.register_cold_slug(slug, Arc::clone(cold));
+                            } else if let Some(state) = dirty_folded_states.get(slug) {
+                                idx.replace_slug(slug, state);
+                            }
+                        } else {
+                            idx.remove_slug(slug);
+                        }
+                    }
+                    drop(dirty_folded_states);
+                    Arc::new(idx)
+                } else {
+                    let mut idx = SearchIndex::default();
+                    for (slug, sdata) in &new_slugs {
+                        if let Some(ref cold) = sdata.folded.cold_store {
+                            idx.register_cold_slug(slug, Arc::clone(cold));
+                        } else if let Some(state) = dirty_folded_states.get(slug) {
+                            idx.replace_slug(slug, state);
+                        }
+                    }
+                    drop(dirty_folded_states);
+                    Arc::new(idx)
                 }
             } else {
-                let mut temp_clean_states: Vec<GraphState> = Vec::new();
+                let mut idx = SearchIndex::default();
                 for (slug, sdata) in &new_slugs {
-                    if !dirty_folded_states.contains_key(slug) {
-                        temp_clean_states.push(graph_state_from_mode_data(slug, &sdata.folded));
+                    if let Some(ref cold) = sdata.folded.cold_store {
+                        idx.register_cold_slug(slug, Arc::clone(cold));
+                    } else if let Some(state) = dirty_folded_states.get(slug) {
+                        idx.replace_slug(slug, state);
                     }
                 }
-                let idx = SearchIndex::build(
-                    dirty_folded_states
-                        .values()
-                        .chain(temp_clean_states.iter()),
-                );
-                drop(temp_clean_states);
                 drop(dirty_folded_states);
                 Arc::new(idx)
             };
@@ -1153,8 +1233,62 @@ fn extract_slug_meta_summary(state: &GraphState, xrefs: &[Value]) -> SlugMetaSum
     }
 }
 
-/// Reconstruct a temporary GraphState view from retained ModeData records for SearchIndex::build.
+static GRAPH_STATE_RECONSTRUCT_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Returns the cumulative number of [`graph_state_from_mode_data`] reconstructions performed.
+pub fn graph_state_reconstruct_count() -> u64 {
+    GRAPH_STATE_RECONSTRUCT_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn reconstruct_incident_edges(mdata: &ModeData, node_id: &str) -> Vec<IncidentEdge> {
+    let Some(ref csr) = mdata.csr_topology else {
+        return Vec::new();
+    };
+    let Some(nidx) = csr.node_index(node_id) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (_nbr_idx, eidx) in csr.incident_entries(nidx) {
+        let Some(eid) = csr.edge_id(eidx) else {
+            continue;
+        };
+        let Some(erec) = mdata.records.get(eid) else {
+            continue;
+        };
+        let src = erec.edge_src.as_deref().unwrap_or("");
+        let dst = erec.edge_dst.as_deref().unwrap_or("");
+        let rel = erec.edge_rel.as_deref().unwrap_or("");
+        let (direction, other_id) = if src == node_id {
+            ("out", dst)
+        } else {
+            ("in", src)
+        };
+        out.push(IncidentEdge {
+            id: erec.record_id.clone(),
+            src: src.to_string(),
+            dst: dst.to_string(),
+            rel: rel.to_string(),
+            direction,
+            other_id: other_id.to_string(),
+            status: erec.status.as_deref().unwrap_or("active").to_string(),
+            polarity: erec.polarity.as_deref().unwrap_or("asserted").to_string(),
+            confidence: erec.confidence,
+            delta_state: erec.delta_state.clone(),
+        });
+    }
+    out.sort_by(|a, b| {
+        a.direction
+            .cmp(b.direction)
+            .then_with(|| a.rel.cmp(&b.rel))
+            .then_with(|| a.other_id.cmp(&b.other_id))
+    });
+    out
+}
+
+/// Reconstruct a temporary GraphState view from retained ModeData records.
 fn graph_state_from_mode_data(slug: &str, mdata: &ModeData) -> GraphState {
+    GRAPH_STATE_RECONSTRUCT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut nodes = BTreeMap::new();
     let mut edges = BTreeMap::new();
     let mut conflicts = BTreeMap::new();
@@ -1367,8 +1501,10 @@ fn build_mode_data(
         );
     }
 
-    // CsrTopology is deferred to v4 WS-4.3 (analytics.rs rewiring); avoid dead RAM overhead in v3.
-    let csr_topology: Option<CsrTopology> = None;
+    let csr_topology = Some(CsrTopology::from_undirected_edges(
+        node_ids.clone(),
+        &skeleton_edges,
+    ));
 
     // Offload cold record JSON payloads when record count exceeds cold_store_threshold
     // AND a real disk-backed cold store (sqlite-cold-store) is compiled in.
@@ -1386,11 +1522,19 @@ fn build_mode_data(
                 .iter()
                 .map(|(id, payload)| (id.as_str(), payload.as_str()))
                 .collect();
-            if store.put_batch(&batch_refs).is_ok() {
+            let delta_state_refs: Vec<(&str, &str)> = records
+                .iter()
+                .map(|(id, rec)| (id.as_str(), rec.delta_state.as_str()))
+                .collect();
+            if store.put_batch(&batch_refs).is_ok()
+                && store.put_delta_states(&delta_state_refs).is_ok()
+            {
                 let empty_map = Arc::new(Map::new());
                 for rec in records.values_mut() {
                     rec.record = Arc::clone(&empty_map);
                 }
+                incident_edges.clear();
+                incident_edges.shrink_to_fit();
                 Some(store)
             } else {
                 None
@@ -1558,8 +1702,17 @@ mod cold_store_threshold_tests {
         let store_hot = handle_hot.load().unwrap();
         let slug_hot = &store_hot.slugs["demo"];
         assert!(!slug_hot.folded.is_cold_offloaded());
+        assert!(!slug_hot.canonical_offloaded);
         assert!(slug_hot.folded.cold_store.is_none());
-        assert!(slug_hot.folded.csr_topology.is_none());
+        let hot_csr = slug_hot
+            .folded
+            .csr_topology
+            .as_ref()
+            .expect("csr_topology must be built for hot slugs");
+        let hot_a = hot_csr.node_index("node:a").unwrap();
+        let hot_b = hot_csr.node_index("node:b").unwrap();
+        assert_eq!(hot_csr.degree(hot_a), 1);
+        assert_eq!(hot_csr.neighbors_of(hot_a), &[hot_b]);
 
         // 2. Above threshold (threshold = 2, graph has 4 records):
         //    - With sqlite-cold-store feature: offloads to SqliteColdStore.
@@ -1568,11 +1721,23 @@ mod cold_store_threshold_tests {
         handle_cold.build(true).await.unwrap();
         let store_cold = handle_cold.load().unwrap();
         let slug_cold = &store_cold.slugs["demo"];
-        assert!(slug_cold.folded.csr_topology.is_none());
+        let cold_csr = slug_cold
+            .folded
+            .csr_topology
+            .as_ref()
+            .expect("csr_topology must be preserved when cold-offloaded");
+        let cold_a = cold_csr.node_index("node:a").unwrap();
+        let cold_b = cold_csr.node_index("node:b").unwrap();
+        assert_eq!(cold_csr.degree(cold_a), 1);
+        assert_eq!(cold_csr.neighbors_of(cold_a), &[cold_b]);
 
         #[cfg(feature = "sqlite-cold-store")]
         {
             assert!(slug_cold.folded.is_cold_offloaded());
+            assert!(slug_cold.canonical_offloaded);
+            assert!(slug_cold.canonical_state.nodes.is_empty());
+            assert!(slug_cold.canonical_state.edges.is_empty());
+            assert!(slug_cold.folded.incident_edges.is_empty());
             let cold = slug_cold
                 .folded
                 .cold_store
@@ -1593,6 +1758,7 @@ mod cold_store_threshold_tests {
         #[cfg(not(feature = "sqlite-cold-store"))]
         {
             assert!(!slug_cold.folded.is_cold_offloaded());
+            assert!(!slug_cold.canonical_offloaded);
             assert!(slug_cold.folded.cold_store.is_none());
             assert!(!slug_cold.folded.records["node:a"].record.is_empty());
         }

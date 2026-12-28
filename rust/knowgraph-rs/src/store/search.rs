@@ -1,9 +1,11 @@
 //! Compact in-memory inverted full-text search index with prefix matching, BM25 ranking, and facets.
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::compiler::fold::GraphState;
+use crate::store::cold_store::ColdRecordStore;
 
 #[derive(Debug, Clone)]
 pub struct SearchDoc {
@@ -22,12 +24,20 @@ pub struct SearchDoc {
     pub doc_len: usize,
 }
 
-#[derive(Debug, Default)]
-pub struct SearchIndex {
+#[derive(Debug, Clone, Default)]
+struct SlugSearchIndex {
     docs: Vec<SearchDoc>,
     /// Sorted term -> list of (doc_idx, term_freq)
     postings: BTreeMap<String, Vec<(usize, u32)>>,
-    avg_doc_len: f64,
+    total_doc_len: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchIndex {
+    per_slug: BTreeMap<String, Arc<SlugSearchIndex>>,
+    cold_slugs: BTreeMap<String, Arc<dyn ColdRecordStore>>,
+    total_docs: usize,
+    total_doc_len: usize,
 }
 
 fn s8_abbrev_expansion(token: &str) -> Option<&'static str> {
@@ -238,167 +248,323 @@ pub struct SearchQuery<'a> {
     pub limit: usize,
 }
 
+enum DocRef<'a> {
+    Borrowed(&'a SearchDoc),
+    Owned(Box<SearchDoc>),
+}
+
+impl<'a> DocRef<'a> {
+    fn as_doc(&self) -> &SearchDoc {
+        match self {
+            DocRef::Borrowed(d) => d,
+            DocRef::Owned(d) => d.as_ref(),
+        }
+    }
+}
+
+fn build_slug_index(slug: &str, state: &GraphState) -> SlugSearchIndex {
+    let mut docs = Vec::with_capacity(state.nodes.len() + state.edges.len() + state.conflicts.len());
+    let mut postings: BTreeMap<String, Vec<(usize, u32)>> = BTreeMap::new();
+    let mut total_doc_len = 0usize;
+
+    // Nodes
+    for (nid, nrec) in &state.nodes {
+        let d = &nrec.data;
+        let label = d
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or(nid)
+            .to_string();
+        let summary = d
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let aliases = d
+            .get("aliases")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let mut prop_parts = Vec::new();
+        if let Some(p) = d.get("properties") {
+            flatten_value_text(p, &mut prop_parts);
+        }
+        let combined = format!("{label} {aliases} {summary} {}", prop_parts.join(" "));
+        let tokens = tokenize(&combined);
+        let doc_idx = docs.len();
+        total_doc_len += tokens.len();
+        add_doc_postings(doc_idx, &tokens, &mut postings);
+
+        docs.push(SearchDoc {
+            graph_id: slug.to_string(),
+            record_id: nid.clone(),
+            record_type: "node".to_string(),
+            node_type: d.get("type").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            edge_rel: None,
+            label,
+            status: d.get("status").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            polarity: None,
+            evidence_tier: d
+                .get("evidence_tier")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            confidence: d.get("confidence").and_then(|v| v.as_f64()),
+            delta_state: nrec.delta_state.clone(),
+            summary,
+            doc_len: tokens.len(),
+        });
+    }
+
+    // Edges
+    for (eid, erec) in &state.edges {
+        let d = &erec.data;
+        let src = d.get("src").and_then(|v| v.as_str()).unwrap_or("");
+        let rel = d.get("rel").and_then(|v| v.as_str()).unwrap_or("");
+        let dst = d.get("dst").and_then(|v| v.as_str()).unwrap_or("");
+        let label = format!("{src} {rel} {dst}");
+        let summary = d
+            .get("properties")
+            .and_then(|p| p.get("evidence_excerpt"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut prop_parts = Vec::new();
+        if let Some(p) = d.get("properties") {
+            flatten_value_text(p, &mut prop_parts);
+        }
+        let combined = format!("{label} {summary} {}", prop_parts.join(" "));
+        let tokens = tokenize(&combined);
+        let doc_idx = docs.len();
+        total_doc_len += tokens.len();
+        add_doc_postings(doc_idx, &tokens, &mut postings);
+
+        docs.push(SearchDoc {
+            graph_id: slug.to_string(),
+            record_id: eid.clone(),
+            record_type: "edge".to_string(),
+            node_type: None,
+            edge_rel: Some(rel.to_string()),
+            label,
+            status: d.get("status").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            polarity: d.get("polarity").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            evidence_tier: d
+                .get("evidence_tier")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            confidence: d.get("confidence").and_then(|v| v.as_f64()),
+            delta_state: erec.delta_state.clone(),
+            summary,
+            doc_len: tokens.len(),
+        });
+    }
+
+    // Conflicts
+    for (cid, crec) in &state.conflicts {
+        let d = &crec.data;
+        let refs = d
+            .get("refs")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let summary = d
+            .get("note")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let rnote = d
+            .get("resolution_note")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let combined = format!("{cid} {refs} {summary} {rnote}");
+        let tokens = tokenize(&combined);
+        let doc_idx = docs.len();
+        total_doc_len += tokens.len();
+        add_doc_postings(doc_idx, &tokens, &mut postings);
+
+        docs.push(SearchDoc {
+            graph_id: slug.to_string(),
+            record_id: cid.clone(),
+            record_type: "conflict".to_string(),
+            node_type: d.get("kind").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            edge_rel: None,
+            label: cid.clone(),
+            status: d.get("status").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            polarity: None,
+            evidence_tier: None,
+            confidence: None,
+            delta_state: crec.delta_state.clone(),
+            summary,
+            doc_len: tokens.len(),
+        });
+    }
+
+    SlugSearchIndex {
+        docs,
+        postings,
+        total_doc_len,
+    }
+}
+
+fn search_doc_from_record_json(
+    slug: &str,
+    record_id: &str,
+    delta_state: &str,
+    d: &Map<String, Value>,
+) -> Option<SearchDoc> {
+    let rtype = d
+        .get("record_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| {
+            if record_id == "_meta" {
+                "_meta"
+            } else if d.contains_key("src") && d.contains_key("dst") {
+                "edge"
+            } else if d.contains_key("kind") && d.contains_key("refs") {
+                "conflict"
+            } else {
+                "node"
+            }
+        });
+
+    match rtype {
+        "node" => {
+            let label = d
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or(record_id)
+                .to_string();
+            let summary = d
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(SearchDoc {
+                graph_id: slug.to_string(),
+                record_id: record_id.to_string(),
+                record_type: "node".to_string(),
+                node_type: d.get("type").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                edge_rel: None,
+                label,
+                status: d.get("status").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                polarity: None,
+                evidence_tier: d
+                    .get("evidence_tier")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                confidence: d.get("confidence").and_then(|v| v.as_f64()),
+                delta_state: delta_state.to_string(),
+                summary,
+                doc_len: 0,
+            })
+        }
+        "edge" => {
+            let src = d.get("src").and_then(|v| v.as_str()).unwrap_or("");
+            let rel = d.get("rel").and_then(|v| v.as_str()).unwrap_or("");
+            let dst = d.get("dst").and_then(|v| v.as_str()).unwrap_or("");
+            let label = format!("{src} {rel} {dst}");
+            let summary = d
+                .get("properties")
+                .and_then(|p| p.get("evidence_excerpt"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(SearchDoc {
+                graph_id: slug.to_string(),
+                record_id: record_id.to_string(),
+                record_type: "edge".to_string(),
+                node_type: None,
+                edge_rel: Some(rel.to_string()),
+                label,
+                status: d.get("status").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                polarity: d.get("polarity").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                evidence_tier: d
+                    .get("evidence_tier")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                confidence: d.get("confidence").and_then(|v| v.as_f64()),
+                delta_state: delta_state.to_string(),
+                summary,
+                doc_len: 0,
+            })
+        }
+        "conflict" => {
+            let summary = d
+                .get("note")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(SearchDoc {
+                graph_id: slug.to_string(),
+                record_id: record_id.to_string(),
+                record_type: "conflict".to_string(),
+                node_type: d.get("kind").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                edge_rel: None,
+                label: record_id.to_string(),
+                status: d.get("status").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                polarity: None,
+                evidence_tier: None,
+                confidence: None,
+                delta_state: delta_state.to_string(),
+                summary,
+                doc_len: 0,
+            })
+        }
+        _ => None,
+    }
+}
+
 impl SearchIndex {
     pub fn build<'a>(folded_states: impl Iterator<Item = &'a GraphState>) -> Self {
-        let mut docs = Vec::new();
-        let mut postings: BTreeMap<String, Vec<(usize, u32)>> = BTreeMap::new();
-        let mut total_len = 0usize;
-
+        let mut idx = Self::default();
         for state in folded_states {
-            let slug = &state.slug;
-
-            // Nodes
-            for (nid, nrec) in &state.nodes {
-                let d = &nrec.data;
-                let label = d
-                    .get("label")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(nid)
-                    .to_string();
-                let summary = d
-                    .get("summary")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let aliases = d
-                    .get("aliases")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
-                    .unwrap_or_default();
-                let mut prop_parts = Vec::new();
-                if let Some(p) = d.get("properties") {
-                    flatten_value_text(p, &mut prop_parts);
-                }
-                let combined = format!("{label} {aliases} {summary} {}", prop_parts.join(" "));
-                let tokens = tokenize(&combined);
-                let doc_idx = docs.len();
-                total_len += tokens.len();
-                add_doc_postings(doc_idx, &tokens, &mut postings);
-
-                docs.push(SearchDoc {
-                    graph_id: slug.clone(),
-                    record_id: nid.clone(),
-                    record_type: "node".to_string(),
-                    node_type: d.get("type").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    edge_rel: None,
-                    label,
-                    status: d.get("status").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    polarity: None,
-                    evidence_tier: d
-                        .get("evidence_tier")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    confidence: d.get("confidence").and_then(|v| v.as_f64()),
-                    delta_state: nrec.delta_state.clone(),
-                    summary,
-                    doc_len: tokens.len(),
-                });
-            }
-
-            // Edges
-            for (eid, erec) in &state.edges {
-                let d = &erec.data;
-                let src = d.get("src").and_then(|v| v.as_str()).unwrap_or("");
-                let rel = d.get("rel").and_then(|v| v.as_str()).unwrap_or("");
-                let dst = d.get("dst").and_then(|v| v.as_str()).unwrap_or("");
-                let label = format!("{src} {rel} {dst}");
-                let summary = d
-                    .get("properties")
-                    .and_then(|p| p.get("evidence_excerpt"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let mut prop_parts = Vec::new();
-                if let Some(p) = d.get("properties") {
-                    flatten_value_text(p, &mut prop_parts);
-                }
-                let combined = format!("{label} {summary} {}", prop_parts.join(" "));
-                let tokens = tokenize(&combined);
-                let doc_idx = docs.len();
-                total_len += tokens.len();
-                add_doc_postings(doc_idx, &tokens, &mut postings);
-
-                docs.push(SearchDoc {
-                    graph_id: slug.clone(),
-                    record_id: eid.clone(),
-                    record_type: "edge".to_string(),
-                    node_type: None,
-                    edge_rel: Some(rel.to_string()),
-                    label,
-                    status: d.get("status").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    polarity: d.get("polarity").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    evidence_tier: d
-                        .get("evidence_tier")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    confidence: d.get("confidence").and_then(|v| v.as_f64()),
-                    delta_state: erec.delta_state.clone(),
-                    summary,
-                    doc_len: tokens.len(),
-                });
-            }
-
-            // Conflicts
-            for (cid, crec) in &state.conflicts {
-                let d = &crec.data;
-                let refs = d
-                    .get("refs")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
-                    .unwrap_or_default();
-                let summary = d
-                    .get("note")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let rnote = d
-                    .get("resolution_note")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let combined = format!("{cid} {refs} {summary} {rnote}");
-                let tokens = tokenize(&combined);
-                let doc_idx = docs.len();
-                total_len += tokens.len();
-                add_doc_postings(doc_idx, &tokens, &mut postings);
-
-                docs.push(SearchDoc {
-                    graph_id: slug.clone(),
-                    record_id: cid.clone(),
-                    record_type: "conflict".to_string(),
-                    node_type: d.get("kind").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    edge_rel: None,
-                    label: cid.clone(),
-                    status: d.get("status").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    polarity: None,
-                    evidence_tier: None,
-                    confidence: None,
-                    delta_state: crec.delta_state.clone(),
-                    summary,
-                    doc_len: tokens.len(),
-                });
-            }
+            idx.replace_slug(&state.slug, state);
         }
+        idx
+    }
 
-        let avg_doc_len = if docs.is_empty() {
-            1.0
-        } else {
-            (total_len as f64 / docs.len() as f64).max(1.0)
-        };
+    pub fn replace_slug(&mut self, slug: &str, state: &GraphState) {
+        self.remove_slug(slug);
+        let slug_idx = build_slug_index(slug, state);
+        self.total_docs += slug_idx.docs.len();
+        self.total_doc_len += slug_idx.total_doc_len;
+        self.per_slug.insert(slug.to_string(), Arc::new(slug_idx));
+    }
 
-        Self {
-            docs,
-            postings,
-            avg_doc_len,
+    pub fn register_cold_slug(&mut self, slug: &str, cold: Arc<dyn ColdRecordStore>) {
+        self.remove_slug(slug);
+        self.cold_slugs.insert(slug.to_string(), cold);
+    }
+
+    pub fn remove_slug(&mut self, slug: &str) {
+        if let Some(old) = self.per_slug.remove(slug) {
+            self.total_docs = self.total_docs.saturating_sub(old.docs.len());
+            self.total_doc_len = self.total_doc_len.saturating_sub(old.total_doc_len);
+        }
+        self.cold_slugs.remove(slug);
+    }
+
+    pub fn is_slug_in_ram(&self, slug: &str) -> bool {
+        self.per_slug.contains_key(slug)
+    }
+
+    pub fn is_slug_cold(&self, slug: &str) -> bool {
+        self.cold_slugs.contains_key(slug)
+    }
+
+    pub fn slug_ptr_eq(&self, other: &Self, slug: &str) -> bool {
+        match (self.per_slug.get(slug), other.per_slug.get(slug)) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
         }
     }
 
@@ -446,27 +612,84 @@ impl SearchIndex {
         let safe_limit = query.limit.clamp(1, 200);
         let q_tokens: Vec<String> = tokenize(query.q).into_iter().take(12).collect();
 
-        if q_tokens.is_empty() {
-            let mut matched: Vec<&SearchDoc> = self
-                .docs
+        let ram_slugs: Vec<(&str, &Arc<SlugSearchIndex>)> = match query.graph {
+            Some(slug) => self
+                .per_slug
+                .get_key_value(slug)
+                .map(|(k, v)| vec![(k.as_str(), v)])
+                .unwrap_or_default(),
+            None => self
+                .per_slug
                 .iter()
-                .filter(|d| Self::matches_facets(d, query))
-                .collect();
+                .map(|(k, v)| (k.as_str(), v))
+                .collect(),
+        };
+
+        let cold_slugs: Vec<(&str, &Arc<dyn ColdRecordStore>)> = match query.graph {
+            Some(slug) => self
+                .cold_slugs
+                .get_key_value(slug)
+                .map(|(k, v)| vec![(k.as_str(), v)])
+                .unwrap_or_default(),
+            None => self
+                .cold_slugs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v))
+                .collect(),
+        };
+
+        if q_tokens.is_empty() {
+            let mut matched: Vec<DocRef<'_>> = Vec::new();
+            for &(_, sidx) in &ram_slugs {
+                for d in &sidx.docs {
+                    if Self::matches_facets(d, query) {
+                        matched.push(DocRef::Borrowed(d));
+                    }
+                }
+            }
+
+            let fetch_limit = (safe_limit * 4).clamp(64, 500);
+            for &(slug, cold) in &cold_slugs {
+                for rec_id in cold.list_ids(fetch_limit) {
+                    let Some(payload) = cold.get_payload(&rec_id) else {
+                        continue;
+                    };
+                    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&payload) else {
+                        continue;
+                    };
+                    let delta_state = cold
+                        .get_delta_state(&rec_id)
+                        .unwrap_or_else(|| "base".to_string());
+                    let Some(doc) =
+                        search_doc_from_record_json(slug, &rec_id, &delta_state, &map)
+                    else {
+                        continue;
+                    };
+                    if Self::matches_facets(&doc, query) {
+                        matched.push(DocRef::Owned(Box::new(doc)));
+                    }
+                }
+            }
+
             matched.sort_by(|a, b| {
-                match (a.confidence, b.confidence) {
+                let da = a.as_doc();
+                let db = b.as_doc();
+                match (da.confidence, db.confidence) {
                     (Some(ca), Some(cb)) => cb
                         .partial_cmp(&ca)
                         .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.record_id.cmp(&b.record_id)),
+                        .then_with(|| da.record_id.cmp(&db.record_id)),
                     (Some(_), None) => std::cmp::Ordering::Less,
                     (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => a.record_id.cmp(&b.record_id),
+                    (None, None) => da.record_id.cmp(&db.record_id),
                 }
             });
+
             return matched
                 .into_iter()
                 .take(safe_limit)
-                .map(|d| {
+                .map(|dr| {
+                    let d = dr.as_doc();
                     json!({
                         "graph_id": d.graph_id,
                         "record_id": d.record_id,
@@ -484,69 +707,128 @@ impl SearchIndex {
                 .collect();
         }
 
-        let n_docs = self.docs.len().max(1) as f64;
-        let k1 = 1.2_f64;
-        let b = 0.75_f64;
+        let mut merged_hits: Vec<(f64, DocRef<'_>)> = Vec::new();
 
-        let mut candidate_set: Option<HashSet<usize>> = None;
-        let mut token_scores: Vec<HashMap<usize, f64>> = Vec::with_capacity(q_tokens.len());
+        if !ram_slugs.is_empty() {
+            let n_docs = self.total_docs.max(1) as f64;
+            let avg_doc_len = (self.total_doc_len as f64 / n_docs).max(1.0);
+            let k1 = 1.2_f64;
+            let b = 0.75_f64;
 
-        for qt in &q_tokens {
-            let mut doc_tf: HashMap<usize, u32> = HashMap::new();
-            for (term, plist) in self.postings.range(qt.clone()..) {
-                if !term.starts_with(qt.as_str()) {
+            let mut candidate_set: Option<HashSet<(usize, usize)>> = None;
+            let mut token_scores: Vec<HashMap<(usize, usize), f64>> =
+                Vec::with_capacity(q_tokens.len());
+
+            for qt in &q_tokens {
+                let mut per_slug_tf: Vec<(usize, HashMap<usize, u32>)> = Vec::new();
+                let mut df_count = 0usize;
+
+                for (s_pos, &(_, sidx)) in ram_slugs.iter().enumerate() {
+                    let mut doc_tf: HashMap<usize, u32> = HashMap::new();
+                    for (term, plist) in sidx.postings.range(qt.clone()..) {
+                        if !term.starts_with(qt.as_str()) {
+                            break;
+                        }
+                        for &(doc_idx, tf) in plist {
+                            *doc_tf.entry(doc_idx).or_insert(0) += tf;
+                        }
+                    }
+                    if !doc_tf.is_empty() {
+                        df_count += doc_tf.len();
+                        per_slug_tf.push((s_pos, doc_tf));
+                    }
+                }
+
+                if df_count == 0 {
+                    candidate_set = Some(HashSet::new());
                     break;
                 }
-                for &(doc_idx, tf) in plist {
-                    *doc_tf.entry(doc_idx).or_insert(0) += tf;
-                }
-            }
-            if doc_tf.is_empty() {
-                return Vec::new();
-            }
-            let df = doc_tf.len() as f64;
-            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
-            let mut scores = HashMap::with_capacity(doc_tf.len());
-            let mut doc_ids = HashSet::with_capacity(doc_tf.len());
-            for (doc_idx, tf) in doc_tf {
-                doc_ids.insert(doc_idx);
-                let dl = self.docs[doc_idx].doc_len as f64;
-                let tf_f = tf as f64;
-                let bm25 = idf * ((tf_f * (k1 + 1.0)) / (tf_f + k1 * (1.0 - b + b * dl / self.avg_doc_len)));
-                scores.insert(doc_idx, bm25);
-            }
-            candidate_set = match candidate_set {
-                None => Some(doc_ids),
-                Some(prev) => Some(prev.intersection(&doc_ids).copied().collect()),
-            };
-            token_scores.push(scores);
-        }
 
-        let candidates = candidate_set.unwrap_or_default();
-        let mut scored: Vec<(usize, f64)> = candidates
-            .into_iter()
-            .filter(|&idx| Self::matches_facets(&self.docs[idx], query))
-            .map(|idx| {
+                let df = df_count as f64;
+                let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
+                let mut scores = HashMap::with_capacity(df_count);
+                let mut doc_ids = HashSet::with_capacity(df_count);
+
+                for (s_pos, doc_tf) in per_slug_tf {
+                    let docs = &ram_slugs[s_pos].1.docs;
+                    for (doc_idx, tf) in doc_tf {
+                        let key = (s_pos, doc_idx);
+                        doc_ids.insert(key);
+                        let dl = docs[doc_idx].doc_len as f64;
+                        let tf_f = tf as f64;
+                        let bm25 = idf
+                            * ((tf_f * (k1 + 1.0))
+                                / (tf_f + k1 * (1.0 - b + b * dl / avg_doc_len)));
+                        scores.insert(key, bm25);
+                    }
+                }
+
+                candidate_set = match candidate_set {
+                    None => Some(doc_ids),
+                    Some(prev) => Some(prev.intersection(&doc_ids).copied().collect()),
+                };
+                if candidate_set.as_ref().is_some_and(HashSet::is_empty) {
+                    break;
+                }
+                token_scores.push(scores);
+            }
+
+            for (s_pos, doc_idx) in candidate_set.unwrap_or_default() {
+                let d = &ram_slugs[s_pos].1.docs[doc_idx];
+                if !Self::matches_facets(d, query) {
+                    continue;
+                }
                 let total: f64 = token_scores
                     .iter()
-                    .map(|m| m.get(&idx).copied().unwrap_or(0.0))
+                    .map(|m| m.get(&(s_pos, doc_idx)).copied().unwrap_or(0.0))
                     .sum();
                 // Negate to match SQLite FTS5 bm25() convention (lower = better)
-                (idx, -total)
-            })
-            .collect();
+                merged_hits.push((-total, DocRef::Borrowed(d)));
+            }
+        }
 
-        scored.sort_by(|a, b| {
-            a.1.partial_cmp(&b.1)
+        if !cold_slugs.is_empty() {
+            let fetch_limit = (safe_limit * 4).clamp(64, 500);
+            for &(slug, cold) in &cold_slugs {
+                for (rec_id, bm25_rank) in cold.search_scored(query.q, fetch_limit) {
+                    let Some(payload) = cold.get_payload(&rec_id) else {
+                        continue;
+                    };
+                    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&payload) else {
+                        continue;
+                    };
+                    let delta_state = cold
+                        .get_delta_state(&rec_id)
+                        .unwrap_or_else(|| "base".to_string());
+                    let Some(doc) =
+                        search_doc_from_record_json(slug, &rec_id, &delta_state, &map)
+                    else {
+                        continue;
+                    };
+                    if !Self::matches_facets(&doc, query) {
+                        continue;
+                    }
+                    let rank = if bm25_rank > 0.0 {
+                        -bm25_rank
+                    } else {
+                        bm25_rank
+                    };
+                    merged_hits.push((rank, DocRef::Owned(Box::new(doc))));
+                }
+            }
+        }
+
+        merged_hits.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| self.docs[a.0].record_id.cmp(&self.docs[b.0].record_id))
+                .then_with(|| a.1.as_doc().record_id.cmp(&b.1.as_doc().record_id))
         });
 
-        scored
+        merged_hits
             .into_iter()
             .take(safe_limit)
-            .map(|(idx, rank)| {
-                let d = &self.docs[idx];
+            .map(|(rank, dr)| {
+                let d = dr.as_doc();
                 json!({
                     "graph_id": d.graph_id,
                     "record_id": d.record_id,

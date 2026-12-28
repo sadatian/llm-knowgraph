@@ -431,20 +431,74 @@ fn tool_get_ego(
     }
 
     let mut visited: HashMap<String, usize> = HashMap::new();
-    visited.insert(node_id.to_string(), 0);
-    let mut queue = VecDeque::new();
-    queue.push_back((node_id.to_string(), 0usize));
+    let mut edge_id_set: HashSet<String> = HashSet::new();
 
-    while let Some((cur, dist)) = queue.pop_front() {
-        if dist >= hops {
-            continue;
+    if let Some(ref csr) = mdata.csr_topology {
+        if let Some(start_idx) = csr.node_index(node_id) {
+            let num_nodes = csr.node_ids.len();
+            let mut dists = vec![usize::MAX; num_nodes];
+            dists[start_idx as usize] = 0;
+            let mut queue = VecDeque::new();
+            queue.push_back(start_idx);
+            let mut seen_nodes = vec![start_idx];
+
+            while let Some(cur) = queue.pop_front() {
+                let d = dists[cur as usize];
+                if d >= hops {
+                    continue;
+                }
+                for (nxt, _eidx) in csr.incident_entries(cur) {
+                    if dists[nxt as usize] == usize::MAX {
+                        dists[nxt as usize] = d + 1;
+                        seen_nodes.push(nxt);
+                        queue.push_back(nxt);
+                    }
+                }
+            }
+
+            for &u in &seen_nodes {
+                if let Some(nid) = csr.node_id(u) {
+                    visited.insert(nid.to_string(), dists[u as usize]);
+                }
+                for (v, eidx) in csr.incident_entries(u) {
+                    if dists[v as usize] != usize::MAX {
+                        if let Some(eid) = csr.edge_id(eidx) {
+                            edge_id_set.insert(eid.to_string());
+                        }
+                    }
+                }
+            }
+        } else {
+            visited.insert(node_id.to_string(), 0);
         }
-        if let Some(edges) = mdata.incident_edges.get(cur.as_str()) {
-            for edge in edges {
-                let nxt = edge.other_id.as_str();
-                if !visited.contains_key(nxt) {
-                    visited.insert(nxt.to_string(), dist + 1);
-                    queue.push_back((nxt.to_string(), dist + 1));
+    } else {
+        visited.insert(node_id.to_string(), 0);
+        let mut queue = VecDeque::new();
+        queue.push_back((node_id.to_string(), 0usize));
+
+        while let Some((cur, dist)) = queue.pop_front() {
+            if dist >= hops {
+                continue;
+            }
+            if let Some(edges) = mdata.incident_edges.get(cur.as_str()) {
+                for edge in edges {
+                    let nxt = edge.other_id.as_str();
+                    if !visited.contains_key(nxt) {
+                        visited.insert(nxt.to_string(), dist + 1);
+                        queue.push_back((nxt.to_string(), dist + 1));
+                    }
+                }
+            }
+        }
+
+        for nid in visited.keys() {
+            if let Some(edges) = mdata.incident_edges.get(nid.as_str()) {
+                for edge in edges {
+                    if visited.contains_key(edge.src.as_str())
+                        && visited.contains_key(edge.dst.as_str())
+                    {
+                        edge_id_set.insert(edge.id.clone());
+                    }
                 }
             }
         }
@@ -457,8 +511,8 @@ fn tool_get_ego(
     for nid in &node_ids {
         let dist = visited.get(nid).copied().unwrap_or(0);
         if let Some(rec) = mdata.records.get(nid.as_str()) {
-            let summary = rec
-                .record
+            let record_map = mdata.resolve_record_map(rec);
+            let summary = record_map
                 .get("summary")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
@@ -477,18 +531,6 @@ fn tool_get_ego(
         }
     }
 
-    let mut edge_id_set: HashSet<String> = HashSet::new();
-    for nid in &node_ids {
-        if let Some(edges) = mdata.incident_edges.get(nid.as_str()) {
-            for edge in edges {
-                if visited.contains_key(edge.src.as_str())
-                    && visited.contains_key(edge.dst.as_str())
-                {
-                    edge_id_set.insert(edge.id.clone());
-                }
-            }
-        }
-    }
     let mut edge_ids: Vec<String> = edge_id_set.into_iter().collect();
     edge_ids.sort();
 

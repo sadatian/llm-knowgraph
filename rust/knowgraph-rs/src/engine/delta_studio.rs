@@ -12,14 +12,14 @@ pub use knowgraph_core::delta_studio::{
 pub fn validate_and_preview_delta(draft: &DeltaDraftRequest, store: &CompiledStore) -> Value {
     let target_graph = draft.target_graph.trim();
     let (canonical_state, existing_deltas) = if let Some(sdata) = store.slugs.get(target_graph) {
-        (Some(&sdata.canonical_state), sdata.parsed_deltas.as_slice())
+        (Some(sdata.resolve_canonical_state()), sdata.parsed_deltas.as_slice())
     } else {
         (None, &[][..])
     };
     validate_and_preview_delta_with_state(
         draft,
         store.raw_schema.as_ref(),
-        canonical_state,
+        canonical_state.as_deref(),
         existing_deltas,
     )
 }

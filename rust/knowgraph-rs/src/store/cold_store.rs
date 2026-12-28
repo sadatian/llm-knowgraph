@@ -32,8 +32,14 @@ pub struct CsrTopology {
     pub node_ids: Vec<String>,
     /// CSR row offsets of length `node_ids.len() + 1`.
     pub offsets: Vec<u32>,
-    /// Packed outgoing neighbor node indices.
+    /// Packed neighbor node indices.
     pub neighbors: Vec<u32>,
+    /// Interned external edge identifiers indexed by dense `u32` edge ID.
+    pub edge_ids: Vec<String>,
+    /// Parallel edge indices aligned with `neighbors` (empty when built via `from_edges`).
+    pub neighbor_edges: Vec<u32>,
+    /// True when `node_ids` is sorted and deduplicated, enabling `binary_search`.
+    sorted_nodes: bool,
 }
 
 impl CsrTopology {
@@ -72,15 +78,143 @@ impl CsrTopology {
             node_ids,
             offsets,
             neighbors,
+            edge_ids: Vec::new(),
+            neighbor_edges: Vec::new(),
+            sorted_nodes: false,
         }
     }
 
-    /// Returns the out-degree of `node_idx`, or `0` if `node_idx` is out of range.
+    /// Builds a dense undirected [`CsrTopology`] from node IDs and `(edge_id, src, dst)` tuples.
+    ///
+    /// Collects all `node_ids` plus any non-empty edge endpoints, sorts & deduplicates `node_ids`,
+    /// and populates parallel `neighbor_edges` indices pointing into `edge_ids`. Self-loops are
+    /// stored once on their incident node.
+    pub fn from_undirected_edges(
+        mut node_ids: Vec<String>,
+        edges: &[(String, String, String)],
+    ) -> Self {
+        for (_, src, dst) in edges {
+            if !src.is_empty() {
+                node_ids.push(src.clone());
+            }
+            if !dst.is_empty() {
+                node_ids.push(dst.clone());
+            }
+        }
+        node_ids.sort();
+        node_ids.dedup();
+
+        let num_nodes = node_ids.len();
+        let mut counts = vec![0u32; num_nodes];
+        let mut edge_ids = Vec::with_capacity(edges.len());
+        let mut resolved_edges: Vec<(u32, u32, u32)> = Vec::with_capacity(edges.len());
+
+        for (eid, src, dst) in edges {
+            if src.is_empty() || dst.is_empty() {
+                continue;
+            }
+            let Ok(src_idx) = node_ids.binary_search(src) else {
+                continue;
+            };
+            let Ok(dst_idx) = node_ids.binary_search(dst) else {
+                continue;
+            };
+            let e_idx = edge_ids.len() as u32;
+            edge_ids.push(eid.clone());
+            counts[src_idx] += 1;
+            if dst_idx != src_idx {
+                counts[dst_idx] += 1;
+            }
+            resolved_edges.push((src_idx as u32, dst_idx as u32, e_idx));
+        }
+
+        let mut offsets = Vec::with_capacity(num_nodes + 1);
+        let mut running = 0u32;
+        offsets.push(0);
+        for count in &counts {
+            running += *count;
+            offsets.push(running);
+        }
+
+        let mut neighbors = vec![0u32; running as usize];
+        let mut neighbor_edges = vec![0u32; running as usize];
+        let mut cursor = offsets[..num_nodes].to_vec();
+
+        for (src_idx, dst_idx, e_idx) in resolved_edges {
+            let s_pos = cursor[src_idx as usize] as usize;
+            neighbors[s_pos] = dst_idx;
+            neighbor_edges[s_pos] = e_idx;
+            cursor[src_idx as usize] += 1;
+
+            if dst_idx != src_idx {
+                let d_pos = cursor[dst_idx as usize] as usize;
+                neighbors[d_pos] = src_idx;
+                neighbor_edges[d_pos] = e_idx;
+                cursor[dst_idx as usize] += 1;
+            }
+        }
+
+        Self {
+            node_ids,
+            offsets,
+            neighbors,
+            edge_ids,
+            neighbor_edges,
+            sorted_nodes: true,
+        }
+    }
+
+    /// Returns the dense node index for `id`, using binary search when `node_ids` is sorted.
+    pub fn node_index(&self, id: &str) -> Option<u32> {
+        if self.sorted_nodes {
+            self.node_ids
+                .binary_search_by(|s| s.as_str().cmp(id))
+                .ok()
+                .map(|i| i as u32)
+        } else {
+            self.node_ids
+                .iter()
+                .position(|s| s == id)
+                .map(|i| i as u32)
+        }
+    }
+
+    /// Returns the external node ID for a dense `idx`.
+    pub fn node_id(&self, idx: u32) -> Option<&str> {
+        self.node_ids.get(idx as usize).map(String::as_str)
+    }
+
+    /// Returns the external edge ID for a dense `idx`.
+    pub fn edge_id(&self, idx: u32) -> Option<&str> {
+        self.edge_ids.get(idx as usize).map(String::as_str)
+    }
+
+    /// Iterates `(neighbor_node_idx, edge_idx)` pairs incident to `node_idx`.
+    pub fn incident_entries(&self, node_idx: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let idx = node_idx as usize;
+        let (start, end) = if idx + 1 < self.offsets.len() {
+            (self.offsets[idx] as usize, self.offsets[idx + 1] as usize)
+        } else {
+            (0, 0)
+        };
+        let nbrs = &self.neighbors[start..end];
+        let eidxs = if self.neighbor_edges.len() == self.neighbors.len() {
+            &self.neighbor_edges[start..end]
+        } else {
+            &[]
+        };
+        nbrs.iter()
+            .copied()
+            .enumerate()
+            .map(move |(i, nbr)| (nbr, eidxs.get(i).copied().unwrap_or(u32::MAX)))
+    }
+
+    /// Returns the out-degree (or undirected degree) of `node_idx`, or `0` if out of range.
     pub fn degree(&self, node_idx: u32) -> usize {
         self.neighbors_of(node_idx).len()
     }
 
-    /// Returns the outgoing neighbor slice for `node_idx`, or an empty slice if out of range.
+    /// Returns the neighbor slice for `node_idx`, or an empty slice if out of range.
     pub fn neighbors_of(&self, node_idx: u32) -> &[u32] {
         let idx = node_idx as usize;
         if idx + 1 >= self.offsets.len() {
@@ -123,6 +257,31 @@ pub trait ColdRecordStore: Send + Sync + std::fmt::Debug {
 
     /// Searches stored records for `query` and returns up to `limit` matching record IDs.
     fn search(&self, query: &str, limit: usize) -> Vec<String>;
+
+    /// Searches stored records for `query` and returns up to `limit` `(record_id, rank)` pairs,
+    /// where lower (more negative) rank indicates a better match (matching SQLite FTS5 `bm25()`).
+    fn search_scored(&self, query: &str, limit: usize) -> Vec<(String, f64)> {
+        self.search(query, limit)
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| (id, -(1.0 / (i + 1) as f64)))
+            .collect()
+    }
+
+    /// Returns up to `limit` stored record IDs in deterministic order.
+    fn list_ids(&self, _limit: usize) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Stores a batch of `(record_id, delta_state)` metadata entries alongside payloads.
+    fn put_delta_states(&self, _items: &[(&str, &str)]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Retrieves the stored `delta_state` for `id`, if recorded.
+    fn get_delta_state(&self, _id: &str) -> Option<String> {
+        None
+    }
 
     /// Returns the short backend identifier (e.g. `"in-memory"` or `"sqlite"`).
     fn backend_name(&self) -> &'static str;
@@ -210,6 +369,17 @@ impl ColdRecordStore for InMemoryColdStore {
         matches.sort();
         matches.truncate(limit);
         matches
+    }
+
+    fn list_ids(&self, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let guard = self.records.read();
+        let mut ids: Vec<String> = guard.keys().cloned().collect();
+        ids.sort();
+        ids.truncate(limit);
+        ids
     }
 
     fn backend_name(&self) -> &'static str {
@@ -367,6 +537,10 @@ impl SqliteColdStore {
                  id TEXT PRIMARY KEY NOT NULL,
                  payload TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS record_meta (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 delta_state TEXT NOT NULL
+             );
              CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
                  id,
                  title,
@@ -412,7 +586,7 @@ impl SqliteColdStore {
 
     fn format_fts5_query(raw: &str) -> Option<String> {
         let terms: Vec<String> = raw
-            .split_whitespace()
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
             .filter(|t| !t.is_empty())
             .map(|token| {
                 let escaped = token.replace('"', "\"\"");
@@ -510,6 +684,13 @@ impl ColdRecordStore for SqliteColdStore {
     }
 
     fn search(&self, query: &str, limit: usize) -> Vec<String> {
+        self.search_scored(query, limit)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    fn search_scored(&self, query: &str, limit: usize) -> Vec<(String, f64)> {
         if limit == 0 {
             return Vec::new();
         }
@@ -521,17 +702,70 @@ impl ColdRecordStore for SqliteColdStore {
             return Vec::new();
         };
         let Ok(mut stmt) = conn.prepare_cached(
-            "SELECT id FROM records_fts WHERE records_fts MATCH ?1 ORDER BY bm25(records_fts) LIMIT ?2",
+            "SELECT id, bm25(records_fts) FROM records_fts WHERE records_fts MATCH ?1 ORDER BY bm25(records_fts) LIMIT ?2",
         ) else {
             return Vec::new();
         };
         let rows = stmt.query_map(rusqlite::params![fts_query, limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        });
+        match rows {
+            Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn list_ids(&self, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let guard = self.conn.lock();
+        let Some(conn) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare_cached("SELECT id FROM records ORDER BY id LIMIT ?1")
+        else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map(rusqlite::params![limit as i64], |row| {
             row.get::<_, String>(0)
         });
         match rows {
             Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    fn put_delta_states(&self, items: &[(&str, &str)]) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.conn.lock();
+        let conn = guard.as_mut().ok_or_else(|| "cold store closed".to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO record_meta (id, delta_state) VALUES (?1, ?2)",
+                )
+                .map_err(|e| e.to_string())?;
+            for &(id, delta_state) in items {
+                stmt.execute(rusqlite::params![id, delta_state])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    fn get_delta_state(&self, id: &str) -> Option<String> {
+        let guard = self.conn.lock();
+        let conn = guard.as_ref()?;
+        conn.query_row(
+            "SELECT delta_state FROM record_meta WHERE id = ?1",
+            rusqlite::params![id],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
     }
 
     fn backend_name(&self) -> &'static str {
@@ -718,5 +952,80 @@ mod tests {
             !db_path.exists(),
             "temp sqlite file must be unlinked cleanly after Connection drop"
         );
+    }
+
+    #[test]
+    fn csr_topology_from_undirected_edges_handles_lookup_and_self_loops() {
+        let node_ids = vec!["node:c".to_string(), "node:a".to_string()];
+        let edges = vec![
+            (
+                "edge:ab".to_string(),
+                "node:a".to_string(),
+                "node:b".to_string(),
+            ),
+            (
+                "edge:aa".to_string(),
+                "node:a".to_string(),
+                "node:a".to_string(),
+            ),
+            ("edge:skip".to_string(), String::new(), "node:c".to_string()),
+        ];
+        let topo = CsrTopology::from_undirected_edges(node_ids, &edges);
+        assert_eq!(topo.node_ids, vec!["node:a", "node:b", "node:c"]);
+
+        let ia = topo.node_index("node:a").unwrap();
+        let ib = topo.node_index("node:b").unwrap();
+        let ic = topo.node_index("node:c").unwrap();
+        assert_eq!(topo.node_index("missing"), None);
+        assert_eq!(topo.node_id(ib), Some("node:b"));
+        assert_eq!(topo.edge_id(0), Some("edge:ab"));
+        assert_eq!(topo.edge_id(1), Some("edge:aa"));
+        assert_eq!(topo.degree(ia), 2); // ab + single self-loop aa
+        assert_eq!(topo.degree(ib), 1);
+        assert_eq!(topo.degree(ic), 0);
+
+        let inc_a: Vec<(&str, &str)> = topo
+            .incident_entries(ia)
+            .map(|(n, e)| (topo.node_id(n).unwrap(), topo.edge_id(e).unwrap()))
+            .collect();
+        assert_eq!(inc_a, vec![("node:b", "edge:ab"), ("node:a", "edge:aa")]);
+    }
+
+    #[cfg(feature = "sqlite-cold-store")]
+    #[test]
+    fn sqlite_cold_store_search_scored_list_ids_delta_states_and_punctuation() {
+        let store = SqliteColdStore::open_in_memory().expect("open in-memory sqlite");
+        let items = vec![
+            (
+                "concept:a",
+                r#"{"record_type":"node","id":"concept:a","label":"Alpha-One","summary":"foo-bar quantum"}"#,
+            ),
+            (
+                "concept:b",
+                r#"{"record_type":"node","id":"concept:b","label":"Beta Two","summary":"delta payload"}"#,
+            ),
+        ];
+        store.put_batch(&items).unwrap();
+        store
+            .put_delta_states(&[("concept:a", "base"), ("concept:b", "added")])
+            .unwrap();
+
+        assert_eq!(store.list_ids(10), vec!["concept:a", "concept:b"]);
+        assert_eq!(store.list_ids(1), vec!["concept:a"]);
+        assert_eq!(store.list_ids(0), Vec::<String>::new());
+
+        assert_eq!(store.get_delta_state("concept:a").as_deref(), Some("base"));
+        assert_eq!(store.get_delta_state("concept:b").as_deref(), Some("added"));
+        assert_eq!(store.get_delta_state("missing"), None);
+
+        let scored = store.search_scored("quantum", 10);
+        assert_eq!(scored.len(), 1);
+        assert_eq!(scored[0].0, "concept:a");
+        assert!(scored[0].1 <= 0.0, "FTS5 bm25() score must be <= 0.0");
+
+        // Queries with colons, quotes, and hyphens must never produce FTS5 syntax errors.
+        assert_eq!(store.search("concept:a", 10), vec!["concept:a".to_string()]);
+        assert_eq!(store.search("\"foo-bar\"", 10), vec!["concept:a".to_string()]);
+        assert!(store.search(":::---\"\"*", 10).is_empty());
     }
 }

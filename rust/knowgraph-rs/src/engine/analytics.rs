@@ -12,6 +12,75 @@ use crate::store::compiled::{CompiledSlug, CompiledStore, ModeData};
 pub fn extract_ego(mdata: &ModeData, node_id: &str, hops: usize) -> Value {
     let max_hops = if hops >= 2 { 2 } else { 1 };
 
+    if let Some(ref csr) = mdata.csr_topology {
+        let Some(start) = csr.node_index(node_id) else {
+            let mut distances = HashMap::new();
+            distances.insert(node_id.to_string(), 0usize);
+            return json!({
+                "center": node_id,
+                "hops": max_hops,
+                "node_ids": [node_id],
+                "edge_ids": [],
+                "distances": distances,
+            });
+        };
+
+        let n = csr.node_ids.len();
+        let mut dists = vec![usize::MAX; n];
+        dists[start as usize] = 0;
+        let mut visited_nodes: Vec<u32> = vec![start];
+        let mut queue: VecDeque<(u32, usize)> = VecDeque::new();
+        queue.push_back((start, 0));
+
+        while let Some((cur, d)) = queue.pop_front() {
+            if d >= max_hops {
+                continue;
+            }
+            for &nxt in csr.neighbors_of(cur) {
+                let ni = nxt as usize;
+                if dists[ni] == usize::MAX {
+                    dists[ni] = d + 1;
+                    visited_nodes.push(nxt);
+                    queue.push_back((nxt, d + 1));
+                }
+            }
+        }
+
+        let mut edge_idx_set: HashSet<u32> = HashSet::new();
+        for &u in &visited_nodes {
+            for (nbr, eidx) in csr.incident_entries(u) {
+                if eidx != u32::MAX && dists[nbr as usize] != usize::MAX {
+                    edge_idx_set.insert(eidx);
+                }
+            }
+        }
+
+        visited_nodes.sort_unstable();
+        let mut node_ids = Vec::with_capacity(visited_nodes.len());
+        let mut distances: HashMap<String, usize> = HashMap::with_capacity(visited_nodes.len());
+        for idx in visited_nodes {
+            if let Some(nid) = csr.node_id(idx) {
+                node_ids.push(nid.to_string());
+                distances.insert(nid.to_string(), dists[idx as usize]);
+            }
+        }
+        node_ids.sort();
+
+        let mut edge_ids: Vec<String> = edge_idx_set
+            .into_iter()
+            .filter_map(|eidx| csr.edge_id(eidx).map(|s| s.to_string()))
+            .collect();
+        edge_ids.sort();
+
+        return json!({
+            "center": node_id,
+            "hops": max_hops,
+            "node_ids": node_ids,
+            "edge_ids": edge_ids,
+            "distances": distances,
+        });
+    }
+
     let mut visited: HashMap<String, usize> = HashMap::new();
     visited.insert(node_id.to_string(), 0);
     let mut queue = VecDeque::new();
@@ -65,6 +134,69 @@ pub fn find_shortest_path(mdata: &ModeData, source_id: &str, target_id: &str) ->
             "length": 0,
             "node_ids": [source_id],
             "edge_ids": [],
+        });
+    }
+
+    if let Some(ref csr) = mdata.csr_topology {
+        let (Some(src), Some(dst)) = (csr.node_index(source_id), csr.node_index(target_id)) else {
+            return json!({
+                "found": false,
+                "length": -1,
+                "node_ids": [],
+                "edge_ids": [],
+            });
+        };
+
+        let n = csr.node_ids.len();
+        let mut parent: Vec<Option<(u32, u32)>> = vec![None; n];
+        let mut visited = vec![false; n];
+        visited[src as usize] = true;
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        queue.push_back(src);
+        let mut found = false;
+
+        while let Some(cur) = queue.pop_front() {
+            for (nxt, eidx) in csr.incident_entries(cur) {
+                let ni = nxt as usize;
+                if !visited[ni] {
+                    visited[ni] = true;
+                    parent[ni] = Some((cur, eidx));
+                    if nxt == dst {
+                        found = true;
+                        queue.clear();
+                        break;
+                    }
+                    queue.push_back(nxt);
+                }
+            }
+        }
+
+        if !found {
+            return json!({
+                "found": false,
+                "length": -1,
+                "node_ids": [],
+                "edge_ids": [],
+            });
+        }
+
+        let mut node_path = vec![csr.node_id(dst).unwrap_or(target_id).to_string()];
+        let mut edge_path = Vec::new();
+        let mut cur = dst;
+        while cur != src {
+            let (prev, eidx) = parent[cur as usize].unwrap();
+            node_path.push(csr.node_id(prev).unwrap_or("").to_string());
+            edge_path.push(csr.edge_id(eidx).unwrap_or("").to_string());
+            cur = prev;
+        }
+        node_path.reverse();
+        edge_path.reverse();
+
+        return json!({
+            "found": true,
+            "length": edge_path.len(),
+            "node_ids": node_path,
+            "edge_ids": edge_path,
         });
     }
 
@@ -128,8 +260,9 @@ pub fn replay_graph_up_to(
 ) -> Value {
     let total_deltas = sdata.parsed_deltas.len();
     let clamped = up_to_delta.min(total_deltas);
+    let canon = sdata.resolve_canonical_state();
     let replayed = fold_graph_with_deltas(
-        &sdata.canonical_state,
+        canon.as_ref(),
         &sdata.parsed_deltas,
         store.raw_schema.as_ref(),
         Some(clamped),
