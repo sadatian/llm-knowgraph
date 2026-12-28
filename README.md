@@ -361,7 +361,7 @@ jobs:
 
 ## REST API Reference (`/api/v1`)
 
-Both runtimes expose health/observability probes (`/healthz`, `/readyz`, `/metrics` on `knowgraph-rs`), 18 core `/api/v1` endpoints, and 8 Google Drive OAuth / directory-picker endpoints (26 `/api/v1` endpoints total). All endpoints are strictly read-only (`POST /reload` only refreshes `.knowgraph_cache/`; `POST /delta-studio/validate` runs in memory). Cache-backed endpoints emit `ETag` headers (`304 Not Modified` on match) and negotiate `Content-Encoding: br` / `gzip` from pre-compressed artifacts.
+`knowgraph-rs` exposes health/observability probes (`/healthz`, `/readyz`, `/metrics`), 18 core `/api/v1` endpoints, and 8 Google Drive OAuth / directory-picker endpoints (26 `/api/v1` endpoints total). All endpoints are strictly read-only (`POST /reload` only refreshes the compiled in-memory store; `POST /delta-studio/validate` runs in memory). Cache-backed endpoints emit `ETag` headers (`304 Not Modified` on match) and negotiate `Content-Encoding: br` / `gzip` from pre-compressed artifacts.
 
 ### Health & Observability Probes
 
@@ -490,7 +490,7 @@ node scripts/frontend-smoke.mjs
 | `KNOWGRAPH_GDRIVE_CLIENT_ID`, `_CLIENT_SECRET`, `_REDIRECT_URI`, `KNOWGRAPH_SESSION_SECRET`, `KNOWGRAPH_COOKIE_SECURE` | Multi-tenant browser OAuth (redirect URI must be `<public-url>/api/v1/auth/gdrive/callback`) |
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Optional encrypted-at-rest multi-replica session store (unlocks `maxScale > 1`) |
 
-Health probes for both runtimes: `/healthz` (liveness) and `/readyz` (readiness). See [`.env.example`](.env.example) for the full list.
+Health probes: `/healthz` (liveness) and `/readyz` (readiness). See [`.env.example`](.env.example) for the full list.
 
 ### 1. Dev deployment (local)
 
@@ -559,7 +559,7 @@ Starting with **`v3.0.0`**, this repository maintains a single lockstep version 
 
 ## Design Principles & Non-Goals
 
-- **Strictly Read-Only Data Store:** No endpoint, CLI command, or UI action ever writes to `knowledge-graphs/`. All generated artifacts stay inside `.knowgraph_cache/` or are downloaded by the user from Delta Draft Studio.
+- **Strictly Read-Only Data Store:** No endpoint, CLI command, or UI action ever writes to `knowledge-graphs/`. All compiled state stays in memory (with optional private temp SQLite cold-store offloading) and Delta Draft Studio artifacts are downloaded by the user.
 - **No External Database Daemon:** In-memory compiled store (optional embedded WAL SQLite cold store) + pre-serialized slim JSON delivers sub-millisecond reads without operating Neo4j or Postgres.
 - **No Frontend Build Toolchain:** Vanilla ES modules + self-hosted vendored `/static/vendor/` bundles keep the `knowgraph-rs serve` workflow zero-build with strict `script-src 'self'` CSP.
 

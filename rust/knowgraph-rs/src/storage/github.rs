@@ -136,7 +136,7 @@ impl GitHubStorageBackend {
     fn apply_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let req = req
             .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "knowgraph-rs/3.0")
+            .header("User-Agent", concat!("knowgraph-rs/", env!("CARGO_PKG_VERSION")))
             .header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(ref tok) = self.token {
             req.bearer_auth(tok)
