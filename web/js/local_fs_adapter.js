@@ -1109,7 +1109,7 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
     health: () => ({
       status: "ok",
       ready: true,
-      version: "3.0.0-local",
+      version: "4.0.0-local",
       cache_hit: false,
       last_build_ms: elapsedMs,
       slug_count: allSlugs.length,
