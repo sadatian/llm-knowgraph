@@ -290,11 +290,13 @@ class SecurityHeadersMiddleware:
         require_auth: bool,
         session_manager: SessionManager,
         rate_limiter: _TokenBucketRateLimiter,
+        trust_proxy: bool = False,
     ) -> None:
         self.app = app
         self.require_auth = require_auth
         self.session_manager = session_manager
         self.rate_limiter = rate_limiter
+        self.trust_proxy = trust_proxy
 
     @staticmethod
     def _apply_headers(raw_headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
@@ -340,10 +342,11 @@ class SecurityHeadersMiddleware:
         rule = _rate_limit_rule(method, path)
         if rule is not None:
             rule_name, capacity, refill_per_sec = rule
-            if sid_cookie:
-                client_key = f"sid:{sid_cookie}"
+            verified_sid = self.session_manager.unsign(sid_cookie) if sid_cookie else None
+            if verified_sid:
+                client_key = f"sid:{verified_sid}"
             else:
-                xff = req_headers.get("x-forwarded-for", "")
+                xff = req_headers.get("x-forwarded-for", "") if self.trust_proxy else ""
                 if xff:
                     client_key = f"ip:{xff.split(',')[0].strip()}"
                 else:
@@ -486,11 +489,21 @@ def create_app(
                     debounce_ms=cfg.watch_interval_ms,
                 )
             )
+        async def _reaper_loop() -> None:
+            while not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=60.0)
+                    break
+                except TimeoutError:
+                    session_manager.prune_expired()
+                    tenant_manager.reap_idle()
+
+        reaper_task: asyncio.Task[None] = asyncio.create_task(_reaper_loop())
         try:
             yield
         finally:
             stop_event.set()
-            for task in (init_task, watch_task):
+            for task in (init_task, watch_task, reaper_task):
                 if task is not None and not task.done():
                     task.cancel()
                     try:
@@ -525,6 +538,7 @@ def create_app(
         require_auth=cfg.require_auth,
         session_manager=session_manager,
         rate_limiter=rate_limiter,
+        trust_proxy=cfg.trust_proxy,
     )
 
     app.state.config = cfg

@@ -109,6 +109,17 @@ class SessionManager:
             return None
         return val
 
+    def unsign(self, signed: str | None) -> str | None:
+        """Verify HMAC-SHA256 cookie signature and return the unsigned payload, or None."""
+        return self._unsign(signed)
+
+    def prune_expired(self) -> list[str]:
+        """Prune expired sessions and OAuth states, notifying tenant cache callbacks."""
+        with self._lock:
+            orphaned = self._prune_locked(time.time())
+        self._notify_expired(orphaned)
+        return orphaned
+
     def _prune_locked(self, now: float) -> list[str]:
         expired_states = [
             st for st, obj in self._pending.items() if now - obj.created_at > _OAUTH_STATE_TTL_S

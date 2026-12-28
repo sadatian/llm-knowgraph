@@ -13,7 +13,7 @@ authors = [{ name = "Dan Sadatian" }]
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn>=0.32.0",
-    "uvloop>=0.21.0",
+    "uvloop>=0.21.0; sys_platform != 'win32'",
     "httptools>=0.6.4",
     "pydantic>=2.9.0",
     "orjson>=3.10.0",

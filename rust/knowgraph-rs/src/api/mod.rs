@@ -138,6 +138,7 @@ pub struct AppState {
     pub rate_limiter: TokenBucketLimiter,
     pub ready: AtomicBool,
     pub build_error: RwLock<Option<String>>,
+    pub adc_only: bool,
 }
 
 pub fn build_http_client() -> reqwest::Client {
@@ -257,7 +258,40 @@ pub async fn init_app_state(config: AppConfig, auto_build: bool) -> Arc<AppState
         rate_limiter: TokenBucketLimiter::default(),
         ready: AtomicBool::new(initial_ready),
         build_error: RwLock::new(initial_error),
+        adc_only,
     })
+}
+
+/// Run the deferred initial AOT build when `KNOWGRAPH_LAZY_BUILD=true`.
+/// If `adc_only` (headless GDrive without explicit token) fails because Cloud ADC
+/// credentials are unavailable, clears `default_context` and transitions `/readyz`
+/// cleanly to `200` (`status: "auth_required"`) matching Python startup behavior.
+pub async fn run_lazy_initial_build(state: Arc<AppState>) {
+    if let Some(def_ctx) = state.tenant_manager.default_context() {
+        match def_ctx.store_handle.build(false).await {
+            Ok(rep) => {
+                tracing::info!(
+                    "Background AOT build ready: {} slug(s) in {:.2} ms",
+                    rep.total_slugs,
+                    rep.elapsed_ms
+                );
+                state.ready.store(true, Ordering::Relaxed);
+            }
+            Err(e) => {
+                if state.adc_only {
+                    tracing::warn!(
+                        "Background Cloud ADC Google Drive backend failed ({e}); falling back to auth_required."
+                    );
+                    state.tenant_manager.clear_default_context();
+                    *state.build_error.write() = None;
+                    state.ready.store(true, Ordering::Relaxed);
+                } else {
+                    tracing::error!("Background initial AOT build failed: {e}");
+                    *state.build_error.write() = Some(e.0);
+                }
+            }
+        }
+    }
 }
 
 pub fn create_router(state: Arc<AppState>) -> Router {
@@ -344,19 +378,32 @@ async fn rate_limit_middleware(
 ) -> Response {
     if let Some((rule, capacity, refill_per_sec)) = rate_limit_rule(req.method(), req.uri().path())
     {
-        let key = if let Some(sid) =
-            extract_cookie(req.headers(), SESSION_COOKIE).filter(|s| !s.is_empty())
+        let raw_cookie = extract_cookie(req.headers(), SESSION_COOKIE);
+        let key = if let Some(verified_sid) = state.session_manager.unsign(raw_cookie.as_deref()) {
+            format!("sid:{verified_sid}")
+        } else if state.config.trust_proxy {
+            if let Some(xff) = req
+                .headers()
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("ip:{xff}")
+            } else if let Some(addr) = req
+                .extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            {
+                format!("ip:{}", addr.0.ip())
+            } else {
+                "ip:unknown".to_string()
+            }
+        } else if let Some(addr) = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         {
-            format!("sid:{sid}")
-        } else if let Some(xff) = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            format!("ip:{xff}")
+            format!("ip:{}", addr.0.ip())
         } else {
             "ip:unknown".to_string()
         };
@@ -489,7 +536,7 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     let is_ready = state.ready.load(Ordering::Relaxed)
         || state
             .tenant_manager
-            .default_context
+            .default_context()
             .as_ref()
             .and_then(|c| c.store_handle.load())
             .is_some();
@@ -703,8 +750,8 @@ pub async fn resolve_context(
         }
     }
 
-    if let Some(ref def) = state.tenant_manager.default_context {
-        return Ok(Some(Arc::clone(def)));
+    if let Some(def) = state.tenant_manager.default_context() {
+        return Ok(Some(def));
     }
 
     if require_ready {
@@ -755,8 +802,11 @@ pub fn set_cookie_header(
     HeaderValue::from_str(&s).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
-pub fn delete_cookie_header(name: &str, path: &str) -> HeaderValue {
-    let s = format!("{name}=; Max-Age=0; Path={path}; HttpOnly; SameSite=Lax");
+pub fn delete_cookie_header(name: &str, path: &str, secure: bool) -> HeaderValue {
+    let mut s = format!("{name}=; Max-Age=0; Path={path}; HttpOnly; SameSite=Lax");
+    if secure {
+        s.push_str("; Secure");
+    }
     HeaderValue::from_str(&s).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 

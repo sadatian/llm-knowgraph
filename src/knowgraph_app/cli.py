@@ -191,7 +191,10 @@ def _cmd_gdrive_auth(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="knowgraph", description="knowgraph-app v2.0 read-only AOT explorer & auditor")
+    parser = argparse.ArgumentParser(
+        prog="knowgraph",
+        description=f"knowgraph-app v{__version__} read-only AOT explorer & auditor",
+    )
     parser.add_argument("--version", action="version", version=f"knowgraph-app {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 

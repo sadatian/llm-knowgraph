@@ -431,10 +431,31 @@ async fn test_github_storage_backend_mock_http_caching_and_blob_decoding() {
     assert_eq!(files1.len(), 2);
     assert_eq!(files1[0].relpath, "graphs/demo.jsonl");
     assert_eq!(files1[0].checksum.as_deref(), Some("blob_demo"));
+    assert_eq!(files1[0].mime_type, "application/x-ndjson");
     assert_eq!(files1[1].relpath, "schema.json");
     assert_eq!(files1[1].checksum.as_deref(), Some("blob_schema"));
+    assert_eq!(files1[1].mime_type, "application/json");
 
-    // 2. Second list_files with unchanged commit SHA hits commit endpoint but reuses cached tree
+    // 2. Multi-file cold read_bytes MUST reuse cached tree without extra /commits/{ref} calls (exactly 1 total)
+    let decoded = backend
+        .read_bytes("graphs/demo.jsonl")
+        .await
+        .expect("read_bytes demo.jsonl");
+    assert_eq!(String::from_utf8(decoded).unwrap(), demo_jsonl);
+    let decoded_schema = backend
+        .read_bytes("schema.json")
+        .await
+        .expect("read_bytes schema.json");
+    assert_eq!(String::from_utf8(decoded_schema).unwrap(), schema_json);
+    assert_eq!(
+        mock_state.commits_hits.load(Ordering::SeqCst),
+        1,
+        "multi-file cold build must issue exactly 1 /commits call (no N+1)"
+    );
+    assert_eq!(mock_state.trees_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock_state.blobs_hits.load(Ordering::SeqCst), 2);
+
+    // 3. Second list_files with unchanged commit SHA hits commit endpoint but reuses cached tree
     let files2 = backend.list_files().await.expect("second list_files");
     assert_eq!(files2.len(), 2);
     assert_eq!(mock_state.commits_hits.load(Ordering::SeqCst), 2);
@@ -444,19 +465,10 @@ async fn test_github_storage_backend_mock_http_caching_and_blob_decoding() {
         "unchanged commit SHA must reuse cached tree without refetching"
     );
 
-    // 3. read_bytes decodes multiline base64 blob and reuses cached tree
-    let decoded = backend
-        .read_bytes("graphs/demo.jsonl")
-        .await
-        .expect("read_bytes demo.jsonl");
-    assert_eq!(String::from_utf8(decoded).unwrap(), demo_jsonl);
-    assert_eq!(mock_state.trees_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(mock_state.blobs_hits.load(Ordering::SeqCst), 1);
-
     // 4. Missing file returns StorageError without hitting blob endpoint
     let err = backend.read_bytes("graphs/missing.jsonl").await;
     assert!(err.is_err());
-    assert_eq!(mock_state.blobs_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock_state.blobs_hits.load(Ordering::SeqCst), 2);
 
     // 5. Advancing commit SHA invalidates tree cache and triggers fresh tree fetch
     *mock_state.commit_sha.lock().unwrap() = "commit-sha-v2".to_string();
@@ -465,6 +477,99 @@ async fn test_github_storage_backend_mock_http_caching_and_blob_decoding() {
     assert_eq!(mock_state.trees_hits.load(Ordering::SeqCst), 2);
 
     server_handle.abort();
+
+    // 6. Truncated tree payload (truncated: true) MUST return an explicit StorageError
+    let trunc_router = Router::new()
+        .route(
+            "/repos/{owner}/{repo}/commits/{git_ref}",
+            get(|| async { Json(json!({ "sha": "trunc-sha" })) }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/git/trees/{sha}",
+            get(|| async {
+                Json(json!({
+                    "sha": "trunc-sha",
+                    "truncated": true,
+                    "tree": []
+                }))
+            }),
+        );
+    let (trunc_base, trunc_handle) = spawn_mock_server(trunc_router).await;
+    let trunc_backend = GitHubStorageBackend::new(
+        reqwest::Client::new(),
+        "acme",
+        "huge-repo",
+        "main",
+        "knowledge-graphs",
+        None,
+    )
+    .with_api_base(&trunc_base);
+    let trunc_err = trunc_backend
+        .list_files()
+        .await
+        .expect_err("truncated tree must return StorageError");
+    assert!(
+        trunc_err.0.contains("truncated"),
+        "expected truncated error message, got: {}",
+        trunc_err.0
+    );
+    trunc_handle.abort();
+}
+
+#[tokio::test]
+async fn test_lazy_build_cloud_adc_fallback_transitions_to_ready_auth_required() {
+    use knowgraph_rs::api::run_lazy_initial_build;
+    use knowgraph_rs::config::BackendType;
+
+    // Headless GDrive with folder_id + lazy_build=true and NO explicit token/credentials -> adc_only
+    let cfg = AppConfig {
+        backend: BackendType::GDrive,
+        headless: true,
+        lazy_build: true,
+        gdrive_folder_id: Some("mock-folder-id-123".to_string()),
+        gdrive_token: PathBuf::from("/nonexistent/token.json"),
+        gdrive_token_json: None,
+        gdrive_service_account: None,
+        ..AppConfig::default()
+    };
+    let state = init_app_state(cfg, true).await;
+    assert!(state.adc_only);
+    assert!(state.tenant_manager.has_default_context());
+
+    // Simulate background lazy build failing because Cloud ADC metadata server is absent
+    run_lazy_initial_build(Arc::clone(&state)).await;
+
+    assert!(
+        !state.tenant_manager.has_default_context(),
+        "default_context must be cleared on adc_only failure"
+    );
+    assert!(state.build_error.read().is_none());
+
+    let app = create_router(state);
+    let r_ready = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ready.status(), StatusCode::OK);
+
+    let r_health = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_health.status(), StatusCode::OK);
+    let health = body_json(r_health).await;
+    assert_eq!(health["status"], "auth_required");
 }
 
 // ===========================================================================
@@ -663,7 +768,8 @@ async fn test_upstash_redis_session_store_encryption_tamper_and_cross_replica_ha
         Some(cluster_secret),
         600,
         GDriveOAuthClient::new(None, short_oauth_client.clone()),
-    );
+    )
+    .with_local_cache_ttl(Duration::ZERO);
     let store_a = Arc::new(UpstashRedisSessionStore::new(
         http_client.clone(),
         base_url.clone(),
@@ -676,7 +782,8 @@ async fn test_upstash_redis_session_store_encryption_tamper_and_cross_replica_ha
         Some(cluster_secret),
         600,
         GDriveOAuthClient::new(None, short_oauth_client),
-    );
+    )
+    .with_local_cache_ttl(Duration::ZERO);
     let store_b = Arc::new(UpstashRedisSessionStore::new(
         http_client,
         base_url,
@@ -684,6 +791,19 @@ async fn test_upstash_redis_session_store_encryption_tamper_and_cross_replica_ha
         replica_b.secret_bytes(),
     ));
     replica_b.set_external_store(store_b);
+
+    // Cross-replica OAuth PKCE: /login on Replica A -> /callback on Replica B
+    let (oauth_state, _challenge, tx_cookie) = replica_a.create_oauth_transaction().await;
+    let consumed_b = replica_b
+        .consume_oauth_transaction(&oauth_state, Some(&tx_cookie))
+        .await
+        .expect("Replica B must consume PKCE transaction created on Replica A");
+    assert_eq!(consumed_b.state, oauth_state);
+    // Replay on Replica A must fail
+    assert!(replica_a
+        .consume_oauth_transaction(&oauth_state, Some(&tx_cookie))
+        .await
+        .is_err());
 
     let (sess_a, signed_cookie) = replica_a.create_session(
         "sub-replica-user".to_string(),
@@ -694,7 +814,7 @@ async fn test_upstash_redis_session_store_encryption_tamper_and_cross_replica_ha
         Some("1//0g_replica_refresh_secret".to_string()),
         3600,
     );
-    // Explicitly await write-through persistence via set_selected_folder + set_active_mode
+    // Explicitly await write-through persistence via set_selected_folder (sets active_mode="gdrive")
     replica_a
         .set_selected_folder(
             &sess_a,
@@ -702,7 +822,6 @@ async fn test_upstash_redis_session_store_encryption_tamper_and_cross_replica_ha
             Some("Shared Team KG".to_string()),
         )
         .await;
-    replica_a.set_active_mode(&sess_a, "gdrive").await;
 
     // Verify encrypted-at-rest in mock Upstash
     {
@@ -736,7 +855,25 @@ async fn test_upstash_redis_session_store_encryption_tamper_and_cross_replica_ha
         assert_eq!(inner.active_mode, "gdrive");
     }
 
-    // Deleting on Replica B removes it from Upstash and invalidates subsequent lookups
+    // Mutate selected folder on Replica B -> Replica A immediately sees updated folder via revalidation
+    replica_b
+        .set_selected_folder(
+            &restored_b,
+            Some("drive-folder-88".to_string()),
+            Some("Updated KG".to_string()),
+        )
+        .await;
+    let refreshed_a = replica_a
+        .get_session(Some(&signed_cookie))
+        .await
+        .expect("Replica A should see updated session");
+    {
+        let inner = refreshed_a.inner.lock().await;
+        assert_eq!(inner.selected_folder_id.as_deref(), Some("drive-folder-88"));
+        assert_eq!(inner.selected_folder_name.as_deref(), Some("Updated KG"));
+    }
+
+    // Deleting on Replica B removes it from Upstash and invalidates Replica A promptly
     let deleted = replica_b.delete_session(Some(&signed_cookie)).await;
     assert!(deleted.is_some());
     assert!(
@@ -744,9 +881,10 @@ async fn test_upstash_redis_session_store_encryption_tamper_and_cross_replica_ha
         "deleting session on Replica B must delete key from Upstash"
     );
     assert!(replica_b.get_session(Some(&signed_cookie)).await.is_none());
-    assert!(mock_state.set_hits.load(Ordering::SeqCst) >= 2);
-    assert!(mock_state.get_hits.load(Ordering::SeqCst) >= 3);
-    assert!(mock_state.del_hits.load(Ordering::SeqCst) >= 2);
+    assert!(replica_a.get_session(Some(&signed_cookie)).await.is_none());
+    assert!(mock_state.set_hits.load(Ordering::SeqCst) >= 3);
+    assert!(mock_state.get_hits.load(Ordering::SeqCst) >= 4);
+    assert!(mock_state.del_hits.load(Ordering::SeqCst) >= 3);
 
     server_handle.abort();
 }

@@ -168,22 +168,30 @@ fn round_ms(us: u64) -> f64 {
     ((us as f64) / 1000.0 * 1000.0).round() / 1000.0
 }
 
-/// Read current process resident set size (RSS) in bytes from `/proc/self/statm` on Linux.
+/// Parse the `VmRSS:` line (in KiB) from Linux `/proc/self/status` and return bytes.
+pub fn parse_proc_status_vm_rss_bytes(status: &str) -> u64 {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let Some(kb_str) = rest.split_whitespace().next() else {
+                return 0;
+            };
+            return kb_str
+                .parse::<u64>()
+                .unwrap_or(0)
+                .saturating_mul(1024);
+        }
+    }
+    0
+}
+
+/// Read current process resident set size (RSS) in bytes from `/proc/self/status` (`VmRSS:`) on Linux.
 /// Returns `0` on non-Linux platforms or if unreadable.
 #[cfg(target_os = "linux")]
 pub fn process_resident_memory_bytes() -> u64 {
-    let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
         return 0;
     };
-    let mut parts = statm.split_whitespace();
-    let _total_pages = parts.next();
-    let Some(rss_pages_str) = parts.next() else {
-        return 0;
-    };
-    let Ok(rss_pages) = rss_pages_str.parse::<u64>() else {
-        return 0;
-    };
-    rss_pages.saturating_mul(4096)
+    parse_proc_status_vm_rss_bytes(&status)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -197,11 +205,19 @@ pub fn verify_metrics_bearer(headers: &HeaderMap, expected: &str) -> bool {
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let provided = auth_hdr
-        .strip_prefix("Bearer ")
-        .or_else(|| auth_hdr.strip_prefix("bearer "))
-        .map(str::trim)
-        .unwrap_or("");
+    let mut parts = auth_hdr.split_whitespace();
+    let Some(scheme) = parts.next() else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let Some(provided) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
     !provided.is_empty() && bool::from(provided.as_bytes().ct_eq(expected.as_bytes()))
 }
 
@@ -253,6 +269,13 @@ mod tests {
             HeaderValue::from_static("bearer secret-token"),
         );
         assert!(verify_metrics_bearer(&headers, "secret-token"));
+    }
+
+    #[test]
+    fn parse_proc_status_vm_rss_bytes_handles_any_page_size() {
+        let sample = "Name:\tknowgraph-rs\nVmPeak:\t  120000 kB\nVmSize:\t  100000 kB\nVmRSS:\t   16384 kB\nThreads:\t4\n";
+        assert_eq!(parse_proc_status_vm_rss_bytes(sample), 16_384 * 1024);
+        assert_eq!(parse_proc_status_vm_rss_bytes("Name:\tempty\n"), 0);
     }
 
     #[cfg(target_os = "linux")]

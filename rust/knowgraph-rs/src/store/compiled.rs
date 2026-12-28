@@ -123,7 +123,7 @@ pub struct ModeData {
     pub force_coords: HashMap<String, [f64; 2]>,
     pub node_ids: Vec<String>,
     pub skeleton_edges: Vec<(String, String, String)>, // (id, src, dst)
-    pub csr_topology: CsrTopology,
+    pub csr_topology: Option<CsrTopology>,
     pub cold_store: Option<Arc<dyn ColdRecordStore>>,
     lazy_layouts: LazyLayoutCache,
     pub audit_summary: Value,
@@ -155,19 +155,31 @@ impl ModeData {
         self.cold_store.as_ref().map(|cold| cold.search(query, limit))
     }
 
+    /// Non-blocking cache hit fast path for `get_skeleton`.
+    /// Returns `Some(PrecompressedBytes)` if `"force"` or if the requested secondary layout is already memoized.
+    pub fn try_get_cached_skeleton(&self, layout: &str) -> Option<PrecompressedBytes> {
+        match layout {
+            "force" => Some(self.force_skeleton.clone()),
+            "hierarchical" | "concentric" => self
+                .lazy_layouts
+                .read()
+                .get(layout)
+                .map(|(bytes, _)| bytes.clone()),
+            _ => None,
+        }
+    }
+
     /// Return precompressed skeleton bytes for the requested layout (`force`, `hierarchical`, `concentric`).
     /// `"force"` is computed AOT; `"hierarchical"` and `"concentric"` are computed and memoized lazily on first request.
     pub fn get_skeleton(&self, layout: &str, precompress: bool) -> Option<PrecompressedBytes> {
+        if let Some(cached) = self.try_get_cached_skeleton(layout) {
+            return Some(cached);
+        }
         let static_layout: &'static str = match layout {
-            "force" => return Some(self.force_skeleton.clone()),
             "hierarchical" => "hierarchical",
             "concentric" => "concentric",
             _ => return None,
         };
-
-        if let Some((bytes, _)) = self.lazy_layouts.read().get(static_layout) {
-            return Some(bytes.clone());
-        }
 
         // Compute outside the lock so concurrent readers are never blocked.
         let layout_edges: Vec<(String, String)> = self
@@ -211,6 +223,8 @@ impl CompiledSlug {
     }
 }
 
+const TOP_K_CACHE_MAX_ENTRIES: usize = 64;
+
 #[derive(Debug)]
 pub struct CompiledStore {
     pub fingerprint: RepoFingerprint,
@@ -226,6 +240,23 @@ pub struct CompiledStore {
     pub repo_audit: (Value, Vec<Value>),
     pub archive_index: Vec<Value>,
     pub search_index: Arc<SearchIndex>,
+    top_k_cache: RwLock<HashMap<String, Value>>,
+}
+
+impl CompiledStore {
+    pub fn get_cached_top_k(&self, key: &str) -> Option<Value> {
+        self.top_k_cache.read().get(key).cloned()
+    }
+
+    pub fn insert_cached_top_k(&self, key: String, val: Value) {
+        let mut guard = self.top_k_cache.write();
+        if guard.len() >= TOP_K_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+            if let Some(evict) = guard.keys().next().cloned() {
+                guard.remove(&evict);
+            }
+        }
+        guard.insert(key, val);
+    }
 }
 
 #[derive(Debug)]
@@ -1043,6 +1074,7 @@ impl StoreHandle {
                 repo_audit,
                 archive_index: archive_entries,
                 search_index,
+                top_k_cache: RwLock::new(HashMap::new()),
             };
             (store, report)
         })
@@ -1333,43 +1365,34 @@ fn build_mode_data(
         );
     }
 
-    // Build compact u32-interned CSR topology in RAM for fast graph traversals.
-    let node_idx_by_id: HashMap<&str, u32> = node_ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (id.as_str(), i as u32))
-        .collect();
-    let csr_edges: Vec<(u32, u32)> = skeleton_edges
-        .iter()
-        .filter_map(|(_, src, dst)| {
-            let s = *node_idx_by_id.get(src.as_str())?;
-            let d = *node_idx_by_id.get(dst.as_str())?;
-            Some((s, d))
-        })
-        .collect();
-    let csr_topology = CsrTopology::from_edges(node_ids.clone(), &csr_edges);
+    // CsrTopology is deferred to v4 WS-4.3 (analytics.rs rewiring); avoid dead RAM overhead in v3.
+    let csr_topology: Option<CsrTopology> = None;
 
-    // Offload cold record JSON payloads when record count exceeds cold_store_threshold.
+    // Offload cold record JSON payloads when record count exceeds cold_store_threshold
+    // AND a real disk-backed cold store (sqlite-cold-store) is compiled in.
     let cold_store: Option<Arc<dyn ColdRecordStore>> = if records.len() > cold_store_threshold {
-        let store = create_default_cold_store(&state.slug);
-        let serialized: Vec<(String, String)> = records
-            .iter()
-            .filter_map(|(id, rec)| {
-                serde_json::to_string(&*rec.record)
-                    .ok()
-                    .map(|payload| (id.clone(), payload))
-            })
-            .collect();
-        let batch_refs: Vec<(&str, &str)> = serialized
-            .iter()
-            .map(|(id, payload)| (id.as_str(), payload.as_str()))
-            .collect();
-        if store.put_batch(&batch_refs).is_ok() {
-            let empty_map = Arc::new(Map::new());
-            for rec in records.values_mut() {
-                rec.record = Arc::clone(&empty_map);
+        if let Some(store) = create_default_cold_store(&state.slug) {
+            let serialized: Vec<(String, String)> = records
+                .iter()
+                .filter_map(|(id, rec)| {
+                    serde_json::to_string(&*rec.record)
+                        .ok()
+                        .map(|payload| (id.clone(), payload))
+                })
+                .collect();
+            let batch_refs: Vec<(&str, &str)> = serialized
+                .iter()
+                .map(|(id, payload)| (id.as_str(), payload.as_str()))
+                .collect();
+            if store.put_batch(&batch_refs).is_ok() {
+                let empty_map = Arc::new(Map::new());
+                for rec in records.values_mut() {
+                    rec.record = Arc::clone(&empty_map);
+                }
+                Some(store)
+            } else {
+                None
             }
-            Some(store)
         } else {
             None
         }
@@ -1534,40 +1557,45 @@ mod cold_store_threshold_tests {
         let slug_hot = &store_hot.slugs["demo"];
         assert!(!slug_hot.folded.is_cold_offloaded());
         assert!(slug_hot.folded.cold_store.is_none());
-        assert_eq!(slug_hot.folded.csr_topology.node_ids.len(), 2);
+        assert!(slug_hot.folded.csr_topology.is_none());
 
-        // 2. Above threshold (threshold = 2, graph has 4 records): payloads offloaded to cold store.
+        // 2. Above threshold (threshold = 2, graph has 4 records):
+        //    - With sqlite-cold-store feature: offloads to SqliteColdStore.
+        //    - Without sqlite-cold-store (--no-default-features): stays in RAM (no InMemoryColdStore bloat).
         let handle_cold = StoreHandle::with_cold_store_threshold(Arc::clone(&storage), false, 2);
         handle_cold.build(true).await.unwrap();
         let store_cold = handle_cold.load().unwrap();
         let slug_cold = &store_cold.slugs["demo"];
-
-        assert!(slug_cold.folded.is_cold_offloaded());
-        let cold = slug_cold
-            .folded
-            .cold_store
-            .as_ref()
-            .expect("cold_store must be populated above threshold");
-        assert_eq!(cold.len(), 4);
+        assert!(slug_cold.folded.csr_topology.is_none());
 
         #[cfg(feature = "sqlite-cold-store")]
-        assert_eq!(cold.backend_name(), "sqlite");
+        {
+            assert!(slug_cold.folded.is_cold_offloaded());
+            let cold = slug_cold
+                .folded
+                .cold_store
+                .as_ref()
+                .expect("cold_store must be populated above threshold");
+            assert_eq!(cold.len(), 4);
+            assert_eq!(cold.backend_name(), "sqlite");
+            assert!(slug_cold.folded.records["node:a"].record.is_empty());
+
+            // Direct cold store search finds matching record IDs.
+            let cold_hits = slug_cold
+                .folded
+                .search_cold_store("Quantum resonance", 10)
+                .unwrap();
+            assert_eq!(cold_hits, vec!["node:a".to_string()]);
+        }
+
         #[cfg(not(feature = "sqlite-cold-store"))]
-        assert_eq!(cold.backend_name(), "in-memory");
+        {
+            assert!(!slug_cold.folded.is_cold_offloaded());
+            assert!(slug_cold.folded.cold_store.is_none());
+            assert!(!slug_cold.folded.records["node:a"].record.is_empty());
+        }
 
-        // In-RAM StoredRecord.record maps are emptied after offload, while CsrTopology stays in RAM.
-        assert!(slug_cold.folded.records["node:a"].record.is_empty());
-        assert_eq!(slug_cold.folded.csr_topology.node_ids.len(), 2);
-        let idx_a = slug_cold
-            .folded
-            .csr_topology
-            .node_ids
-            .iter()
-            .position(|id| id == "node:a")
-            .unwrap() as u32;
-        assert_eq!(slug_cold.folded.csr_topology.degree(idx_a), 1);
-
-        // Transparent get_record reads full payload from cold store identically to hot store.
+        // Transparent get_record reads full payload identically to hot store.
         let rec_hot = store_hot.get_record("demo", "node:a", "folded").unwrap();
         let rec_cold = store_cold.get_record("demo", "node:a", "folded").unwrap();
         assert_eq!(rec_cold, rec_hot);
@@ -1591,13 +1619,6 @@ mod cold_store_threshold_tests {
             list_cold["items"][0]["record"]["summary"].as_str(),
             Some("Quantum resonance payload")
         );
-
-        // Direct cold store search finds matching record IDs.
-        let cold_hits = slug_cold
-            .folded
-            .search_cold_store("Quantum resonance", 10)
-            .unwrap();
-        assert_eq!(cold_hits, vec!["node:a".to_string()]);
 
         // Hard invariant: knowledge-graphs directory remains 100% read-only (no extra files written).
         let entries: Vec<_> = std::fs::read_dir(tmp.path())

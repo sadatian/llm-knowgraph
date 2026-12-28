@@ -116,7 +116,10 @@ def test_rate_limit_reload_6_per_min(tmp_path: Path) -> None:
     assert int(limited.headers["retry-after"]) >= 1
 
 
-def test_rate_limit_replay_60_per_min(tmp_path: Path) -> None:
+def test_rate_limit_replay_60_per_min(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import knowgraph_app.api.app as app_mod
+
+    monkeypatch.setattr(app_mod.time, "monotonic", lambda: 1000.0)
     client = TestClient(_make_app(tmp_path))
     statuses = [client.get("/api/v1/graphs/demo/replay").status_code for _ in range(60)]
     assert 429 not in statuses
@@ -146,3 +149,24 @@ def test_require_auth_blocks_api_data_routes_and_exempts_health_and_oauth(tmp_pa
     assert client.get("/readyz").status_code != 401
     assert client.get("/api/v1/health").status_code != 401
     assert client.get("/api/v1/auth/gdrive/status").status_code != 401
+
+
+def test_rate_limiter_ignores_forged_cookie_and_untrusted_xff(tmp_path: Path) -> None:
+    client = TestClient(_make_app(tmp_path))
+    for i in range(6):
+        resp = client.post(
+            "/api/v1/reload",
+            headers={
+                "cookie": f"knowgraph_sid=forged-{i}.deadbeef",
+                "x-forwarded-for": f"203.0.113.{i + 1}",
+            },
+        )
+        assert resp.status_code != 429
+    limited = client.post(
+        "/api/v1/reload",
+        headers={
+            "cookie": "knowgraph_sid=forged-99.cafebabe",
+            "x-forwarded-for": "198.51.100.99",
+        },
+    )
+    assert limited.status_code == 429

@@ -1,11 +1,15 @@
 # Google Cloud Build pipeline: build image, push to Artifact Registry, deploy to Cloud Run
-# Run: gcloud builds submit --config deploy/cloudbuild.yaml --substitutions=_REGION=us-central1,_GDRIVE_FOLDER_ID=<ID>
+# Run (Multi-tenant OAuth default):
+#   gcloud builds submit --config deploy/cloudbuild.yaml \
+#     --substitutions=_REGION=us-central1,_GDRIVE_REDIRECT_URI=https://<service-url>/api/v1/auth/gdrive/callback
+# For single-tenant headless mode instead, set KNOWGRAPH_REQUIRE_AUTH=false and pass
+# KNOWGRAPH_GDRIVE_FOLDER_ID + KNOWGRAPH_GDRIVE_TOKEN_JSON=knowgraph-gdrive-token:latest.
 
 substitutions:
   _REGION: us-central1
   _REPO: knowgraph
   _SERVICE: knowgraph-app
-  _GDRIVE_FOLDER_ID: ""
+  _GDRIVE_REDIRECT_URI: "https://REPLACE_WITH_SERVICE_URL/api/v1/auth/gdrive/callback"
 
 steps:
   - name: gcr.io/cloud-builders/docker
@@ -38,8 +42,8 @@ steps:
       - --memory=512Mi
       - --cpu=1
       - --max-instances=1
-      - --set-env-vars=KNOWGRAPH_ENV=production,KNOWGRAPH_HEADLESS=true,KNOWGRAPH_BACKEND=gdrive,KNOWGRAPH_LAZY_BUILD=true,KNOWGRAPH_COOKIE_SECURE=true,KNOWGRAPH_REQUIRE_AUTH=true,KNOWGRAPH_HIDE_PATHS=true,KNOWGRAPH_PRECOMPRESS_GZIP=true,KNOWGRAPH_MAX_TENANTS=8,KNOWGRAPH_TENANT_IDLE_TTL_SECONDS=1800,KNOWGRAPH_GDRIVE_FOLDER_ID=${_GDRIVE_FOLDER_ID}
-      - --set-secrets=KNOWGRAPH_GDRIVE_TOKEN_JSON=knowgraph-gdrive-token:latest,KNOWGRAPH_SESSION_SECRET=knowgraph-session-secret:latest,KNOWGRAPH_RELOAD_TOKEN=knowgraph-reload-token:latest
+      - --set-env-vars=KNOWGRAPH_ENV=production,KNOWGRAPH_HEADLESS=true,KNOWGRAPH_BACKEND=gdrive,KNOWGRAPH_LAZY_BUILD=true,KNOWGRAPH_COOKIE_SECURE=true,KNOWGRAPH_TRUST_PROXY=true,KNOWGRAPH_REQUIRE_AUTH=true,KNOWGRAPH_HIDE_PATHS=true,KNOWGRAPH_PRECOMPRESS_GZIP=true,KNOWGRAPH_MAX_TENANTS=8,KNOWGRAPH_TENANT_IDLE_TTL_SECONDS=1800,KNOWGRAPH_GDRIVE_REDIRECT_URI=${_GDRIVE_REDIRECT_URI}
+      - --set-secrets=KNOWGRAPH_GDRIVE_CLIENT_ID=knowgraph-gdrive-client-id:latest,KNOWGRAPH_GDRIVE_CLIENT_SECRET=knowgraph-gdrive-client-secret:latest,KNOWGRAPH_SESSION_SECRET=knowgraph-session-secret:latest,KNOWGRAPH_RELOAD_TOKEN=knowgraph-reload-token:latest,KNOWGRAPH_METRICS_TOKEN=knowgraph-metrics-token:latest
 
 images:
   - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}:${SHORT_SHA}"

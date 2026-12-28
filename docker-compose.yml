@@ -2,8 +2,8 @@ services:
   knowgraph:
     build:
       context: .
-      dockerfile: Dockerfile
-    image: knowgraph-app:2.0.0
+      dockerfile: Dockerfile.render
+    image: knowgraph-app:3.0.0
     container_name: knowgraph-app
     ports:
       - "${KNOWGRAPH_PORT:-8420}:8420"

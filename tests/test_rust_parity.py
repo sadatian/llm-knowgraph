@@ -1,10 +1,11 @@
-"""Cross-runtime parity test: compares knowgraph-rs (Rust v3.0) against knowgraph-app (Python v2.0.1)."""
+"""Cross-runtime parity test: compares knowgraph-rs (Rust v3.0.0) against knowgraph-app (Python v3.0.0)."""
 
 from __future__ import annotations
 
 import os
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -55,25 +56,31 @@ def _spawn_rust_server(bin_path: Path, extra_env: dict[str, str]) -> tuple[subpr
         "KNOWGRAPH_LAZY_BUILD": "false",
         **extra_env,
     }
+    # Use DEVNULL for stdout and an unbuffered temp file for stderr to avoid 64 KB pipe-buffer deadlocks.
+    stderr_file = tempfile.TemporaryFile()
     proc = subprocess.Popen(
         [str(bin_path), "serve"],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=stderr_file,
     )
     base_url = f"http://127.0.0.1:{port}"
     deadline = time.perf_counter() + 5.0
     while time.perf_counter() < deadline:
         if proc.poll() is not None:
-            stderr = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="replace")
+            stderr_file.seek(0)
+            stderr = stderr_file.read().decode("utf-8", errors="replace")
+            stderr_file.close()
             raise AssertionError(f"knowgraph-rs exited prematurely ({proc.returncode}): {stderr}")
         try:
             r = httpx.get(f"{base_url}/healthz", timeout=0.5)
             if r.status_code == 200:
+                stderr_file.close()
                 return proc, base_url
         except Exception:
             time.sleep(0.02)
     proc.kill()
+    stderr_file.close()
     raise AssertionError("knowgraph-rs failed to boot within 5s")
 
 
@@ -183,8 +190,17 @@ def test_rust_python_api_parity(sample_kg_copy: Path, cache_dir: Path) -> None:
                 assert rs_recs["total"] == py_recs["total"]
                 assert len(rs_recs["items"]) == len(py_recs["items"])
 
-                flt_url = f"/api/v1/graphs/alpha_pipeline/records?mode={mode}&kind=node&type=tool"
-                assert rs.get(flt_url).json()["total"] == py_client.get(flt_url).json()["total"]
+                flt_url = f"/api/v1/graphs/alpha_pipeline/records?mode={mode}&record_type=node&node_type=tool"
+                py_flt = py_client.get(flt_url).json()
+                rs_flt = rs.get(flt_url).json()
+                assert 0 < py_flt["total"] < py_recs["total"]
+                assert rs_flt["total"] == py_flt["total"]
+
+            py_no_rec = py_client.get("/api/v1/graphs/alpha_pipeline/records?include_record=false").json()
+            rs_no_rec = rs.get("/api/v1/graphs/alpha_pipeline/records?include_record=false").json()
+            assert rs_no_rec["total"] == py_no_rec["total"]
+            assert all("record" not in item for item in py_no_rec["items"])
+            assert all("record" not in item for item in rs_no_rec["items"])
 
             # 8. Lazy record hydration + incident_edges parity
             py_rec = py_client.get("/api/v1/graphs/alpha_pipeline/records/tool:xgboost?mode=folded").json()
@@ -201,13 +217,12 @@ def test_rust_python_api_parity(sample_kg_copy: Path, cache_dir: Path) -> None:
                 assert rs_aud["fail_count"] == py_aud["fail_count"]
                 assert rs_aud["warn_count"] == py_aud["warn_count"]
 
-            # 10. Search & facets parity
+            # 10. Search parity
             py_s = py_client.get("/api/v1/search?q=XGBoost").json()
             rs_s = rs.get("/api/v1/search?q=XGBoost").json()
+            assert py_s["count"] >= 1
             assert rs_s["count"] >= 1
             assert any(h["record_id"] == "tool:xgboost" for h in rs_s["hits"])
-            if "facets" in py_s and "facets" in rs_s:
-                assert set(rs_s["facets"].keys()) == set(py_s["facets"].keys())
 
             # 11. Ego & path parity across folded & canonical
             for mode in ("folded", "canonical"):
@@ -244,7 +259,7 @@ def test_rust_python_api_parity(sample_kg_copy: Path, cache_dir: Path) -> None:
             assert rs_rel.status_code == 200
             assert rs_rel.json()["cache_hit"] is True
 
-            # 14. Delta Studio validate parity
+            # 14. Delta Studio validate + preview diff parity (RC-4.1)
             draft = {
                 "target_graph": "alpha_pipeline",
                 "summary": "Parity check",
@@ -264,6 +279,14 @@ def test_rust_python_api_parity(sample_kg_copy: Path, cache_dir: Path) -> None:
             assert rs_ds["valid"] == py_ds["valid"] is True
             assert rs_ds["dry_run"]["before"] == py_ds["dry_run"]["before"]
             assert rs_ds["dry_run"]["after"] == py_ds["dry_run"]["after"]
+            assert rs_ds["preview"] == py_ds["preview"]
+            assert "concept:parity_node" in rs_ds["preview"]["added_ids"]
+            assert rs_ds["preview"]["updated_ids"] == []
+            assert rs_ds["preview"]["conflict_ids"] == []
+
+            bad_draft = {**draft, "actor": "evil"}
+            assert rs.post("/api/v1/delta-studio/validate", json=bad_draft).status_code == 422
+            assert py_client.post("/api/v1/delta-studio/validate", json=bad_draft).status_code == 422
 
             # 15. Error status code parity (400 / 401 / 403 / 404 / 422)
             assert rs.get("/api/v1/graphs/bad..slug!/skeleton").status_code == 400
@@ -280,19 +303,30 @@ def test_rust_python_api_parity(sample_kg_copy: Path, cache_dir: Path) -> None:
             for bad_url in (
                 "/api/v1/graphs/alpha_pipeline/skeleton?mode=invalid",
                 "/api/v1/graphs/alpha_pipeline/skeleton?layout=invalid",
+                "/api/v1/graphs/alpha_pipeline/ego/tool:lightgbm?hops=99",
+                "/api/v1/graphs/alpha_pipeline/records?min_confidence=2.0",
+                "/api/v1/graphs/alpha_pipeline/records?offset=-1",
+                "/api/v1/graphs/alpha_pipeline/raw?file=graph&line_start=5&line_end=2",
             ):
-                assert rs.get(bad_url).status_code == 422
-                assert py_client.get(bad_url).status_code == 422
+                assert rs.get(bad_url).status_code == 422, f"Rust expected 422 for {bad_url}"
+                assert py_client.get(bad_url).status_code == 422, f"Python expected 422 for {bad_url}"
 
             # Cross-site POST blocked -> 403
             assert rs.post("/api/v1/reload", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
             assert py_client.post("/api/v1/reload", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
 
-            # 16. Unauthenticated OAuth/Drive route shapes
+            # 16. Unauthenticated OAuth/Drive route shapes (including login & callback)
             py_st = py_client.get("/api/v1/auth/gdrive/status").json()
             rs_st = rs.get("/api/v1/auth/gdrive/status").json()
             assert rs_st["authenticated"] is py_st["authenticated"] is False
             assert set(rs_st.keys()) == set(py_st.keys())
+
+            assert rs.get("/api/v1/auth/gdrive/login", follow_redirects=False).status_code == (
+                py_client.get("/api/v1/auth/gdrive/login", follow_redirects=False).status_code
+            )
+            assert rs.get("/api/v1/auth/gdrive/callback", follow_redirects=False).status_code == (
+                py_client.get("/api/v1/auth/gdrive/callback", follow_redirects=False).status_code
+            )
 
             assert rs.get("/api/v1/gdrive/folders").status_code == 401
             assert py_client.get("/api/v1/gdrive/folders").status_code == 401

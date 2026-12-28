@@ -213,40 +213,52 @@ fn oauth_config_blocks_tampered_non_google_endpoints() {
 // 2. Single-use OAuth state nonce replay & login-CSRF binding
 // ---------------------------------------------------------------------------
 
-#[test]
-fn oauth_state_single_use_replay_rejected() {
+#[tokio::test]
+async fn oauth_state_single_use_replay_rejected() {
     let sm = make_test_session_manager("replay-secret");
-    let (state, _challenge, tx_cookie) = sm.create_oauth_transaction();
+    let (state, _challenge, tx_cookie) = sm.create_oauth_transaction().await;
 
     // First consumption succeeds
     let tx = sm
         .consume_oauth_transaction(&state, Some(&tx_cookie))
+        .await
         .expect("first consume must succeed");
     assert_eq!(tx.state, state);
 
     // Replay of the exact same state & cookie MUST fail
-    assert!(sm.consume_oauth_transaction(&state, Some(&tx_cookie)).is_err());
+    assert!(sm
+        .consume_oauth_transaction(&state, Some(&tx_cookie))
+        .await
+        .is_err());
 }
 
-#[test]
-fn oauth_state_wrong_tx_cookie_rejected() {
+#[tokio::test]
+async fn oauth_state_wrong_tx_cookie_rejected() {
     let sm = make_test_session_manager("csrf-tx-secret");
-    let (state_alice, _, _tx_alice) = sm.create_oauth_transaction();
-    let (_state_bob, _, tx_bob) = sm.create_oauth_transaction();
+    let (state_alice, _, _tx_alice) = sm.create_oauth_transaction().await;
+    let (_state_bob, _, tx_bob) = sm.create_oauth_transaction().await;
 
     // Attacker tries to pair Alice's state with Bob's browser cookie
-    let err = sm.consume_oauth_transaction(&state_alice, Some(&tx_bob));
+    let err = sm
+        .consume_oauth_transaction(&state_alice, Some(&tx_bob))
+        .await;
     assert!(err.is_err());
 }
 
-#[test]
-fn oauth_state_missing_cookie_or_empty_state_rejected() {
+#[tokio::test]
+async fn oauth_state_missing_cookie_or_empty_state_rejected() {
     let sm = make_test_session_manager("missing-tx-secret");
-    let (state, _, tx_cookie) = sm.create_oauth_transaction();
+    let (state, _, tx_cookie) = sm.create_oauth_transaction().await;
 
-    assert!(sm.consume_oauth_transaction(&state, None).is_err());
-    assert!(sm.consume_oauth_transaction("", Some(&tx_cookie)).is_err());
-    assert!(sm.consume_oauth_transaction(&state, Some("forged.deadbeef")).is_err());
+    assert!(sm.consume_oauth_transaction(&state, None).await.is_err());
+    assert!(sm
+        .consume_oauth_transaction("", Some(&tx_cookie))
+        .await
+        .is_err());
+    assert!(sm
+        .consume_oauth_transaction(&state, Some("forged.deadbeef"))
+        .await
+        .is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -980,4 +992,50 @@ async fn logout_cache_purge_and_owner_check_isolate_users() {
         .await
         .unwrap();
     assert_eq!(r_b.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rate_limiter_ignores_forged_cookie_and_untrusted_xff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = AppConfig {
+        root: tmp.path().to_path_buf(),
+        trust_proxy: false,
+        ..AppConfig::default()
+    };
+    let state = init_app_state(cfg, false).await;
+    let app = create_router(state);
+
+    // Send 6 POST /api/v1/reload requests, each with a DIFFERENT forged knowgraph_sid
+    // and a DIFFERENT spoofed X-Forwarded-For header. Because trust_proxy=false and cookies
+    // are unsigned/forged, all 6 MUST land in the exact same IP bucket and the 7th MUST 429.
+    for i in 0..6 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/reload")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}=forged-{i}.deadbeef"))
+                    .header("x-forwarded-for", format!("203.0.113.{}", i + 1))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    let seventh = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/reload")
+                .header(header::COOKIE, format!("{SESSION_COOKIE}=forged-99.cafebabe"))
+                .header("x-forwarded-for", "198.51.100.99")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seventh.status(), StatusCode::TOO_MANY_REQUESTS);
 }

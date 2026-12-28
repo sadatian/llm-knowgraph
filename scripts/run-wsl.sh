@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Turnkey WSL2 / Linux launcher for knowgraph-app v2.0
+# Turnkey WSL2 / Linux launcher for knowgraph-app v3.0.0
 # Usage:
 #   ./scripts/run-wsl.sh /mnt/g/My\ Drive/knowledge-graphs
 #   ./scripts/run-wsl.sh --root /mnt/g/My\ Drive/knowledge-graphs

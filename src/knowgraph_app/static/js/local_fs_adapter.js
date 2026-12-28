@@ -347,6 +347,7 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
   const skeletonsBySlug = new Map();
   const recordsBySlug = new Map();
   const deltasBySlug = new Map();
+  const rawFilesByRelpath = new Map();
   const parseErrorsAll = [];
 
   let totalNodes = 0;
@@ -376,6 +377,7 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
 
     if (gEntry) {
       const text = await readLocalFileText(gEntry.handle);
+      rawFilesByRelpath.set(gEntry.path, text);
       const { records, errors } = parseJsonlRecords(text, gEntry.path);
       parseErrorsAll.push(...errors);
       for (const rec of records) {
@@ -421,6 +423,7 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
     for (let dIdx = 0; dIdx < dList.length; dIdx += 1) {
       const df = dList[dIdx];
       const dText = await readLocalFileText(df.handle);
+      rawFilesByRelpath.set(df.path, dText);
       const { records, errors } = parseJsonlRecords(dText, df.path);
       parseErrorsAll.push(...errors);
       const dMeta = records.find((r) => r.data.record_type === "_delta_meta")?.data || {};
@@ -859,5 +862,53 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
       return { found: true, length: edgeIds.length, node_ids: nodeIds, edge_ids: edgeIds };
     },
     archiveList: () => ({ files: archiveFiles }),
+    raw: (slug, file = "graph", lineStart = 1, lineEnd = 80) => {
+      let relpath;
+      if (file === "graph" || file === `graphs/${slug}.jsonl`) {
+        relpath = `graphs/${slug}.jsonl`;
+      } else if (file.startsWith(`deltas/${slug}__`) && file.endsWith(".jsonl")) {
+        relpath = file;
+      } else if (!file.includes("/") && file.startsWith(`${slug}__`) && file.endsWith(".jsonl")) {
+        relpath = `deltas/${file}`;
+      } else {
+        throw new Error("Requested raw file is not associated with this graph slug");
+      }
+      const text = rawFilesByRelpath.get(relpath);
+      if (text === undefined) {
+        throw new Error(`File not found in local folder: ${relpath}`);
+      }
+      const allLines = text.split(/\r?\n/);
+      if (allLines.length > 0 && allLines[allLines.length - 1] === "") {
+        allLines.pop();
+      }
+      const total = allLines.length;
+      const start = Math.max(1, Number(lineStart) || 1);
+      const end = lineEnd === null || lineEnd === undefined ? total : Math.min(total, Number(lineEnd));
+      const lines = [];
+      for (let ln = start; ln <= end; ln += 1) {
+        lines.push({ line: ln, text: allLines[ln - 1] ?? "" });
+      }
+      return {
+        relpath,
+        total_lines: total,
+        line_start: start,
+        line_end: Math.max(start, end),
+        lines,
+      };
+    },
+    reload: async () => {
+      const refreshed = await loadLocalKnowledgeGraphsWorkspace(rootHandle);
+      return {
+        status: "ok",
+        cache_hit: false,
+        full_rebuild: true,
+        dirty_slugs: [],
+        deleted_slugs: [],
+        total_slugs: refreshed.slugCount,
+        elapsed_ms: refreshed.elapsedMs,
+        local_mode: true,
+        workspace: refreshed,
+      };
+    },
   };
 }

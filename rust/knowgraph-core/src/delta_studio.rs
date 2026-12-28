@@ -576,22 +576,77 @@ pub fn validate_and_preview_delta_at(
             })
             .unwrap_or_default();
 
-        json!({
-            "before": {
-                "nodes": before_state.nodes.len(),
-                "edges": before_state.edges.len(),
-                "conflicts": before_state.conflicts.len(),
-            },
-            "after": {
-                "nodes": after_state.nodes.len(),
-                "edges": after_state.edges.len(),
-                "conflicts": after_state.conflicts.len(),
-            },
-            "op_outcomes": op_outcomes,
-        })
+        let mut added_ids: Vec<String> = Vec::new();
+        let mut updated_ids: Vec<String> = Vec::new();
+        for (id, rec) in &after_state.nodes {
+            match before_state.nodes.get(id) {
+                None => added_ids.push(id.clone()),
+                Some(prev) if prev.data != rec.data => updated_ids.push(id.clone()),
+                _ => {}
+            }
+        }
+        for (id, rec) in &after_state.edges {
+            match before_state.edges.get(id) {
+                None => added_ids.push(id.clone()),
+                Some(prev) if prev.data != rec.data => updated_ids.push(id.clone()),
+                _ => {}
+            }
+        }
+        let mut conflict_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (cid, crec) in &after_state.conflicts {
+            if !before_state.conflicts.contains_key(cid) {
+                conflict_set.insert(cid.clone());
+                if let Some(refs) = crec.data.get("refs").and_then(|v| v.as_array()) {
+                    for r in refs {
+                        if let Some(s) = r.as_str() {
+                            if !s.is_empty() {
+                                conflict_set.insert(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for o in &op_outcomes {
+            if o.get("outcome").and_then(|v| v.as_str()) == Some("collision") {
+                if let Some(tid) = o.get("target_id").and_then(|v| v.as_str()) {
+                    if !tid.is_empty() {
+                        conflict_set.insert(tid.to_string());
+                    }
+                }
+            }
+        }
+        added_ids.sort();
+        updated_ids.sort();
+        let conflict_ids: Vec<String> = conflict_set.into_iter().collect();
+
+        let preview_obj = json!({
+            "added_ids": added_ids,
+            "updated_ids": updated_ids,
+            "conflict_ids": conflict_ids,
+        });
+
+        (
+            json!({
+                "before": {
+                    "nodes": before_state.nodes.len(),
+                    "edges": before_state.edges.len(),
+                    "conflicts": before_state.conflicts.len(),
+                },
+                "after": {
+                    "nodes": after_state.nodes.len(),
+                    "edges": after_state.edges.len(),
+                    "conflicts": after_state.conflicts.len(),
+                },
+                "op_outcomes": op_outcomes,
+            }),
+            preview_obj,
+        )
     } else {
-        Value::Null
+        (Value::Null, Value::Null)
     };
+
+    let (dry_run, preview) = dry_run;
 
     json!({
         "valid": errors.is_empty(),
@@ -601,5 +656,6 @@ pub fn validate_and_preview_delta_at(
         "warnings": warnings,
         "compiled_jsonl": compiled_jsonl,
         "dry_run": dry_run,
+        "preview": preview,
     })
 }

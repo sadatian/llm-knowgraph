@@ -63,13 +63,26 @@ async fn http_metrics_middleware(req: Request<Body>, next: Next) -> Response {
 }
 
 async fn get_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Ok(expected) = std::env::var("KNOWGRAPH_METRICS_TOKEN") {
-        let expected = expected.trim();
-        if !expected.is_empty() && !metrics::verify_metrics_bearer(&headers, expected) {
-            return error_response(
-                StatusCode::UNAUTHORIZED,
-                "Invalid or missing metrics bearer token",
-            );
+    let expected = std::env::var("KNOWGRAPH_METRICS_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    match expected {
+        Some(tok) => {
+            if !metrics::verify_metrics_bearer(&headers, &tok) {
+                return error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "Invalid or missing metrics bearer token",
+                );
+            }
+        }
+        None => {
+            if state.config.require_auth || state.config.headless {
+                return error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "Metrics endpoint disabled: KNOWGRAPH_METRICS_TOKEN must be configured when auth or headless mode is enabled",
+                );
+            }
         }
     }
     let body = metrics::global().render_prometheus(state.tenant_manager.active_count());
@@ -205,7 +218,7 @@ async fn get_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
 
     let is_default = state
         .tenant_manager
-        .default_context
+        .default_context()
         .as_ref()
         .map(|def| Arc::ptr_eq(&ctx, def))
         .unwrap_or(false);
@@ -360,21 +373,39 @@ async fn get_overview(
         Err(r) => return r,
     };
     if let Some(max_nodes) = q.max_nodes {
-        let etag = store.get_etag(
-            None,
-            Some(&format!("overview:k={max_nodes}:r={}", q.rank)),
-            Some(&ctx.tenant_key),
-        );
+        let cache_key = format!("overview:k={max_nodes}:r={}", q.rank);
+        let etag = store.get_etag(None, Some(&cache_key), Some(&ctx.tenant_key));
         if etag_matches(
             headers.get("if-none-match").and_then(|v| v.to_str().ok()),
             Some(&etag),
         ) {
-            return json_bytes_response(&headers, axum::body::Bytes::new(), Some(&etag), None, ctx.is_private);
+            return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
         }
-        let Ok(raw_val) = serde_json::from_slice::<Value>(&store.overview_supergraph.raw) else {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Invalid overview artifact");
+        let projected = if let Some(cached) = store.get_cached_top_k(&cache_key) {
+            cached
+        } else {
+            let raw_bytes = store.overview_supergraph.raw.clone();
+            let rank = q.rank.clone();
+            let computed = tokio::task::spawn_blocking(move || {
+                let raw_val = serde_json::from_slice::<Value>(&raw_bytes).ok()?;
+                Some(crate::compiler::projection::project_top_k_skeleton(
+                    &raw_val, max_nodes, &rank,
+                ))
+            })
+            .await;
+            match computed {
+                Ok(Some(val)) => {
+                    store.insert_cached_top_k(cache_key, val.clone());
+                    val
+                }
+                _ => {
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Invalid overview artifact",
+                    );
+                }
+            }
         };
-        let projected = crate::compiler::projection::project_top_k_skeleton(&raw_val, max_nodes, &q.rank);
         return json_obj_response(&headers, &projected, Some(&etag), ctx.is_private);
     }
     let (bytes, enc) = store.overview_supergraph.select(accept_encoding_str(&headers));
@@ -438,14 +469,27 @@ async fn get_graph_skeleton(
         return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
     };
     let mdata = if q.mode == "canonical" {
-        &sdata.canonical
+        Arc::clone(&sdata.canonical)
     } else {
-        &sdata.folded
+        Arc::clone(&sdata.folded)
     };
-    let Some(art) = mdata.get_skeleton(&q.layout, state.config.precompress_gzip) else {
-        return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
+    let art = if let Some(cached) = mdata.try_get_cached_skeleton(&q.layout) {
+        cached
+    } else {
+        let mdata_bg = Arc::clone(&mdata);
+        let layout_bg = q.layout.clone();
+        let precompress = state.config.precompress_gzip;
+        match tokio::task::spawn_blocking(move || mdata_bg.get_skeleton(&layout_bg, precompress))
+            .await
+        {
+            Ok(Some(a)) => a,
+            _ => {
+                return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
+            }
+        }
     };
     if let Some(max_nodes) = q.max_nodes {
+        let cache_key = format!("skel:{slug}:{}:{}:k={max_nodes}:r={}", q.mode, q.layout, q.rank);
         let etag = store.get_etag(
             Some(&slug),
             Some(&format!("skel:{}:{}:k={max_nodes}:r={}", q.mode, q.layout, q.rank)),
@@ -455,12 +499,33 @@ async fn get_graph_skeleton(
             headers.get("if-none-match").and_then(|v| v.to_str().ok()),
             Some(&etag),
         ) {
-            return json_bytes_response(&headers, axum::body::Bytes::new(), Some(&etag), None, ctx.is_private);
+            return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
         }
-        let Ok(raw_val) = serde_json::from_slice::<Value>(&art.raw) else {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Invalid skeleton artifact");
+        let projected = if let Some(cached) = store.get_cached_top_k(&cache_key) {
+            cached
+        } else {
+            let raw_bytes = art.raw.clone();
+            let rank = q.rank.clone();
+            let computed = tokio::task::spawn_blocking(move || {
+                let raw_val = serde_json::from_slice::<Value>(&raw_bytes).ok()?;
+                Some(crate::compiler::projection::project_top_k_skeleton(
+                    &raw_val, max_nodes, &rank,
+                ))
+            })
+            .await;
+            match computed {
+                Ok(Some(val)) => {
+                    store.insert_cached_top_k(cache_key, val.clone());
+                    val
+                }
+                _ => {
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Invalid skeleton artifact",
+                    );
+                }
+            }
         };
-        let projected = crate::compiler::projection::project_top_k_skeleton(&raw_val, max_nodes, &q.rank);
         return json_obj_response(&headers, &projected, Some(&etag), ctx.is_private);
     }
     let (bytes, enc) = art.select(accept_encoding_str(&headers));
@@ -682,10 +747,24 @@ async fn replay_graph(
     ) {
         return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
     }
-    let Some(sdata) = store.slugs.get(&slug) else {
+    let Some(sdata) = store.slugs.get(&slug).cloned() else {
         return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
     };
-    let proj = replay_graph_up_to(&store, sdata, q.up_to_delta as usize);
+    let store_bg = Arc::clone(&store);
+    let up_to = q.up_to_delta as usize;
+    let proj = match tokio::task::spawn_blocking(move || {
+        replay_graph_up_to(&store_bg, &sdata, up_to)
+    })
+    .await
+    {
+        Ok(p) => p,
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Replay worker task failed",
+            );
+        }
+    };
     json_obj_response(&headers, &proj, Some(&etag), ctx.is_private)
 }
 
@@ -833,16 +912,28 @@ async fn get_graph_deltas(
     ) {
         return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
     }
-    let deltas: Vec<Value> = store
-        .slugs
-        .get(&slug)
-        .map(|s| {
-            s.processed_deltas(store.raw_schema.as_ref())
+    let deltas: Vec<Value> = if let Some(sdata) = store.slugs.get(&slug).cloned() {
+        let store_bg = Arc::clone(&store);
+        match tokio::task::spawn_blocking(move || {
+            sdata
+                .processed_deltas(store_bg.raw_schema.as_ref())
                 .iter()
                 .map(|d| d.to_json())
-                .collect()
+                .collect::<Vec<Value>>()
         })
-        .unwrap_or_default();
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Delta log worker task failed",
+                );
+            }
+        }
+    } else {
+        Vec::new()
+    };
     json_obj_response(
         &headers,
         &json!({ "graph_id": slug, "deltas": deltas }),
@@ -1185,11 +1276,13 @@ fn verify_reload_token(headers: &HeaderMap, expected: &str) -> Result<(), Respon
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let bearer = auth_hdr
-        .strip_prefix("Bearer ")
-        .or_else(|| auth_hdr.strip_prefix("bearer "))
-        .map(str::trim)
-        .unwrap_or("");
+    let bearer = {
+        let mut parts = auth_hdr.split_whitespace();
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(scheme), Some(tok), None) if scheme.eq_ignore_ascii_case("bearer") => tok,
+            _ => "",
+        }
+    };
     let provided = if !bearer.is_empty() {
         bearer
     } else {
@@ -1245,7 +1338,7 @@ async fn post_reload(
 
     let is_default = state
         .tenant_manager
-        .default_context
+        .default_context()
         .as_ref()
         .map(|def| Arc::ptr_eq(&ctx, def))
         .unwrap_or(false);
@@ -1263,7 +1356,7 @@ async fn post_reload(
 
     match ctx.store_handle.build(q.force).await {
         Ok(rep) => {
-            if is_default || state.tenant_manager.default_context.is_none() {
+            if is_default || !state.tenant_manager.has_default_context() {
                 state.ready.store(true, Ordering::Relaxed);
             }
             json_obj_response(

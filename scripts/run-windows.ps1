@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Turnkey Windows 11 PowerShell launcher for knowgraph-app v2.0.
+    Turnkey Windows 11 PowerShell launcher for knowgraph-app v3.0.0.
 .EXAMPLE
     .\scripts\run-windows.ps1 -Root "G:\My Drive\knowledge-graphs"
 .EXAMPLE

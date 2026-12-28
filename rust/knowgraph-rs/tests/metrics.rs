@@ -162,4 +162,63 @@ async fn test_metrics_endpoint_and_health_summary_and_bearer_auth() {
     assert_eq!(r_good_tok.status(), StatusCode::OK);
 
     std::env::remove_var("KNOWGRAPH_METRICS_TOKEN");
+
+    // 5. Fail closed (401) when require_auth=true and KNOWGRAPH_METRICS_TOKEN is unset
+    let auth_cfg = AppConfig {
+        root: sample_kg_path(),
+        require_auth: true,
+        ..AppConfig::default()
+    };
+    let auth_state = init_app_state(auth_cfg, true).await;
+    let auth_app = create_router(auth_state);
+
+    let r_fail_closed = auth_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_fail_closed.status(), StatusCode::UNAUTHORIZED);
+
+    // 6. Fail closed (401) when headless=true and KNOWGRAPH_METRICS_TOKEN is unset
+    let headless_cfg = AppConfig {
+        root: sample_kg_path(),
+        headless: true,
+        ..AppConfig::default()
+    };
+    let headless_state = init_app_state(headless_cfg, true).await;
+    let headless_app = create_router(headless_state);
+
+    let r_headless_closed = headless_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_headless_closed.status(), StatusCode::UNAUTHORIZED);
+
+    // 7. When KNOWGRAPH_METRICS_TOKEN is set, auth_app returns 200 with valid Bearer token
+    std::env::set_var("KNOWGRAPH_METRICS_TOKEN", "prod-metrics-secret");
+    let r_auth_ok = auth_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header("authorization", "Bearer prod-metrics-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_auth_ok.status(), StatusCode::OK);
+
+    std::env::remove_var("KNOWGRAPH_METRICS_TOKEN");
 }

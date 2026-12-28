@@ -103,7 +103,7 @@ async fn get_gdrive_auth_status(
 ) -> Response {
     let cookie = extract_cookie(&headers, SESSION_COOKIE);
     let sess = state.session_manager.get_session(cookie.as_deref()).await;
-    let local_available = state.tenant_manager.default_context.is_some();
+    let local_available = state.tenant_manager.has_default_context();
 
     let Some(s) = sess else {
         return private_json(
@@ -157,7 +157,8 @@ async fn gdrive_oauth_login(State(state): State<Arc<AppState>>, headers: HeaderM
         );
     }
 
-    let (oauth_state, code_challenge, signed_tx) = state.session_manager.create_oauth_transaction();
+    let (oauth_state, code_challenge, signed_tx) =
+        state.session_manager.create_oauth_transaction().await;
     let redirect_uri = state.oauth_client.resolve_redirect_uri(&state.config);
     let auth_url = match state
         .oauth_client
@@ -193,10 +194,13 @@ async fn gdrive_oauth_callback(
     Query(q): Query<CallbackQuery>,
     headers: HeaderMap,
 ) -> Response {
+    let secure = cookie_secure_flag(&state.config, &headers);
     let err_redirect = |reason: &str| {
         let mut r = redirect_response(&format!("/#gdrive-error={reason}"));
-        r.headers_mut()
-            .append(SET_COOKIE, delete_cookie_header(OAUTH_TX_COOKIE, "/api/v1/auth/gdrive"));
+        r.headers_mut().append(
+            SET_COOKIE,
+            delete_cookie_header(OAUTH_TX_COOKIE, "/api/v1/auth/gdrive", secure),
+        );
         r
     };
 
@@ -211,6 +215,7 @@ async fn gdrive_oauth_callback(
     let tx = match state
         .session_manager
         .consume_oauth_transaction(&oauth_state, tx_cookie.as_deref())
+        .await
     {
         Ok(t) => t,
         Err(_) => return err_redirect("oauth_failed"),
@@ -259,8 +264,10 @@ async fn gdrive_oauth_callback(
     );
 
     let mut resp = redirect_response("/#gdrive-picker");
-    resp.headers_mut()
-        .append(SET_COOKIE, delete_cookie_header(OAUTH_TX_COOKIE, "/api/v1/auth/gdrive"));
+    resp.headers_mut().append(
+        SET_COOKIE,
+        delete_cookie_header(OAUTH_TX_COOKIE, "/api/v1/auth/gdrive", secure),
+    );
     resp.headers_mut().append(
         SET_COOKIE,
         set_cookie_header(
@@ -268,7 +275,7 @@ async fn gdrive_oauth_callback(
             &signed_sid,
             state.session_manager.ttl_seconds,
             "/",
-            cookie_secure_flag(&state.config, &headers),
+            secure,
         ),
     );
     resp
@@ -308,11 +315,14 @@ async fn gdrive_oauth_logout(
         }
     }
 
+    let secure = cookie_secure_flag(&state.config, &headers);
     let mut resp = private_json(json!({ "status": "ok", "authenticated": false }), StatusCode::OK);
     resp.headers_mut()
-        .append(SET_COOKIE, delete_cookie_header(SESSION_COOKIE, "/"));
-    resp.headers_mut()
-        .append(SET_COOKIE, delete_cookie_header(OAUTH_TX_COOKIE, "/api/v1/auth/gdrive"));
+        .append(SET_COOKIE, delete_cookie_header(SESSION_COOKIE, "/", secure));
+    resp.headers_mut().append(
+        SET_COOKIE,
+        delete_cookie_header(OAUTH_TX_COOKIE, "/api/v1/auth/gdrive", secure),
+    );
     resp
 }
 
@@ -335,6 +345,22 @@ async fn get_gdrive_folders(
     Query(q): Query<FoldersQuery>,
     headers: HeaderMap,
 ) -> Response {
+    if let Some(ref query_str) = q.q {
+        if query_str.chars().count() > 120 {
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Query parameter 'q' exceeds maximum length of 120 characters",
+            );
+        }
+    }
+    if let Some(ref pt) = q.page_token {
+        if pt.chars().count() > 512 {
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Query parameter 'page_token' exceeds maximum length of 512 characters",
+            );
+        }
+    }
     let sess = match require_session(&state, &headers).await {
         Ok(s) => s,
         Err(r) => return r,
@@ -401,6 +427,20 @@ async fn post_gdrive_select_folder(
     if let Err(r) = require_csrf(&state, &headers, &sess) {
         return r;
     }
+    if body.folder_id.trim().is_empty() {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "folder_id must not be empty",
+        );
+    }
+    if let Some(ref name) = body.folder_name {
+        if name.chars().count() > 256 {
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "folder_name exceeds maximum length of 256 characters",
+            );
+        }
+    }
     let safe_folder_id = match validate_drive_id(&body.folder_id, false) {
         Ok(id) => id,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, e.0),
@@ -437,12 +477,14 @@ async fn post_gdrive_select_folder(
         Err(e) => return error_response(StatusCode::BAD_REQUEST, e.0),
     };
 
-    {
-        let mut inner = sess.inner.lock().await;
-        inner.selected_folder_id = Some(safe_folder_id.clone());
-        inner.selected_folder_name = Some(folder_name.clone());
-        inner.active_mode = "gdrive".to_string();
-    }
+    state
+        .session_manager
+        .set_selected_folder(
+            &sess,
+            Some(safe_folder_id.clone()),
+            Some(folder_name.clone()),
+        )
+        .await;
 
     private_json(
         json!({
@@ -471,22 +513,23 @@ async fn post_gdrive_use_local(
     if let Err(r) = require_csrf(&state, &headers, &sess) {
         return r;
     }
-    if state.tenant_manager.default_context.is_none() {
+    if !state.tenant_manager.has_default_context() {
         return error_response(
             StatusCode::BAD_REQUEST,
             "No local knowledge-graphs backend is configured",
         );
     }
-    {
-        let mut inner = sess.inner.lock().await;
-        inner.active_mode = "local".to_string();
-    }
+    state
+        .session_manager
+        .set_active_mode(&sess, "local")
+        .await;
     private_json(json!({ "status": "ok", "active_mode": "local" }), StatusCode::OK)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AppConfig;
 
     #[test]
     fn test_reject_cross_site_header() {
@@ -501,5 +544,33 @@ mod tests {
 
         h.insert("sec-fetch-site", HeaderValue::from_static(" Cross-Site "));
         assert_eq!(reject_cross_site(&h).unwrap_err().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn test_delete_cookie_header_includes_secure_on_https() {
+        let plain = delete_cookie_header(SESSION_COOKIE, "/", false);
+        assert!(!plain.to_str().unwrap().contains("; Secure"));
+
+        let cfg_secure = AppConfig {
+            cookie_secure: Some(true),
+            ..AppConfig::default()
+        };
+        let empty_headers = HeaderMap::new();
+        let secure_from_cfg = delete_cookie_header(
+            SESSION_COOKIE,
+            "/",
+            cookie_secure_flag(&cfg_secure, &empty_headers),
+        );
+        assert!(secure_from_cfg.to_str().unwrap().contains("; Secure"));
+
+        let cfg_auto = AppConfig::default();
+        let mut https_headers = HeaderMap::new();
+        https_headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        let secure_from_proto = delete_cookie_header(
+            SESSION_COOKIE,
+            "/",
+            cookie_secure_flag(&cfg_auto, &https_headers),
+        );
+        assert!(secure_from_proto.to_str().unwrap().contains("; Secure"));
     }
 }

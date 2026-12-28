@@ -331,3 +331,119 @@ async fn test_http_transport_endpoints() {
         .unwrap();
     assert_eq!(notif.status(), StatusCode::ACCEPTED);
 }
+
+#[tokio::test]
+async fn test_http_transport_origin_and_bearer_auth_hardening() {
+    use knowgraph_rs::mcp::http::build_router_with_config;
+
+    let store = compile_sample_store().await;
+    let app = build_router_with_config(
+        store,
+        Some("mcp-secret-token".to_string()),
+        vec!["https://trusted.example".to_string()],
+    );
+
+    // 1. Disallowed Origin -> 403 Forbidden (defeats DNS rebinding)
+    let evil = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("origin", "https://evil.example")
+                .header("authorization", "Bearer mcp-secret-token")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evil.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        evil.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+
+    // 2. Spoofed localhost subdomain -> 403 Forbidden
+    let spoofed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("origin", "http://localhost.evil.example")
+                .header("authorization", "Bearer mcp-secret-token")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spoofed.status(), StatusCode::FORBIDDEN);
+
+    // 3. Missing or wrong KNOWGRAPH_MCP_TOKEN -> 401 Unauthorized
+    let no_tok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("origin", "http://127.0.0.1:8420")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_tok.status(), StatusCode::UNAUTHORIZED);
+
+    let bad_tok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("origin", "http://localhost:3000")
+                .header("authorization", "Bearer wrong-token")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Valid localhost Origin + valid Bearer token -> 200 OK + security headers
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("origin", "http://localhost:8420")
+                .header("authorization", "Bearer mcp-secret-token")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(ok.headers().get("cache-control").unwrap(), "no-store");
+
+    // 5. Explicitly allowlisted CORS origin + valid token -> 200 OK
+    let cors_ok = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("origin", "https://trusted.example")
+                .header("authorization", "bearer mcp-secret-token")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cors_ok.status(), StatusCode::OK);
+}

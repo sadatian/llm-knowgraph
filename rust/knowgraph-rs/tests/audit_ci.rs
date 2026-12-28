@@ -117,3 +117,37 @@ fn audit_all_graphs_ci_json_fails_on_error() {
         .unwrap_or_else(|e| panic!("stdout is not valid JSON: {e}\nstdout:\n{stdout}"));
     assert!(parsed.is_object(), "expected JSON object audit report");
 }
+
+#[test]
+fn validate_delta_positional_and_strict_cli_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let delta_path = tmp.path().join("alpha_pipeline__2026-12-28-01.jsonl");
+    let delta_content = concat!(
+        r#"{"record_type":"_delta_meta","schema_version":"1.1.1","target_graph":"alpha_pipeline","actor":"user","source_chat":"cli-test","summary":"Add node via CLI"}"#,
+        "\n",
+        r#"{"record_type":"delta","op":"add_node","target_id":"tool:cli_check","reason":"Verify CLI positional arg","data":{"id":"tool:cli_check","type":"tool","label":"CLI Check","summary":"Added by test","confidence":0.9,"evidence_tier":"secondary_consensus","valid_from":"2026-12-28"}}"#,
+        "\n"
+    );
+    std::fs::write(&delta_path, delta_content).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_knowgraph-rs");
+    let output = Command::new(bin)
+        .arg("validate-delta")
+        .arg(&delta_path)
+        .arg("--root")
+        .arg("../../tests/fixtures/sample_kg")
+        .arg("--strict")
+        .output()
+        .expect("failed to execute knowgraph-rs validate-delta");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout is not valid JSON: {e}\nstdout:\n{stdout}"));
+    assert_eq!(parsed["valid"], true, "unexpected validation result: {parsed}");
+    assert_eq!(parsed["strict"], true);
+    assert!(parsed["preview"]["added_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "tool:cli_check"));
+}

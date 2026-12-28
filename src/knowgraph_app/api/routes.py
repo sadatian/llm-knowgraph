@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
-from knowgraph_app import __version__
+from knowgraph_app import COMPILER_VERSION, __version__
 from knowgraph_app._json import dumps_bytes, loads
 from knowgraph_app.auth.oauth import OAuthError
 from knowgraph_app.auth.session import SESSION_COOKIE
@@ -181,7 +181,7 @@ def get_health(request: Request) -> Response:
             "reload_requires_token": bool(expected_token),
             "backend": {"backend": "gdrive", "read_only": True, "selected": False},
             "schema_version": "1.1.1",
-            "compiler_version": __version__,
+            "compiler_version": COMPILER_VERSION,
             "slug_count": 0,
             "slugs": [],
             "built_at": "",
@@ -217,7 +217,7 @@ def get_health(request: Request) -> Response:
         "reload_requires_token": bool(expected_token) and not is_own_tenant,
         "backend": backend_info,
         "schema_version": manifest.get("schema_version", "1.1.1"),
-        "compiler_version": manifest.get("compiler_version", __version__),
+        "compiler_version": manifest.get("compiler_version", COMPILER_VERSION),
         "slug_count": len(manifest.get("slug_hashes") or {}),
         "slugs": sorted((manifest.get("slug_hashes") or {}).keys()),
         "built_at": manifest.get("built_at", ""),
@@ -525,6 +525,9 @@ def get_graph_raw(
     )
     if _etag_matches(request.headers.get("if-none-match"), etag):
         return _not_modified(etag, is_private=ctx.is_private)
+
+    if line_end is not None and line_end < line_start:
+        raise HTTPException(status_code=422, detail="line_end must be >= line_start")
 
     try:
         sliced, total = storage.read_lines(relpath, line_start=line_start, line_end=line_end)

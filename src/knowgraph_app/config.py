@@ -46,6 +46,7 @@ class AppConfig:
     require_auth: bool = False
     max_tenants: int = 8
     tenant_idle_ttl_seconds: int = 1800
+    trust_proxy: bool = False
 
     @classmethod
     def from_env(cls) -> AppConfig:
@@ -83,6 +84,11 @@ class AppConfig:
         )
         max_tenants = max(1, int(os.environ.get("KNOWGRAPH_MAX_TENANTS", "8")))
         tenant_idle_ttl_seconds = max(0, int(os.environ.get("KNOWGRAPH_TENANT_IDLE_TTL_SECONDS", "1800")))
+        trust_proxy = os.environ.get("KNOWGRAPH_TRUST_PROXY", "false").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
 
         return cls(
             root=root,
@@ -118,6 +124,7 @@ class AppConfig:
             in {"1", "true", "yes"},
             max_tenants=max_tenants,
             tenant_idle_ttl_seconds=tenant_idle_ttl_seconds,
+            trust_proxy=trust_proxy,
         )
 
     def resolved_cache_dir(self) -> Path:

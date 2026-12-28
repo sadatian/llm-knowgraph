@@ -2,7 +2,7 @@
 
 - **Document Version:** `3.0.0-rc.1` → `3.0.0` (General Availability Release Gate)
 - **Date:** 2026-12-28
-- **Status:** `[READY FOR EXECUTION]`
+- **Status:** `[COMPLETED — READY TO TAG v3.0.0]`
 - **Inputs:**
   - Master Combined Ledger: [`docs/red-team-remediations-combined.md`](./red-team-remediations-combined.md)
   - Baseline Plans: [`docs/implementation-plan-v2.md`](./implementation-plan-v2.md), [`docs/implementation-plan-v3.md`](./implementation-plan-v3.md)
@@ -41,7 +41,8 @@ flowchart TD
 
 ## Phase RC-1 — Security & Cloud Release Blockers (`P0`)
 
-### Task `RC-1.1` — Eliminate GitHub Actions Shell Injection (`REM-001`) `[CRITICAL]`
+### Task `RC-1.1` — Eliminate GitHub Actions Shell Injection (`REM-001`) `[CRITICAL]` `[COMPLETED]`
+- **Completion Note:** Moved all `${{ ... }}` interpolations out of every `run:` block into step `env:` mappings in `.github/actions/knowgraph-audit/action.yml:52-121`.
 - **Targets:** `.github/actions/knowgraph-audit/action.yml` (lines 54–108)
 - **Action:**
   1. Move every `${{ inputs.* }}` and `${{ steps.build.outputs.bin }}` out of inline `bash` `run:` scripts into explicit step `env:` mappings:
@@ -73,7 +74,8 @@ flowchart TD
 
 ---
 
-### Task `RC-1.2` — Fix Multi-Replica Redis Session Persistence, PKCE State & Cross-Replica Logout (`REM-002`) `[CRITICAL]`
+### Task `RC-1.2` — Fix Multi-Replica Redis Session Persistence, PKCE State & Cross-Replica Logout (`REM-002`) `[CRITICAL]` `[COMPLETED]`
+- **Completion Note:** Routed folder/mode mutations through `set_selected_folder`/`set_active_mode` in `rust/knowgraph-rs/src/api/auth_routes.rs:440-490`; persisted encrypted PKCE `PendingOAuthState` in `SessionStore`, added 5s local-cache revalidation TTL, remote fetch-before-delete revocation, and live-state `spawn_persist_session` in `rust/knowgraph-rs/src/auth/session.rs`; verified via multi-replica E2E test in `rust/knowgraph-rs/tests/phase10_e2e_test.rs`.
 - **Targets:**
   - `rust/knowgraph-rs/src/api/auth_routes.rs` (lines 440–445, 480–483)
   - `rust/knowgraph-rs/src/auth/session.rs` (lines 67, 252–305, 372–375, 444–466, 504–525)
@@ -88,7 +90,8 @@ flowchart TD
 
 ---
 
-### Task `RC-1.3` — Fix Production Cloud Auth Deadlock & Fail-Closed `/metrics` (`REM-003`) `[CRITICAL]`
+### Task `RC-1.3` — Fix Production Cloud Auth Deadlock & Fail-Closed `/metrics` (`REM-003`) `[CRITICAL]` `[COMPLETED]`
+- **Completion Note:** Configured multi-tenant OAuth default (`KNOWGRAPH_REQUIRE_AUTH=true`, `KNOWGRAPH_GDRIVE_CLIENT_ID/_SECRET/_REDIRECT_URI`, `KNOWGRAPH_METRICS_TOKEN`, `KNOWGRAPH_TRUST_PROXY=true`) with commented single-tenant option in `render.yaml`, `deploy/cloud-run.yaml`, and `deploy/cloudbuild.yaml`; fail-closed `GET /metrics` (`401`) when `require_auth || headless` and token unset in `rust/knowgraph-rs/src/api/routes.rs:65-95`; tested in `rust/knowgraph-rs/tests/metrics.rs`.
 - **Targets:**
   - `render.yaml` (lines 29–42)
   - `deploy/cloud-run.yaml` (lines 47–69)
@@ -107,7 +110,8 @@ flowchart TD
 
 ---
 
-### Task `RC-1.4` — Guard UTF-8 Char Boundary in `fold.rs::date_from_iso` (`REM-006`) `[HIGH]`
+### Task `RC-1.4` — Guard UTF-8 Char Boundary in `fold.rs::date_from_iso` (`REM-006`) `[HIGH]` `[COMPLETED]`
+- **Completion Note:** Added `ts.is_char_boundary(10)` guard in `rust/knowgraph-core/src/compiler/fold.rs:167-176` with adversarial multi-byte UTF-8 unit tests in `fold.rs`.
 - **Targets:** `rust/knowgraph-core/src/compiler/fold.rs` (lines 167–173)
 - **Action:**
   ```rust
@@ -127,7 +131,8 @@ flowchart TD
 
 ---
 
-### Task `RC-1.5` — Harden Rate Limiter Keys Against Cookie & `X-Forwarded-For` Spoofing (`REM-007`) `[HIGH]`
+### Task `RC-1.5` — Harden Rate Limiter Keys Against Cookie & `X-Forwarded-For` Spoofing (`REM-007`) `[HIGH]` `[COMPLETED]`
+- **Completion Note:** Added `trust_proxy` (`KNOWGRAPH_TRUST_PROXY`, default `false`) in `rust/knowgraph-rs/src/config.rs` & `src/knowgraph_app/config.py`; verified signed `knowgraph_sid` via `unsign()` and gated `X-Forwarded-For` on `trust_proxy` in `rust/knowgraph-rs/src/api/mod.rs`, `rust/knowgraph-rs/src/main.rs` (`into_make_service_with_connect_info::<SocketAddr>()`), and `src/knowgraph_app/api/app.py`; tested in Rust & Python security suites.
 - **Targets:**
   - `rust/knowgraph-rs/src/config.rs`, `src/knowgraph_app/config.py` (add `trust_proxy: bool`, env `KNOWGRAPH_TRUST_PROXY`, default `false`)
   - `rust/knowgraph-rs/src/api/mod.rs` (lines 340–376), `rust/knowgraph-rs/src/main.rs` (`into_make_service_with_connect_info::<SocketAddr>()`)
@@ -139,7 +144,8 @@ flowchart TD
 
 ---
 
-### Task `RC-1.6` — Domain-Separated Session Crypto Subkeys & `sid` AAD Binding (`REM-008`) `[HIGH]`
+### Task `RC-1.6` — Domain-Separated Session Crypto Subkeys & `sid` AAD Binding (`REM-008`) `[HIGH]` `[COMPLETED]`
+- **Completion Note:** Derived `k_cookie`, `k_enc`, and `k_mac` via `derive_subkey()` and bound `ENVELOPE_DOMAIN_TAG || aad_key.len() || aad_key` under `k_mac` in `rust/knowgraph-rs/src/auth/session.rs`; added tamper & cross-key transplant tests in `rust/knowgraph-rs/tests/security_isolation_test.rs`.
 - **Targets:** `rust/knowgraph-rs/src/auth/session.rs` (lines 230, 770–826)
 - **Action:**
   1. Derive three independent 32-byte subkeys from `master_secret` at `SessionManager` construction:
@@ -160,7 +166,8 @@ flowchart TD
 
 ---
 
-### Task `RC-1.7` — Harden MCP Streamable HTTP Transport (`REM-010`) `[HIGH]`
+### Task `RC-1.7` — Harden MCP Streamable HTTP Transport (`REM-010`) `[HIGH]` `[COMPLETED]`
+- **Completion Note:** Added `KNOWGRAPH_MCP_TOKEN` (`mcp_token`) to `rust/knowgraph-rs/src/config.rs`; enforced `Origin` allow-listing, constant-time Bearer auth, `CorsLayer`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and `spawn_blocking` in `rust/knowgraph-rs/src/mcp/http.rs`; tested in `rust/knowgraph-rs/tests/mcp.rs`.
 - **Targets:**
   - `rust/knowgraph-rs/src/mcp/http.rs` (lines 27–73)
   - `rust/knowgraph-rs/src/config.rs` (add optional `KNOWGRAPH_MCP_TOKEN`)
@@ -174,7 +181,8 @@ flowchart TD
 
 ---
 
-### Task `RC-1.8` — Harden `safe_dom.js` Against String `on*` Attributes & Unsafe URL Sinks (`REM-022`) `[MEDIUM]`
+### Task `RC-1.8` — Harden `safe_dom.js` Against String `on*` Attributes & Unsafe URL Sinks (`REM-022`) `[MEDIUM]` `[COMPLETED]`
+- **Completion Note:** Blocked string `on*` attributes, `srcdoc`, and unsafe `href`/`src`/`formaction` URLs via `sanitizeUrl` in `src/knowgraph_app/static/js/safe_dom.js`; verified via Node runtime test in `tests/test_phase10_frontend.py`.
 - **Targets:** `src/knowgraph_app/static/js/safe_dom.js` (lines 19–30), `tests/test_phase10_frontend.py`
 - **Action:**
   ```js
@@ -197,7 +205,8 @@ flowchart TD
 
 ---
 
-### Task `RC-1.9` — Include `; Secure` in `delete_cookie_header` on HTTPS (`REM-023`) `[MEDIUM]`
+### Task `RC-1.9` — Include `; Secure` in `delete_cookie_header` on HTTPS (`REM-023`) `[MEDIUM]` `[COMPLETED]`
+- **Completion Note:** Updated `delete_cookie_header(name, path, secure)` in `rust/knowgraph-rs/src/api/mod.rs` and all call sites in `rust/knowgraph-rs/src/api/auth_routes.rs`; verified with HTTPS/HTTP unit test.
 - **Targets:** `rust/knowgraph-rs/src/api/mod.rs` (lines 758–761), `rust/knowgraph-rs/src/api/auth_routes.rs`
 - **Action:** Update `delete_cookie_header(name: &str, path: &str, secure: bool) -> String` to append `; Secure` whenever `secure == true`, and pass `cookie_secure_flag(&state.config, &headers)` at every call site.
 - **DoD:** Unit test confirms `Set-Cookie` logout deletion header includes `; Secure` when `KNOWGRAPH_COOKIE_SECURE=true` or `X-Forwarded-Proto: https`.
@@ -206,21 +215,24 @@ flowchart TD
 
 ## Phase RC-2 — Packaging, Multi-Backend & Startup Reliability (`P0/P1`)
 
-### Task `RC-2.1` — Restore `--extra gdrive` in Python `Dockerfile` (`REM-004`) `[CRITICAL]`
+### Task `RC-2.1` — Restore `--extra gdrive` in Python `Dockerfile` (`REM-004`) `[CRITICAL]` `[COMPLETED]`
+- **Completion Note:** Restored `--extra gdrive` in both `uv sync` layers of `Dockerfile:24-29` for `v3.0.0` headless Drive continuity.
 - **Targets:** `Dockerfile` (lines 24–25)
 - **Action:** Change `RUN uv sync --frozen --no-dev` to `RUN uv sync --frozen --no-dev --extra gdrive` and update the inline comment to clarify that headless server-wide Drive auth (`KNOWGRAPH_GDRIVE_TOKEN_JSON`, service accounts, Cloud ADC) requires `google-auth` / `googleapiclient` until the Python server is retired in `v4.0.0`.
 - **DoD:** Python Docker container imports `google.auth` and `googleapiclient.discovery` cleanly.
 
 ---
 
-### Task `RC-2.2` — Fix Windows Install by Guarding `uvloop` Marker (`REM-005`) `[CRITICAL]`
+### Task `RC-2.2` — Fix Windows Install by Guarding `uvloop` Marker (`REM-005`) `[CRITICAL]` `[COMPLETED]`
+- **Completion Note:** Added `; sys_platform != 'win32'` marker to `uvloop` in `pyproject.toml:16` and updated `uv.lock` (`uv lock --check` passes).
 - **Targets:** `pyproject.toml` (line 16), `uv.lock`
 - **Action:** Change `"uvloop>=0.21.0",` to `"uvloop>=0.21.0; sys_platform != 'win32'",` and refresh `uv.lock` via `uv lock`.
 - **DoD:** `uv lock --check` passes and `uv.lock` includes platform marker `sys_platform != 'win32'` on `uvloop`.
 
 ---
 
-### Task `RC-2.3` — Fix GitHub Backend N+1 `/commits` Calls, Truncation & MIME Types (`REM-009`) `[HIGH]`
+### Task `RC-2.3` — Fix GitHub Backend N+1 `/commits` Calls, Truncation & MIME Types (`REM-009`) `[HIGH]` `[COMPLETED]`
+- **Completion Note:** Reused `tree_cache` in `read_bytes()`, rejected `truncated: true` trees, inferred extension-based MIME types, and percent-encoded URL path segments in `rust/knowgraph-rs/src/storage/github.rs`; verified 1-call `/commits` guard and truncation rejection in `rust/knowgraph-rs/tests/phase10_e2e_test.rs`.
 - **Targets:** `rust/knowgraph-rs/src/storage/github.rs` (lines 149–271), `rust/knowgraph-rs/tests/phase10_e2e_test.rs`
 - **Action:**
   1. In `read_bytes()`, read directly from `self.tree_cache` when already populated (calling `ensure_tree()` only if `tree_cache` is empty); reserve `fetch_commit_sha()` refresh for `list_files()`.
@@ -231,14 +243,16 @@ flowchart TD
 
 ---
 
-### Task `RC-2.4` — Fix Rust `KNOWGRAPH_LAZY_BUILD=true` + Cloud ADC Startup Fallback (`REM-015`) `[HIGH]`
+### Task `RC-2.4` — Fix Rust `KNOWGRAPH_LAZY_BUILD=true` + Cloud ADC Startup Fallback (`REM-015`) `[HIGH]` `[COMPLETED]`
+- **Completion Note:** Wrapped `TenantManager.default_context` in `ArcSwapOption<TenantContext>` (`rust/knowgraph-rs/src/auth/tenant.rs`) and added `adc_only` fallback in `run_lazy_initial_build()` (`rust/knowgraph-rs/src/api/mod.rs`); verified `/readyz` → `200` + `status == "auth_required"` in `rust/knowgraph-rs/tests/phase10_e2e_test.rs`.
 - **Targets:** `rust/knowgraph-rs/src/api/mod.rs` (lines 159–220), `rust/knowgraph-rs/src/main.rs` (lines 423–443)
 - **Action:** Wrap `default_context` in `ArcSwapOption<CompiledStore>` (or check `adc_only` in the background warmup task): when `adc_only && cfg.lazy_build` fails because Cloud ADC credentials are absent, store `None` into `default_context`, leave `build_error = None`, and flip `ready = true` so `/readyz` returns `200` and `/api/v1/health` reports `status = "auth_required"` (matching Python `app.py:411-418`).
 - **DoD:** Rust unit/integration test verifies `KNOWGRAPH_BACKEND=gdrive` + `KNOWGRAPH_HEADLESS=true` + `KNOWGRAPH_LAZY_BUILD=true` without credentials transitions cleanly to `/readyz` → `200` and `status == "auth_required"`.
 
 ---
 
-### Task `RC-2.5` — Spawn Periodic Background Session & Idle Tenant Reaper (`REM-019`) `[MEDIUM]`
+### Task `RC-2.5` — Spawn Periodic Background Session & Idle Tenant Reaper (`REM-019`) `[MEDIUM]` `[COMPLETED]`
+- **Completion Note:** Added 60s background session & idle tenant reaper wired to graceful shutdown in `rust/knowgraph-rs/src/main.rs` and `src/knowgraph_app/api/app.py` (with `prune_expired()` in `src/knowgraph_app/auth/session.py`).
 - **Targets:** `rust/knowgraph-rs/src/main.rs` (lines 418–466), `src/knowgraph_app/api/app.py` (lines 454–500)
 - **Action:**
   1. In Rust `run_server()`, spawn a background Tokio task ticking every `60s` (`tokio::time::interval`) calling `state.session_manager.prune_expired_sessions().await` and `state.tenant_manager.reap_idle().await`, wired to the graceful shutdown signal.
@@ -249,7 +263,8 @@ flowchart TD
 
 ## Phase RC-3 — Runtime Efficiency & Cold-Store Safety (`P1`)
 
-### Task `RC-3.1` — Offload Blocking Rust Routes & `LocalFSBackend` I/O to `spawn_blocking` (`REM-011`) `[HIGH]`
+### Task `RC-3.1` — Offload Blocking Rust Routes & `LocalFSBackend` I/O to `spawn_blocking` (`REM-011`) `[HIGH]` `[COMPLETED]`
+- **Completion Note:** Offloaded `LocalFSBackend::list_files`/`read_bytes` (`rust/knowgraph-rs/src/storage/local_fs.rs`), added `try_get_cached_skeleton` fast path + bounded `top_k_cache` (`rust/knowgraph-rs/src/store/compiled.rs`), and offloaded overview top-K, skeleton lazy layout/top-K, replay, and deltas to `spawn_blocking` (`rust/knowgraph-rs/src/api/routes.rs`).
 - **Targets:**
   - `rust/knowgraph-rs/src/api/routes.rs` (lines 374–378, 445, 460–464, 688, 840)
   - `rust/knowgraph-rs/src/store/compiled.rs` (lines 160–188, 204–211)
@@ -262,7 +277,8 @@ flowchart TD
 
 ---
 
-### Task `RC-3.2` — `SqliteColdStore` Safety & Memory Fixes (`REM-012a`) `[HIGH]`
+### Task `RC-3.2` — `SqliteColdStore` Safety & Memory Fixes (`REM-012a`) `[HIGH]` `[COMPLETED]`
+- **Completion Note:** Lowered `PRAGMA mmap_size` to 32 MiB (`33_554_432`) in `rust/knowgraph-rs/src/store/cold_store.rs` and `src/knowgraph_app/compiler/sqlite_store.py`; enforced `0700`/`0600` Unix perms, stale PID cleanup, and drop-before-unlink `Mutex<Option<Connection>>` in `cold_store.rs`; disabled `InMemoryColdStore` fallback on `--no-default-features` and set `csr_topology = None` in `rust/knowgraph-rs/src/store/compiled.rs`.
 - **Targets:**
   - `rust/knowgraph-rs/src/store/cold_store.rs` (lines 238–255, 290–310)
   - `rust/knowgraph-rs/src/store/compiled.rs` (lines 126, 1350–1378)
@@ -277,7 +293,8 @@ flowchart TD
 
 ---
 
-### Task `RC-3.3` — Read Linux RSS via `/proc/self/status` (`VmRSS:`) (`REM-024`) `[MEDIUM]`
+### Task `RC-3.3` — Read Linux RSS via `/proc/self/status` (`VmRSS:`) (`REM-024`) `[MEDIUM]` `[COMPLETED]`
+- **Completion Note:** Replaced `/proc/self/statm` × 4096 with `parse_proc_status_vm_rss_bytes` parsing `VmRSS:` from `/proc/self/status` in `rust/knowgraph-rs/src/metrics.rs` + unit test.
 - **Targets:** `rust/knowgraph-rs/src/metrics.rs` (lines 173–187)
 - **Action:** Replace `/proc/self/statm` × hardcoded `4096` with parsing the `VmRSS:` line from `/proc/self/status` (converting KiB × `1024`), eliminating 4×–16× underreporting on 16 KiB / 64 KiB ARM64 kernels.
 - **DoD:** Unit test parses sample `/proc/self/status` output and matches expected byte count regardless of host page size.
@@ -286,7 +303,8 @@ flowchart TD
 
 ## Phase RC-4 — Frontend-Backend Contracts, Local Mode Guard & Parity (`P1/P2`)
 
-### Task `RC-4.1` — Wire Delta Studio Visual Canvas Diffing End-to-End (`REM-013`) `[HIGH]`
+### Task `RC-4.1` — Wire Delta Studio Visual Canvas Diffing End-to-End (`REM-013`) `[HIGH]` `[COMPLETED]`
+- **Completion Note:** Emitted matching `preview: { added_ids, updated_ids, conflict_ids }` in `rust/knowgraph-core/src/delta_studio.rs` and `src/knowgraph_app/engine/delta_studio.py`; wired `deltaPreviewDiff`, "Preview Diff on Canvas" / "Clear Preview" buttons, and post-render re-application in `src/knowgraph_app/static/js/{state,delta_studio,main}.js`; verified in `tests/test_rust_parity.py`.
 - **Targets:**
   - `rust/knowgraph-core/src/delta_studio.rs` (lines 579–604)
   - `src/knowgraph_app/engine/delta_studio.py` (lines 436–468)
@@ -298,7 +316,8 @@ flowchart TD
 
 ---
 
-### Task `RC-4.2` — Seal Local Mode HTTP Leaks & Label as Preview / Beta (`REM-014a`) `[HIGH]`
+### Task `RC-4.2` — Seal Local Mode HTTP Leaks & Label as Preview / Beta (`REM-014a`) `[HIGH]` `[COMPLETED]`
+- **Completion Note:** Sealed all 5 HTTP-leaking `api.js` methods (`raw`/`reload` wired to `local_fs_adapter.js`; `replay`/`archiveFile`/`validateDeltaDraft` intercepted cleanly with zero HTTP fetch), labeled UI & `README.md` as `Local Folder (Preview — Pure-JS)`, and added Node regression test in `tests/test_phase10_frontend.py`.
 - **Targets:**
   - `src/knowgraph_app/static/js/api.js` (lines 166–205)
   - `src/knowgraph_app/static/js/local_fs_adapter.js`
@@ -312,7 +331,8 @@ flowchart TD
 
 ---
 
-### Task `RC-4.3` — Reconcile CLI `validate-delta` & MCP Tool Schemas (`REM-017`) `[HIGH]`
+### Task `RC-4.3` — Reconcile CLI `validate-delta` & MCP Tool Schemas (`REM-017`) `[HIGH]` `[COMPLETED]`
+- **Completion Note:** Added optional positional `file_pos` + `--strict` flag to `ValidateDelta` in `rust/knowgraph-rs/src/main.rs` with integration test in `rust/knowgraph-rs/tests/audit_ci.rs`; aligned `search_kg` & `get_conflicts` docs in `README.md:235-237` with `rust/knowgraph-rs/src/mcp/tools.rs`.
 - **Targets:**
   - `rust/knowgraph-rs/src/main.rs` (lines 95–104, 270–378)
   - `README.md` (lines 219, 234, 236, 587)
@@ -323,7 +343,8 @@ flowchart TD
 
 ---
 
-### Task `RC-4.4` — Reconcile Minor Python-vs-Rust API & Header Parity (`REM-026`) `[MEDIUM]`
+### Task `RC-4.4` — Reconcile Minor Python-vs-Rust API & Header Parity (`REM-026`) `[MEDIUM]` `[COMPLETED]`
+- **Completion Note:** Added `422` on `line_end < line_start` in `src/knowgraph_app/api/routes.py`, length caps + `422` on empty `folder_id` in `rust/knowgraph-rs/src/api/auth_routes.rs`, case-insensitive `Bearer` scheme + consistent `Vary: Accept-Encoding` on `?max_nodes=` `304` in `rust/knowgraph-rs/src/api/routes.rs`, and clarified `.gz` AOT + dynamic Brotli in `.env.example` & `README.md`.
 - **Targets:**
   - `src/knowgraph_app/api/routes.py` (line 534)
   - `rust/knowgraph-rs/src/api/auth_routes.rs` (lines 320–407)
@@ -341,7 +362,8 @@ flowchart TD
 
 ## Phase RC-5 — Project-Wide `3.0.0` Versioning Alignment, Conventional Versioning Policy, CI & Env Sync (`P1/P2`)
 
-### Task `RC-5.1` — Project-Wide `3.0.0` Versioning Alignment & Post-`3.0.0` Conventional Versioning Policy (`REM-027`) `[MEDIUM — RELEASE GATE]`
+### Task `RC-5.1` — Project-Wide `3.0.0` Versioning Alignment & Post-`3.0.0` Conventional Versioning Policy (`REM-027`) `[MEDIUM — RELEASE GATE]` `[COMPLETED]`
+- **Completion Note:** Unified `[workspace.package] version = "3.0.0"` in `rust/Cargo.toml`, `version.workspace = true` in `knowgraph-core` & `knowgraph-rs`, `env!("CARGO_PKG_VERSION")` in `lib.rs`, `COMPILER_VERSION` in `src/knowgraph_app/api/routes.py:184,220`, `cli.py`, `docker-compose.yml`, `.env.example`, launcher scripts, `README.md` Versioning & Release Policy, and `tests/test_version_alignment.py`.
 
 #### A. Complete Repository Version Alignment Map (`→ 3.0.0`)
 
@@ -431,7 +453,8 @@ Add a **Versioning & Release Policy** section to `README.md` (and `CONTRIBUTING.
 
 ---
 
-### Task `RC-5.2` — Sync `.env.example` & `README.md` Environment Variables (`REM-025`) `[MEDIUM]`
+### Task `RC-5.2` — Sync `.env.example` & `README.md` Environment Variables (`REM-025`) `[MEDIUM]` `[COMPLETED]`
+- **Completion Note:** Synced all 13 missing/new `KNOWGRAPH_*` & `UPSTASH_*` env vars, `KNOWGRAPH_BACKEND=local|gdrive|github`, and `KNOWGRAPH_LOG_FORMAT` default across `.env.example` and `README.md`; verified automatically by `tests/test_version_alignment.py::test_env_vars_synced_in_env_example_and_readme`.
 - **Targets:** `.env.example`, `README.md` (lines 344–380, 513–524)
 - **Action:**
   1. Add all **13** missing/new env vars to `.env.example` (grouped by section):
@@ -444,7 +467,8 @@ Add a **Versioning & Release Policy** section to `README.md` (and `CONTRIBUTING.
 
 ---
 
-### Task `RC-5.3` — Fix Vacuous Parity Test, Pipe Deadlock & Flaky Rate-Limit Test (`REM-020`) `[MEDIUM]`
+### Task `RC-5.3` — Fix Vacuous Parity Test, Pipe Deadlock & Flaky Rate-Limit Test (`REM-020`) `[MEDIUM]` `[COMPLETED]`
+- **Completion Note:** Fixed `tests/test_rust_parity.py` (DEVNULL + temp stderr file, `?record_type=node&node_type=tool` filter assertion, Delta Studio preview parity, expanded 422 & OAuth login/callback parity) and froze `time.monotonic` in `tests/test_ws62_security_posture.py::test_rate_limit_replay_60_per_min`.
 - **Targets:** `tests/test_rust_parity.py` (lines 58–63, 186–187, 209–210, 279–306), `tests/test_ws62_security_posture.py` (lines 119–125)
 - **Action:**
   1. Fix `test_rust_parity.py:186` from `?kind=node&type=tool` to `?record_type=node&node_type=tool` and explicitly assert `0 < py_flt["total"] < py_all["total"]` and `py_flt["total"] == rs_flt["total"]`.
@@ -455,7 +479,8 @@ Add a **Versioning & Release Policy** section to `README.md` (and `CONTRIBUTING.
 
 ---
 
-### Task `RC-5.4` — Harden GitHub Actions CI Coverage & Least-Privilege Permissions (`REM-021`) `[MEDIUM]`
+### Task `RC-5.4` — Harden GitHub Actions CI Coverage & Least-Privilege Permissions (`REM-021`) `[MEDIUM]` `[COMPLETED]`
+- **Completion Note:** Added top-level `permissions: contents: read`, `node --check src/knowgraph_app/static/js/*.js`, `--features sqlite-cold-store` clippy/test, and immutable commit SHA pinning across `.github/workflows/ci.yml` and `.github/actions/knowgraph-audit/action.yml`.
 - **Targets:** `.github/workflows/ci.yml` (lines 1–140)
 - **Action:**
   1. Add top-level `permissions: contents: read` (and job-level permissions only where needed).

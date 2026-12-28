@@ -49,13 +49,13 @@ impl LocalFSBackend {
         &self.root
     }
 
-    fn safe_resolve(&self, relpath: &str) -> Result<PathBuf, StorageError> {
+    fn safe_resolve_from(root: &Path, relpath: &str) -> Result<PathBuf, StorageError> {
         let norm = relpath.replace('\\', "/");
         let trimmed = norm.trim_start_matches('/');
         if trimmed.split('/').any(|part| part == "..") {
             return Err(StorageError(format!("Path traversal blocked: {relpath}")));
         }
-        let candidate = self.root.join(trimmed);
+        let candidate = root.join(trimmed);
         // Reject parent traversal components before canonicalize
         if candidate
             .components()
@@ -65,7 +65,7 @@ impl LocalFSBackend {
         }
         let resolved = fs::canonicalize(&candidate)
             .map_err(|_| StorageError(format!("File not found: {relpath}")))?;
-        if !resolved.starts_with(&self.root) {
+        if !resolved.starts_with(root) {
             return Err(StorageError(format!(
                 "Resolved path escapes root: {relpath}"
             )));
@@ -73,17 +73,22 @@ impl LocalFSBackend {
         Ok(resolved)
     }
 
-    fn entry_within_root(&self, path: &Path) -> bool {
+    fn entry_within_root_of(root: &Path, path: &Path) -> bool {
         match fs::symlink_metadata(path) {
             Ok(meta) if !meta.file_type().is_symlink() => true,
             Ok(_) => fs::canonicalize(path)
-                .map(|p| p.starts_with(&self.root))
+                .map(|p| p.starts_with(root))
                 .unwrap_or(false),
             Err(_) => false,
         }
     }
 
-    fn scan_dir(&self, dir: &Path, prefix: Option<&str>, out: &mut Vec<FileStat>) -> Result<(), StorageError> {
+    fn scan_dir_from(
+        root: &Path,
+        dir: &Path,
+        prefix: Option<&str>,
+        out: &mut Vec<FileStat>,
+    ) -> Result<(), StorageError> {
         let entries = fs::read_dir(dir)
             .map_err(|e| StorageError(format!("Failed scanning {}: {e}", dir.display())))?;
         for entry_res in entries {
@@ -96,7 +101,7 @@ impl LocalFSBackend {
                 continue;
             }
             let path = entry.path();
-            if !self.entry_within_root(&path) {
+            if !Self::entry_within_root_of(root, &path) {
                 continue;
             }
             let meta = match fs::metadata(&path) {
@@ -129,24 +134,35 @@ impl StorageBackend for LocalFSBackend {
     }
 
     async fn list_files(&self) -> Result<Vec<FileStat>, StorageError> {
-        let mut stats = Vec::new();
-        self.scan_dir(&self.root, None, &mut stats)?;
-        for subdir in KNOWN_SUBDIRS {
-            let sub_path = self.root.join(subdir);
-            if sub_path.is_dir() {
-                self.scan_dir(&sub_path, Some(subdir), &mut stats)?;
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut stats = Vec::new();
+            Self::scan_dir_from(&root, &root, None, &mut stats)?;
+            for subdir in KNOWN_SUBDIRS {
+                let sub_path = root.join(subdir);
+                if sub_path.is_dir() {
+                    Self::scan_dir_from(&root, &sub_path, Some(subdir), &mut stats)?;
+                }
             }
-        }
-        stats.sort_by(|a, b| a.relpath.cmp(&b.relpath));
-        Ok(stats)
+            stats.sort_by(|a, b| a.relpath.cmp(&b.relpath));
+            Ok(stats)
+        })
+        .await
+        .map_err(|e| StorageError(format!("LocalFS list_files worker failed: {e}")))?
     }
 
     async fn read_bytes(&self, relpath: &str) -> Result<Vec<u8>, StorageError> {
-        let path = self.safe_resolve(relpath)?;
-        if !path.is_file() {
-            return Err(StorageError(format!("File not found: {relpath}")));
-        }
-        fs::read(&path).map_err(|e| StorageError(format!("Failed reading {relpath}: {e}")))
+        let root = self.root.clone();
+        let rel = relpath.to_string();
+        tokio::task::spawn_blocking(move || {
+            let path = Self::safe_resolve_from(&root, &rel)?;
+            if !path.is_file() {
+                return Err(StorageError(format!("File not found: {rel}")));
+            }
+            fs::read(&path).map_err(|e| StorageError(format!("Failed reading {rel}: {e}")))
+        })
+        .await
+        .map_err(|e| StorageError(format!("LocalFS read_bytes worker failed: {e}")))?
     }
 
     fn describe(&self) -> Value {

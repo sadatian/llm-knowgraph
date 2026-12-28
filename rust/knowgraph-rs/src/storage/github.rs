@@ -31,6 +31,31 @@ pub struct GitHubStorageBackend {
     tree_cache: Arc<RwLock<Option<CachedTree>>>,
 }
 
+fn percent_encode_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn infer_mime_type(relpath: &str) -> &'static str {
+    let lower = relpath.to_ascii_lowercase();
+    if lower.ends_with(".jsonl") {
+        "application/x-ndjson"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".md") {
+        "text/markdown"
+    } else {
+        "application/octet-stream"
+    }
+}
+
 impl GitHubStorageBackend {
     pub fn new(
         client: reqwest::Client,
@@ -123,7 +148,10 @@ impl GitHubStorageBackend {
     async fn fetch_commit_sha(&self) -> Result<String, StorageError> {
         let url = format!(
             "{}/repos/{}/{}/commits/{}",
-            self.api_base, self.owner, self.repo, self.git_ref
+            self.api_base,
+            percent_encode_segment(&self.owner),
+            percent_encode_segment(&self.repo),
+            percent_encode_segment(&self.git_ref),
         );
         let resp = self
             .apply_headers(self.client.get(&url))
@@ -155,7 +183,10 @@ impl GitHubStorageBackend {
         }
         let url = format!(
             "{}/repos/{}/{}/git/trees/{}?recursive=1",
-            self.api_base, self.owner, self.repo, sha
+            self.api_base,
+            percent_encode_segment(&self.owner),
+            percent_encode_segment(&self.repo),
+            percent_encode_segment(&sha),
         );
         let resp = self
             .apply_headers(self.client.get(&url))
@@ -172,6 +203,12 @@ impl GitHubStorageBackend {
             .json()
             .await
             .map_err(|e| StorageError(format!("GitHub tree JSON error: {e}")))?;
+        if body.get("truncated").and_then(Value::as_bool) == Some(true) {
+            return Err(StorageError(format!(
+                "GitHub recursive tree response for {}/{}@{} was truncated; repository exceeds GitHub tree API limits",
+                self.owner, self.repo, self.git_ref
+            )));
+        }
         let prefix_with_slash = if self.root_prefix.is_empty() {
             String::new()
         } else {
@@ -200,13 +237,14 @@ impl GitHubStorageBackend {
                     .unwrap_or("")
                     .to_string();
                 let size_bytes = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                let mime_type = infer_mime_type(&relpath).to_string();
                 blob_shas.insert(relpath.clone(), blob_sha.clone());
                 files.push(FileStat {
                     relpath,
                     size_bytes,
                     mtime_ns: 0,
                     checksum: Some(blob_sha),
-                    mime_type: "application/octet-stream".to_string(),
+                    mime_type,
                     file_id: None,
                     duplicate_count: 1,
                 });
@@ -234,7 +272,11 @@ impl StorageBackend for GitHubStorageBackend {
     }
 
     async fn read_bytes(&self, relpath: &str) -> Result<Vec<u8>, StorageError> {
-        let tree = self.ensure_tree().await?;
+        let cached_opt = self.tree_cache.read().await.clone();
+        let tree = match cached_opt {
+            Some(t) => t,
+            None => self.ensure_tree().await?,
+        };
         let Some(blob_sha) = tree.blob_shas.get(relpath) else {
             return Err(StorageError(format!(
                 "File '{relpath}' not found in GitHub repo {}/{}",
@@ -243,7 +285,10 @@ impl StorageBackend for GitHubStorageBackend {
         };
         let url = format!(
             "{}/repos/{}/{}/git/blobs/{}",
-            self.api_base, self.owner, self.repo, blob_sha
+            self.api_base,
+            percent_encode_segment(&self.owner),
+            percent_encode_segment(&self.repo),
+            percent_encode_segment(blob_sha),
         );
         let resp = self
             .apply_headers(self.client.get(&url))

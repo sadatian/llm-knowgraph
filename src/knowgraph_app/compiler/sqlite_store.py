@@ -13,7 +13,7 @@ SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA temp_store = MEMORY;
-PRAGMA mmap_size = 268435456;
+PRAGMA mmap_size = 33554432;
 
 CREATE TABLE IF NOT EXISTS records (
     graph_id TEXT NOT NULL,

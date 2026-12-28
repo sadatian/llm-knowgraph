@@ -3,6 +3,8 @@
 import { api, clearClientCache, getLocalModeProvider, setLocalModeProvider } from "./api.js";
 import {
   applyCanvasFilters,
+  applyDeltaPreviewDiff,
+  clearDeltaPreviewDiff,
   clearHighlights,
   fitCanvas,
   focusElement,
@@ -421,6 +423,14 @@ async function switchView(viewName) {
       appState.currentSkeleton = skel;
       updateGraphKpis(skel);
       renderSubgraph(skel);
+      if (
+        appState.deltaPreviewDiff &&
+        appState.deltaPreviewDiff.slug === appState.activeSlug
+      ) {
+        applyDeltaPreviewDiff(appState.deltaPreviewDiff);
+      } else {
+        clearDeltaPreviewDiff();
+      }
     } else if (viewName === "table") {
       await renderTableView(secondary, appState.activeSlug, {
         onInspectRecord: handleInspectRecord,
@@ -453,7 +463,16 @@ async function switchView(viewName) {
     } else if (viewName === "archive") {
       await renderArchiveView(secondary);
     } else if (viewName === "delta-studio") {
-      renderDeltaStudioView(secondary);
+      renderDeltaStudioView(secondary, {
+        onPreviewOnCanvas: (preview) => {
+          if (preview && preview.slug) {
+            appState.activeSlug = preview.slug;
+            const sel = document.getElementById("graph-selector");
+            if (sel) sel.value = preview.slug;
+          }
+          switchView("graph");
+        },
+      });
     }
   } catch (err) {
     console.error(`Failed switching to view '${viewName}':`, err);

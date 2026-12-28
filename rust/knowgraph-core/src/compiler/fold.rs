@@ -165,7 +165,11 @@ fn set_union_list(existing: &[Value], incoming: &[Value]) -> Vec<Value> {
 }
 
 fn date_from_iso(ts: &str) -> String {
-    if ts.len() >= 10 && ts.as_bytes()[4] == b'-' && ts.as_bytes()[7] == b'-' {
+    if ts.len() >= 10
+        && ts.is_char_boundary(10)
+        && ts.as_bytes()[4] == b'-'
+        && ts.as_bytes()[7] == b'-'
+    {
         ts[..10].to_string()
     } else {
         ts.to_string()
@@ -1074,5 +1078,43 @@ fn synthetic_collision_record(
         origin_line,
         delta_state: "added".to_string(),
         lineage: vec![lineage_entry],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::loader::{parse_delta_jsonl, parse_graph_jsonl};
+
+    #[test]
+    fn test_date_from_iso_multibyte_utf8_no_panic() {
+        assert_eq!(date_from_iso("2026-01-15T12:00:00Z"), "2026-01-15");
+        // Byte 4 is '-', byte 7 is '-', byte 10 falls inside a 4-byte emoji
+        assert_eq!(date_from_iso("2026-01-🔥"), "2026-01-🔥");
+        assert_eq!(date_from_iso("aé-b-éé"), "aé-b-éé");
+        // Byte 4 is '-', byte 7 is '-', byte 10 falls inside 'é' (2 bytes starting at byte 9)
+        assert_eq!(date_from_iso("abcd-ef-gép"), "abcd-ef-gép");
+    }
+
+    #[test]
+    fn test_fold_graph_with_multibyte_timestamp_no_panic() {
+        let graph_text = br#"{"record_type":"graph_meta","slug":"utf8-test","title":"UTF8","schema_version":"1.1.1"}"#;
+        let parsed_graph = parse_graph_jsonl("utf8-test", "graphs/utf8-test.jsonl", graph_text);
+        let canonical = build_canonical_state(Some(&parsed_graph), "utf8-test");
+
+        let delta_text = concat!(
+            r#"{"record_type":"_delta_meta","delta_id":"d1","created_at":"2026-01-🔥","actor":"test"}"#,
+            "\n",
+            r#"{"record_type":"delta","op":"add_node","target_id":"node:u1","data":{"id":"node:u1","type":"concept","label":"UTF8 Safe"}}"#,
+            "\n"
+        );
+        let delta = parse_delta_jsonl(
+            "utf8-test",
+            "deltas/utf8-test/2026-01-01-01-utf8.jsonl",
+            delta_text.as_bytes(),
+        );
+
+        let folded = fold_graph_with_deltas(&canonical, &[delta], None, None);
+        assert!(folded.nodes.contains_key("node:u1"));
     }
 }

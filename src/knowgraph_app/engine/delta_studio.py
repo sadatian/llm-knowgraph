@@ -433,6 +433,50 @@ def validate_and_preview_delta(
             canonical, [*existing_deltas, draft_delta_file], schema=schema
         )
         draft_log = after_state.processed_deltas[-1] if after_state.processed_deltas else None
+        added_ids: list[str] = []
+        updated_ids: list[str] = []
+        for nid, rec in after_state.nodes.items():
+            prev = before_state.nodes.get(nid)
+            if prev is None:
+                added_ids.append(nid)
+            elif prev.data != rec.data:
+                updated_ids.append(nid)
+        for eid, rec in after_state.edges.items():
+            prev = before_state.edges.get(eid)
+            if prev is None:
+                added_ids.append(eid)
+            elif prev.data != rec.data:
+                updated_ids.append(eid)
+        conflict_set: set[str] = set()
+        for cid, crec in after_state.conflicts.items():
+            if cid not in before_state.conflicts:
+                conflict_set.add(cid)
+                refs = crec.data.get("refs")
+                if isinstance(refs, list):
+                    for r in refs:
+                        if isinstance(r, str) and r:
+                            conflict_set.add(r)
+        op_outcomes_list = [
+            {
+                "line": o.line,
+                "op": o.op,
+                "target_id": o.target_id,
+                "outcome": o.outcome,
+                "collision_id": o.collision_id,
+                "diff_summary": o.diff_summary,
+            }
+            for o in (draft_log.ops if draft_log else [])
+        ]
+        for o in op_outcomes_list:
+            if o["outcome"] == "collision" and o["target_id"]:
+                conflict_set.add(str(o["target_id"]))
+        added_ids.sort()
+        updated_ids.sort()
+        preview = {
+            "added_ids": added_ids,
+            "updated_ids": updated_ids,
+            "conflict_ids": sorted(conflict_set),
+        }
         dry_run = {
             "before": {
                 "nodes": len(before_state.nodes),
@@ -444,18 +488,10 @@ def validate_and_preview_delta(
                 "edges": len(after_state.edges),
                 "conflicts": len(after_state.conflicts),
             },
-            "op_outcomes": [
-                {
-                    "line": o.line,
-                    "op": o.op,
-                    "target_id": o.target_id,
-                    "outcome": o.outcome,
-                    "collision_id": o.collision_id,
-                    "diff_summary": o.diff_summary,
-                }
-                for o in (draft_log.ops if draft_log else [])
-            ],
+            "op_outcomes": op_outcomes_list,
         }
+    else:
+        preview = None
 
     return {
         "valid": len(errors) == 0,
@@ -465,4 +501,5 @@ def validate_and_preview_delta(
         "warnings": warnings,
         "compiled_jsonl": compiled_jsonl,
         "dry_run": dry_run,
+        "preview": preview,
     }

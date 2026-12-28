@@ -2,6 +2,17 @@
 //! Strict CSP compatible (`script-src 'self'`).
 
 /**
+ * Sanitize URL attribute values, permitting only safe protocols and relative paths.
+ */
+export function sanitizeUrl(val) {
+  const s = String(val ?? "").trim();
+  if (/^(https?:|mailto:|\/|#)/i.test(s)) {
+    return s;
+  }
+  return null;
+}
+
+/**
  * Create an element with safe attributes and child nodes/strings.
  * String children are always appended via `document.createTextNode(...)`.
  */
@@ -10,19 +21,25 @@ export function el(tag, attrs = null, ...children) {
   if (attrs) {
     for (const [key, val] of Object.entries(attrs)) {
       if (val === null || val === undefined || val === false) continue;
+      const lowerKey = key.toLowerCase();
       if (key === "class" || key === "className") {
         node.className = String(val);
       } else if (key === "dataset" && typeof val === "object") {
         for (const [dk, dv] of Object.entries(val)) {
           node.dataset[dk] = String(dv);
         }
-      } else if (key.startsWith("on") && typeof val === "function") {
-        node.addEventListener(key.slice(2).toLowerCase(), val);
-      } else if (key === "href" || key === "src") {
-        const s = String(val).trim();
-        if (/^(https?:|mailto:|\/|#)/i.test(s)) {
-          node.setAttribute(key, s);
+      } else if (lowerKey.startsWith("on")) {
+        if (typeof val === "function") {
+          node.addEventListener(lowerKey.slice(2), val);
         }
+        // Never fall through to setAttribute for string-valued on* handlers.
+        continue;
+      } else if (lowerKey === "srcdoc") {
+        continue;
+      } else if (lowerKey === "href" || lowerKey === "src" || lowerKey === "formaction") {
+        const safeUrl = sanitizeUrl(val);
+        if (safeUrl) node.setAttribute(key, safeUrl);
+        continue;
       } else if (val === true) {
         node.setAttribute(key, "");
       } else {

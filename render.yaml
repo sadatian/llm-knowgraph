@@ -25,18 +25,35 @@ services:
         value: "true"
       - key: KNOWGRAPH_COOKIE_SECURE
         value: "true"
-      # Recommended "true" for multi-tenant cloud deployments so server-wide Drive tokens are not exposed unauthenticated
+      # Render sits behind a managed HTTPS reverse proxy that sets X-Forwarded-For
+      - key: KNOWGRAPH_TRUST_PROXY
+        value: "true"
+      # Default: Multi-tenant Google OAuth (per-user login & folder picker).
+      # For single-tenant headless mode instead, set KNOWGRAPH_REQUIRE_AUTH="false",
+      # supply KNOWGRAPH_GDRIVE_TOKEN_JSON + KNOWGRAPH_GDRIVE_FOLDER_ID below, and
+      # omit the OAuth client credentials.
       - key: KNOWGRAPH_REQUIRE_AUTH
         value: "true"
       - key: KNOWGRAPH_MAX_TENANTS
         value: "8"
       - key: KNOWGRAPH_TENANT_IDLE_TTL_SECONDS
         value: "1800"
-      - key: KNOWGRAPH_GDRIVE_FOLDER_ID
+      # Multi-tenant Google OAuth credentials (required when KNOWGRAPH_REQUIRE_AUTH="true")
+      - key: KNOWGRAPH_GDRIVE_CLIENT_ID
         sync: false
-      - key: KNOWGRAPH_GDRIVE_TOKEN_JSON
+      - key: KNOWGRAPH_GDRIVE_CLIENT_SECRET
         sync: false
+      - key: KNOWGRAPH_GDRIVE_REDIRECT_URI
+        # Set to https://<your-render-service>.onrender.com/api/v1/auth/gdrive/callback
+        sync: false
+      # Optional single-tenant headless mode (only when KNOWGRAPH_REQUIRE_AUTH="false"):
+      # - key: KNOWGRAPH_GDRIVE_FOLDER_ID
+      #   sync: false
+      # - key: KNOWGRAPH_GDRIVE_TOKEN_JSON
+      #   sync: false
       - key: KNOWGRAPH_SESSION_SECRET
         generateValue: true
       - key: KNOWGRAPH_RELOAD_TOKEN
+        generateValue: true
+      - key: KNOWGRAPH_METRICS_TOKEN
         generateValue: true

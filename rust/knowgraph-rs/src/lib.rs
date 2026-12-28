@@ -14,5 +14,5 @@ pub mod store;
 pub use knowgraph_core::models;
 pub use knowgraph_core::COMPILER_VERSION;
 
-pub const VERSION: &str = "3.0.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SUPPORTED_SCHEMA_PREFIX: &str = "1.1";

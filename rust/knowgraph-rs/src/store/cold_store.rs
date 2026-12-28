@@ -218,10 +218,10 @@ impl ColdRecordStore for InMemoryColdStore {
 }
 
 /// Embedded SQLite implementation of [`ColdRecordStore`] with WAL journal mode,
-/// 256 MB memory-mapped I/O, and FTS5 full-text search (`records_fts`).
+/// 32 MB memory-mapped I/O, and FTS5 full-text search (`records_fts`).
 #[cfg(feature = "sqlite-cold-store")]
 pub struct SqliteColdStore {
-    conn: Mutex<rusqlite::Connection>,
+    conn: Mutex<Option<rusqlite::Connection>>,
     temp_path: Option<PathBuf>,
 }
 
@@ -237,6 +237,9 @@ impl std::fmt::Debug for SqliteColdStore {
 #[cfg(feature = "sqlite-cold-store")]
 impl Drop for SqliteColdStore {
     fn drop(&mut self) {
+        // Explicitly close the SQLite Connection BEFORE unlinking .sqlite / -wal / -shm files.
+        let conn_to_drop = self.conn.lock().take();
+        drop(conn_to_drop);
         if let Some(ref path) = self.temp_path {
             let _ = std::fs::remove_file(path);
             let mut wal = path.as_os_str().to_os_string();
@@ -251,8 +254,52 @@ impl Drop for SqliteColdStore {
 
 #[cfg(feature = "sqlite-cold-store")]
 impl SqliteColdStore {
-    /// Target SQLite `mmap_size` (256 MiB).
-    pub const MMAP_SIZE_BYTES: i64 = 268_435_456;
+    /// Target SQLite `mmap_size` (32 MiB, safe for 512 MiB containers).
+    pub const MMAP_SIZE_BYTES: i64 = 33_554_432;
+
+    #[cfg(unix)]
+    fn enforce_unix_permissions(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+
+    #[cfg(not(unix))]
+    fn enforce_unix_permissions(_path: &Path, _mode: u32) {}
+
+    fn cleanup_stale_pid_files(dir: &Path) {
+        let current_pid = std::process::id();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            // Expected pattern: <prefix>-<pid>-<seq>.sqlite[-(wal|shm)]
+            let base = name
+                .strip_suffix("-wal")
+                .or_else(|| name.strip_suffix("-shm"))
+                .unwrap_or(name);
+            let Some(stem) = base.strip_suffix(".sqlite") else {
+                continue;
+            };
+            let mut rev = stem.rsplit('-');
+            let Some(_seq) = rev.next() else { continue };
+            let Some(pid_str) = rev.next() else { continue };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if pid == current_pid {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if Path::new(&format!("/proc/{pid}")).exists() {
+                continue;
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 
     /// Opens or creates a file-backed [`SqliteColdStore`] at `path`.
     ///
@@ -267,9 +314,10 @@ impl SqliteColdStore {
         }
         let conn = rusqlite::Connection::open(path_ref)
             .map_err(|e| format!("failed to open sqlite cold store: {e}"))?;
+        Self::enforce_unix_permissions(path_ref, 0o600);
         Self::init_connection(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(Some(conn)),
             temp_path: None,
         })
     }
@@ -280,15 +328,17 @@ impl SqliteColdStore {
             .map_err(|e| format!("failed to open in-memory sqlite cold store: {e}"))?;
         Self::init_connection(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(Some(conn)),
             temp_path: None,
         })
     }
 
     /// Opens a file-backed [`SqliteColdStore`] inside the OS temp directory
-    /// (`std::env::temp_dir()`) that is automatically removed on drop.
+    /// (`std::env::temp_dir()`) with `0700`/`0600` Unix permissions that is
+    /// automatically removed on drop.
     pub fn open_temp(prefix: &str) -> Result<Self, String> {
         static COUNTER: AtomicU64 = AtomicU64::new(1);
+        static CLEANUP_ONCE: std::sync::Once = std::sync::Once::new();
         let safe_prefix: String = prefix
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -296,6 +346,12 @@ impl SqliteColdStore {
         let pid = std::process::id();
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join("knowgraph-cold-store");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create cold store temp dir: {e}"))?;
+        Self::enforce_unix_permissions(&dir, 0o700);
+        CLEANUP_ONCE.call_once(|| {
+            Self::cleanup_stale_pid_files(&dir);
+        });
         let path = dir.join(format!("{safe_prefix}-{pid}-{seq}.sqlite"));
         let mut store = Self::open(&path)?;
         store.temp_path = Some(path);
@@ -306,7 +362,7 @@ impl SqliteColdStore {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA mmap_size = 268435456;
+             PRAGMA mmap_size = 33554432;
              CREATE TABLE IF NOT EXISTS records (
                  id TEXT PRIMARY KEY NOT NULL,
                  payload TEXT NOT NULL
@@ -323,14 +379,16 @@ impl SqliteColdStore {
 
     /// Returns the active SQLite `journal_mode` pragma value (e.g. `"wal"` or `"memory"`).
     pub fn journal_mode(&self) -> Result<String, String> {
-        let conn = self.conn.lock();
+        let guard = self.conn.lock();
+        let conn = guard.as_ref().ok_or_else(|| "cold store closed".to_string())?;
         conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
             .map_err(|e| e.to_string())
     }
 
     /// Returns the active SQLite `mmap_size` pragma value in bytes.
     pub fn mmap_size(&self) -> Result<i64, String> {
-        let conn = self.conn.lock();
+        let guard = self.conn.lock();
+        let conn = guard.as_ref().ok_or_else(|| "cold store closed".to_string())?;
         conn.query_row("PRAGMA mmap_size;", [], |row| row.get::<_, i64>(0))
             .map_err(|e| e.to_string())
     }
@@ -372,7 +430,8 @@ impl SqliteColdStore {
 #[cfg(feature = "sqlite-cold-store")]
 impl ColdRecordStore for SqliteColdStore {
     fn get_payload(&self, id: &str) -> Option<String> {
-        let conn = self.conn.lock();
+        let guard = self.conn.lock();
+        let conn = guard.as_ref()?;
         conn.query_row(
             "SELECT payload FROM records WHERE id = ?1",
             rusqlite::params![id],
@@ -383,7 +442,8 @@ impl ColdRecordStore for SqliteColdStore {
 
     fn put(&self, id: &str, payload: &str) -> Result<(), String> {
         let (title, label) = Self::extract_fts_fields(payload);
-        let mut conn = self.conn.lock();
+        let mut guard = self.conn.lock();
+        let conn = guard.as_mut().ok_or_else(|| "cold store closed".to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         tx.execute(
             "INSERT OR REPLACE INTO records (id, payload) VALUES (?1, ?2)",
@@ -407,7 +467,8 @@ impl ColdRecordStore for SqliteColdStore {
         if items.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock();
+        let mut guard = self.conn.lock();
+        let conn = guard.as_mut().ok_or_else(|| "cold store closed".to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         {
             let mut stmt_rec = tx
@@ -439,7 +500,10 @@ impl ColdRecordStore for SqliteColdStore {
     }
 
     fn len(&self) -> usize {
-        let conn = self.conn.lock();
+        let guard = self.conn.lock();
+        let Some(conn) = guard.as_ref() else {
+            return 0;
+        };
         conn.query_row("SELECT COUNT(*) FROM records", [], |row| row.get::<_, i64>(0))
             .map(|n| n.max(0) as usize)
             .unwrap_or(0)
@@ -452,7 +516,10 @@ impl ColdRecordStore for SqliteColdStore {
         let Some(fts_query) = Self::format_fts5_query(query) else {
             return Vec::new();
         };
-        let conn = self.conn.lock();
+        let guard = self.conn.lock();
+        let Some(conn) = guard.as_ref() else {
+            return Vec::new();
+        };
         let Ok(mut stmt) = conn.prepare_cached(
             "SELECT id FROM records_fts WHERE records_fts MATCH ?1 ORDER BY bm25(records_fts) LIMIT ?2",
         ) else {
@@ -472,27 +539,29 @@ impl ColdRecordStore for SqliteColdStore {
     }
 }
 
-/// Creates the default [`ColdRecordStore`] backend for an offloaded slug.
+/// Creates the default [`ColdRecordStore`] backend for an offloaded slug when
+/// `sqlite-cold-store` is compiled in.
 ///
 /// - When `sqlite-cold-store` is enabled, creates a temp-file-backed WAL+mmap+FTS5
 ///   [`SqliteColdStore`] in `std::env::temp_dir()` (never inside `knowledge-graphs/`),
 ///   falling back to `:memory:` if temp file creation fails.
-/// - Otherwise, creates a zero-dependency [`InMemoryColdStore`].
-pub fn create_default_cold_store(slug: &str) -> Arc<dyn ColdRecordStore> {
+/// - When `sqlite-cold-store` is disabled (`--no-default-features`), returns `None`
+///   to avoid `InMemoryColdStore` heap duplication and per-read JSON reparsing.
+pub fn create_default_cold_store(slug: &str) -> Option<Arc<dyn ColdRecordStore>> {
     #[cfg(feature = "sqlite-cold-store")]
     {
         if let Ok(store) = SqliteColdStore::open_temp(slug) {
-            return Arc::new(store);
+            return Some(Arc::new(store));
         }
         if let Ok(store) = SqliteColdStore::open_in_memory() {
-            return Arc::new(store);
+            return Some(Arc::new(store));
         }
-        Arc::new(InMemoryColdStore::new())
+        None
     }
     #[cfg(not(feature = "sqlite-cold-store"))]
     {
         let _ = slug;
-        Arc::new(InMemoryColdStore::new())
+        None
     }
 }
 
@@ -626,5 +695,28 @@ mod tests {
         assert_eq!(store.len(), 3);
         assert!(store.get("n:2").unwrap().contains("Second Node"));
         assert_eq!(store.search("gamma", 5), vec!["n:3".to_string()]);
+    }
+
+    #[cfg(all(feature = "sqlite-cold-store", unix))]
+    #[test]
+    fn sqlite_cold_store_temp_enforces_unix_permissions_and_32mib_mmap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(SqliteColdStore::MMAP_SIZE_BYTES, 33_554_432);
+        let store = SqliteColdStore::open_temp("perm-check").expect("open_temp succeeds");
+        assert_eq!(store.mmap_size().unwrap(), 33_554_432);
+
+        let db_path = store.temp_path.as_ref().expect("temp_path set").clone();
+        let dir_path = db_path.parent().unwrap();
+        let dir_mode = std::fs::metadata(dir_path).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "cold store temp dir must be 0700");
+        assert_eq!(file_mode, 0o600, "cold store sqlite file must be 0600");
+
+        drop(store);
+        assert!(
+            !db_path.exists(),
+            "temp sqlite file must be unlinked cleanly after Connection drop"
+        );
     }
 }

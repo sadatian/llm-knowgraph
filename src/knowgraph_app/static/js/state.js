@@ -15,6 +15,7 @@ export const appState = {
   schema: null,
   meta: null,
   currentSkeleton: null,
+  deltaPreviewDiff: null, // { slug, added_ids, updated_ids, conflict_ids }
 };
 
 export function syncHash() {

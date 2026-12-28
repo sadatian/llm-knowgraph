@@ -43,20 +43,39 @@ spec:
               value: "true"
             - name: KNOWGRAPH_COOKIE_SECURE
               value: "true"
-            # Recommended "true" for multi-tenant cloud deployments so server-wide Drive tokens are not exposed unauthenticated
+            # Cloud Run sits behind Google's managed HTTPS load balancer (X-Forwarded-For)
+            - name: KNOWGRAPH_TRUST_PROXY
+              value: "true"
+            # Default: Multi-tenant Google OAuth (per-user login & folder picker).
+            # For single-tenant headless mode instead, set KNOWGRAPH_REQUIRE_AUTH="false",
+            # uncomment KNOWGRAPH_GDRIVE_FOLDER_ID + KNOWGRAPH_GDRIVE_TOKEN_JSON below,
+            # and omit the OAuth client credentials.
             - name: KNOWGRAPH_REQUIRE_AUTH
               value: "true"
             - name: KNOWGRAPH_MAX_TENANTS
               value: "8"
             - name: KNOWGRAPH_TENANT_IDLE_TTL_SECONDS
               value: "1800"
-            - name: KNOWGRAPH_GDRIVE_FOLDER_ID
-              value: "REPLACE_WITH_GDRIVE_FOLDER_ID"
-            - name: KNOWGRAPH_GDRIVE_TOKEN_JSON
+            - name: KNOWGRAPH_GDRIVE_CLIENT_ID
               valueFrom:
                 secretKeyRef:
-                  name: knowgraph-gdrive-token
+                  name: knowgraph-gdrive-client-id
                   key: latest
+            - name: KNOWGRAPH_GDRIVE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: knowgraph-gdrive-client-secret
+                  key: latest
+            - name: KNOWGRAPH_GDRIVE_REDIRECT_URI
+              value: "https://REPLACE_WITH_SERVICE_URL/api/v1/auth/gdrive/callback"
+            # Optional single-tenant headless mode (only when KNOWGRAPH_REQUIRE_AUTH="false"):
+            # - name: KNOWGRAPH_GDRIVE_FOLDER_ID
+            #   value: "REPLACE_WITH_GDRIVE_FOLDER_ID"
+            # - name: KNOWGRAPH_GDRIVE_TOKEN_JSON
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: knowgraph-gdrive-token
+            #       key: latest
             - name: KNOWGRAPH_SESSION_SECRET
               valueFrom:
                 secretKeyRef:
@@ -66,6 +85,11 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: knowgraph-reload-token
+                  key: latest
+            - name: KNOWGRAPH_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: knowgraph-metrics-token
                   key: latest
             # Optional: Enable encrypted external session storage (Phase 10.3.1) to safely
             # raise autoscaling.knative.dev/maxScale above "1" for multi-replica SaaS:

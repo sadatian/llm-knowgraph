@@ -163,8 +163,16 @@ export const api = {
     }
     return apiGet(`/api/v1/graphs/${encodeURIComponent(slug)}/records?${qs.toString()}`, { useCache: false });
   },
-  replay: (slug, upToDelta) =>
-    apiGet(`/api/v1/graphs/${encodeURIComponent(slug)}/replay?up_to_delta=${upToDelta}`, { useCache: false }),
+  replay: (slug, upToDelta) => {
+    if (localModeProvider) {
+      return Promise.reject(
+        new Error("Delta replay requires knowgraph-rs server (WASM support planned in v4)")
+      );
+    }
+    return apiGet(`/api/v1/graphs/${encodeURIComponent(slug)}/replay?up_to_delta=${upToDelta}`, {
+      useCache: false,
+    });
+  },
   ego: (slug, nodeId, hops = 1, mode = "folded") =>
     localModeProvider
       ? Promise.resolve(localModeProvider.ego(slug, nodeId, hops, mode))
@@ -178,7 +186,9 @@ export const api = {
       ? Promise.resolve(localModeProvider.deltas(slug))
       : apiGet(`/api/v1/graphs/${encodeURIComponent(slug)}/deltas`),
   raw: (slug, file = "graph", lineStart = 1, lineEnd = 80) =>
-    apiGet(`/api/v1/graphs/${encodeURIComponent(slug)}/raw?file=${encodeURIComponent(file)}&line_start=${lineStart}&line_end=${lineEnd}`, { useCache: false }),
+    localModeProvider
+      ? Promise.resolve(localModeProvider.raw(slug, file, lineStart, lineEnd))
+      : apiGet(`/api/v1/graphs/${encodeURIComponent(slug)}/raw?file=${encodeURIComponent(file)}&line_start=${lineStart}&line_end=${lineEnd}`, { useCache: false }),
   audit: (slug = null, mode = "folded") => {
     if (localModeProvider) return Promise.resolve(localModeProvider.audit(slug, mode));
     const qs = new URLSearchParams({ mode });
@@ -194,15 +204,50 @@ export const api = {
   },
   archiveList: () =>
     localModeProvider ? Promise.resolve(localModeProvider.archiveList()) : apiGet("/api/v1/archive"),
-  archiveFile: (filename, diffWithLive = true) =>
-    apiGet(`/api/v1/archive/${encodeURIComponent(filename)}?diff_with_live=${diffWithLive}`, { useCache: false }),
-  reload: (force = false, reloadToken = null) =>
-    apiPost(
+  archiveFile: (filename, diffWithLive = true) => {
+    if (localModeProvider) {
+      return Promise.reject(
+        new Error("Archive diff requires knowgraph-rs server (WASM support planned in v4)")
+      );
+    }
+    return apiGet(
+      `/api/v1/archive/${encodeURIComponent(filename)}?diff_with_live=${diffWithLive}`,
+      { useCache: false }
+    );
+  },
+  reload: (force = false, reloadToken = null) => {
+    if (localModeProvider) {
+      return Promise.resolve(localModeProvider.reload(force));
+    }
+    return apiPost(
       `/api/v1/reload?force=${force}`,
       null,
       reloadToken ? { "X-Knowgraph-Reload-Token": reloadToken } : {}
-    ),
-  validateDeltaDraft: (draft) => apiPost("/api/v1/delta-studio/validate", draft),
+    );
+  },
+  validateDeltaDraft: (draft) => {
+    if (localModeProvider) {
+      return Promise.resolve({
+        valid: false,
+        suggested_filename: "",
+        suggested_relpath: "",
+        errors: [
+          {
+            index: -1,
+            field: "local_mode",
+            message:
+              "Delta Studio validation requires knowgraph-rs server (WASM support planned in v4)",
+          },
+        ],
+        warnings: [],
+        compiled_jsonl: "",
+        dry_run: null,
+        preview: null,
+        local_mode_unsupported: true,
+      });
+    }
+    return apiPost("/api/v1/delta-studio/validate", draft);
+  },
 
   // Google Drive OAuth & Directory Picker endpoints
   gdriveStatus: () => apiGet("/api/v1/auth/gdrive/status", { useCache: false }),

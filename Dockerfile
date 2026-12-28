@@ -14,15 +14,15 @@ WORKDIR /build
 
 RUN pip install --no-cache-dir uv
 
-# Cache dependencies before copying source code
+# Cache dependencies before copying source code (include --extra gdrive for headless Drive auth in v3.0.0)
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --frozen --no-dev --extra gdrive --no-install-project
 
 COPY README.md ./
 COPY src ./src
 
-# Install project into isolated venv (no uv/pip needed in runtime image; _RestDriveService handles read-only Drive)
-RUN uv sync --frozen --no-dev
+# Install project into isolated venv (headless Drive auth requires google-auth/googleapiclient until Python HTTP server retirement in v4.0.0)
+RUN uv sync --frozen --no-dev --extra gdrive
 
 
 FROM python:3.12-slim AS runtime

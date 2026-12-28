@@ -2,6 +2,10 @@
 members = ["knowgraph-core", "knowgraph-rs"]
 resolver = "2"
 
+[workspace.package]
+version = "3.0.0"
+edition = "2021"
+
 [profile.release]
 opt-level = "z"
 lto = "fat"

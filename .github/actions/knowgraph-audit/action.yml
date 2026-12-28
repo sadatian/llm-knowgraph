@@ -49,16 +49,19 @@ runs:
     - name: Resolve or build knowgraph-rs binary
       id: build
       shell: bash
+      env:
+        INPUT_BINARY_PATH: ${{ inputs.binary-path }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        if [[ -n "${{ inputs.binary-path }}" ]]; then
-          echo "bin=${{ inputs.binary-path }}" >> "$GITHUB_OUTPUT"
+        if [[ -n "$INPUT_BINARY_PATH" ]]; then
+          echo "bin=${INPUT_BINARY_PATH}" >> "$GITHUB_OUTPUT"
         else
           if ! command -v cargo >/dev/null 2>&1; then
             echo "::error::Rust/cargo toolchain not found. Install Rust or provide binary-path."
             exit 1
           fi
-          workspace_dir="${{ github.action_path }}/../../../rust"
+          workspace_dir="${ACTION_PATH}/../../../rust"
           cargo build -p knowgraph-rs --release --no-default-features --manifest-path "${workspace_dir}/Cargo.toml"
           echo "bin=${workspace_dir}/target/release/knowgraph-rs" >> "$GITHUB_OUTPUT"
         fi
@@ -66,27 +69,35 @@ runs:
     - name: Run knowgraph-rs audit
       id: audit
       shell: bash
+      env:
+        AUDIT_BIN: ${{ steps.build.outputs.bin }}
+        INPUT_ROOT: ${{ inputs.root }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_SLUG: ${{ inputs.slug }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
       run: |
         set +e
         args=(
           audit
           --ci
-          --root "${{ inputs.root }}"
-          --mode "${{ inputs.mode }}"
-          --format "${{ inputs.format }}"
-          --fail-on "${{ inputs.fail-on }}"
+          --root "$INPUT_ROOT"
+          --mode "$INPUT_MODE"
+          --format "$INPUT_FORMAT"
+          --fail-on "$INPUT_FAIL_ON"
         )
-        if [[ -n "${{ inputs.slug }}" ]]; then
-          args+=(--slug "${{ inputs.slug }}")
+        if [[ -n "$INPUT_SLUG" ]]; then
+          args+=(--slug "$INPUT_SLUG")
         fi
 
-        if [[ "${{ inputs.format }}" == "sarif" ]]; then
-          sarif_path="${{ inputs.sarif-file }}"
-          "${{ steps.build.outputs.bin }}" "${args[@]}" > "${sarif_path}"
+        if [[ "$INPUT_FORMAT" == "sarif" ]]; then
+          sarif_path="$INPUT_SARIF_FILE"
+          "$AUDIT_BIN" "${args[@]}" > "${sarif_path}"
           code=$?
           echo "sarif-file=${sarif_path}" >> "$GITHUB_OUTPUT"
         else
-          "${{ steps.build.outputs.bin }}" "${args[@]}"
+          "$AUDIT_BIN" "${args[@]}"
           code=$?
           echo "sarif-file=" >> "$GITHUB_OUTPUT"
         fi
@@ -96,13 +107,15 @@ runs:
 
     - name: Upload SARIF report
       if: always() && inputs.upload-sarif == 'true' && inputs.format == 'sarif' && steps.audit.outputs.sarif-file != ''
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
       with:
         sarif_file: ${{ steps.audit.outputs.sarif-file }}
 
     - name: Enforce audit exit code
       if: always() && steps.audit.outputs.exit-code != '0'
       shell: bash
+      env:
+        AUDIT_EXIT_CODE: ${{ steps.audit.outputs.exit-code }}
       run: |
-        echo "::error::knowgraph-rs audit failed with exit code ${{ steps.audit.outputs.exit-code }}"
-        exit "${{ steps.audit.outputs.exit-code }}"
+        echo "::error::knowgraph-rs audit failed with exit code ${AUDIT_EXIT_CODE}"
+        exit "${AUDIT_EXIT_CODE}"

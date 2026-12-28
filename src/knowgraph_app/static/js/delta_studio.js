@@ -93,7 +93,7 @@ function syncTextareasIntoStudioOps() {
   });
 }
 
-export function renderDeltaStudioView(container) {
+export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
   const hubs = appState.meta?.hubs || [];
   const defaultSlug = appState.activeSlug || hubs[0]?.id || "";
 
@@ -286,8 +286,15 @@ export function renderDeltaStudioView(container) {
           (Array.isArray(preview.updated_ids) && preview.updated_ids.length > 0) ||
           (Array.isArray(preview.conflict_ids) && preview.conflict_ids.length > 0));
       if (hasPreviewIds) {
-        applyDeltaPreviewDiff(preview);
+        appState.deltaPreviewDiff = {
+          slug: payload.target_graph,
+          added_ids: preview.added_ids || [],
+          updated_ids: preview.updated_ids || [],
+          conflict_ids: preview.conflict_ids || [],
+        };
+        applyDeltaPreviewDiff(appState.deltaPreviewDiff);
       } else {
+        appState.deltaPreviewDiff = null;
         clearDeltaPreviewDiff();
       }
 
@@ -320,6 +327,37 @@ export function renderDeltaStudioView(container) {
             }),
           ]
         : [];
+
+      const previewCanvasBtn = hasPreviewIds
+        ? el(
+            "button",
+            {
+              class: "btn btn-primary btn-xs",
+              id: "ds-preview-canvas-btn",
+              onClick: () => {
+                if (typeof onPreviewOnCanvas === "function") {
+                  onPreviewOnCanvas(appState.deltaPreviewDiff);
+                }
+              },
+            },
+            "Preview Diff on Canvas"
+          )
+        : null;
+
+      const clearPreviewBtn = hasPreviewIds
+        ? el(
+            "button",
+            {
+              class: "btn btn-xs",
+              id: "ds-clear-preview-btn",
+              onClick: () => {
+                appState.deltaPreviewDiff = null;
+                clearDeltaPreviewDiff();
+              },
+            },
+            "Clear Preview"
+          )
+        : null;
 
       const copyBtn = el(
         "button",
@@ -384,10 +422,18 @@ export function renderDeltaStudioView(container) {
           )
         ),
         ...dryNodes,
-        el("div", { class: "btn-row", style: "margin:8px 0;" }, downloadBtn, copyBtn),
+        el(
+          "div",
+          { class: "btn-row", style: "margin:8px 0;" },
+          previewCanvasBtn,
+          clearPreviewBtn,
+          downloadBtn,
+          copyBtn
+        ),
         el("pre", { class: "code-block" }, res.compiled_jsonl)
       );
     } catch (err) {
+      appState.deltaPreviewDiff = null;
       clearDeltaPreviewDiff();
       replaceChildrenSafe(
         out,

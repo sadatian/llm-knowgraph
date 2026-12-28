@@ -3,10 +3,9 @@
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tracing::{error, info};
+use tracing::info;
 
 use knowgraph_rs::api::{build_http_client, create_router, init_app_state};
 use knowgraph_rs::cli::audit::{format_audit_report, should_fail, AuditFormat, FailOn};
@@ -93,6 +92,8 @@ enum Commands {
     },
     /// Validate a local delta JSONL file against a compiled graph without starting HTTP
     ValidateDelta {
+        /// Optional positional path to the delta JSONL file (alternative to --file / --delta)
+        file_pos: Option<PathBuf>,
         #[arg(long)]
         root: Option<PathBuf>,
         #[arg(long)]
@@ -100,7 +101,10 @@ enum Commands {
         #[arg(long)]
         slug: Option<String>,
         #[arg(long, alias = "delta")]
-        file: PathBuf,
+        file: Option<PathBuf>,
+        /// Exit non-zero on validation warnings as well as errors
+        #[arg(long, default_value_t = false)]
+        strict: bool,
     },
 }
 
@@ -268,11 +272,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             knowgraph_rs::mcp::run(args).await?;
         }
         Some(Commands::ValidateDelta {
+            file_pos,
             root,
             backend,
             slug,
             file,
+            strict,
         }) => {
+            let file = file
+                .or(file_pos)
+                .ok_or("validate-delta requires a delta file path (positional or --file <PATH>)")?;
             if let Some(r) = root {
                 cfg.root = r;
             }
@@ -362,6 +371,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let output = serde_json::json!({
                 "valid": valid,
+                "strict": strict,
                 "file": file_display,
                 "target_graph": target_graph,
                 "op_count": parsed.ops.len(),
@@ -370,9 +380,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "errors": errors,
                 "warnings": warnings,
                 "dry_run": result["dry_run"],
+                "preview": result["preview"],
             });
             println!("{}", serde_json::to_string_pretty(&output)?);
-            if !valid {
+            if !valid || (strict && !warnings.is_empty()) {
                 std::process::exit(1);
             }
         }
@@ -419,33 +430,18 @@ async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
     let state = init_app_state(cfg.clone(), true).await;
 
-    // Spawn background lazy initial build if enabled
-    if cfg.lazy_build {
-        if let Some(ref def_ctx) = state.tenant_manager.default_context {
-            let st = Arc::clone(&state);
-            let handle = Arc::clone(&def_ctx.store_handle);
-            tokio::spawn(async move {
-                match handle.build(false).await {
-                    Ok(rep) => {
-                        info!(
-                            "Background AOT build ready: {} slug(s) in {:.2} ms",
-                            rep.total_slugs, rep.elapsed_ms
-                        );
-                        st.ready.store(true, Ordering::Relaxed);
-                    }
-                    Err(e) => {
-                        error!("Background initial AOT build failed: {e}");
-                        *st.build_error.write() = Some(e.0);
-                    }
-                }
-            });
-        }
+    // Spawn background lazy initial build if enabled (with Cloud ADC auth_required fallback)
+    if cfg.lazy_build && state.tenant_manager.has_default_context() {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            knowgraph_rs::api::run_lazy_initial_build(st).await;
+        });
     }
 
     // Spawn optional local filesystem watcher
     #[cfg(feature = "watch")]
     if cfg.watch && cfg.backend == BackendType::Local {
-        if let Some(ref def_ctx) = state.tenant_manager.default_context {
+        if let Some(def_ctx) = state.tenant_manager.default_context() {
             let root = cfg.resolved_root();
             let handle = Arc::clone(&def_ctx.store_handle);
             let interval = cfg.watch_interval_ms;
@@ -455,13 +451,40 @@ async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Spawn periodic background session & idle tenant reaper (60s interval), wired to graceful shutdown
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let reaper_state = Arc::clone(&state);
+    let reaper_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // consume immediate first tick
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    reaper_state.session_manager.prune_expired_sessions();
+                    reaper_state.tenant_manager.reap_idle();
+                }
+                _ = shutdown_rx.changed() => {
+                    break;
+                }
+            }
+        }
+    });
+
     let app = create_router(state);
     let listener = TcpListener::bind(bind_addr).await?;
     info!("knowgraph-rs v{} listening on http://{}", knowgraph_rs::VERSION, bind_addr);
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    })
+    .await?;
+    let _ = reaper_handle.await;
     Ok(())
 }
 

@@ -84,6 +84,8 @@ pub struct AppConfig {
     pub max_tenants: usize,
     pub tenant_idle_ttl_seconds: u64,
     pub cold_store_threshold: usize,
+    pub trust_proxy: bool,
+    pub mcp_token: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -128,6 +130,8 @@ impl Default for AppConfig {
             max_tenants: 8,
             tenant_idle_ttl_seconds: 1800,
             cold_store_threshold: DEFAULT_COLD_STORE_THRESHOLD,
+            trust_proxy: false,
+            mcp_token: None,
         }
     }
 }
@@ -245,6 +249,12 @@ impl AppConfig {
 
         let cold_store_threshold = cold_store_threshold_from_env();
 
+        let trust_proxy = env_non_empty("KNOWGRAPH_TRUST_PROXY")
+            .and_then(|v| parse_bool_str(&v))
+            .unwrap_or(false);
+
+        let mcp_token = env_non_empty("KNOWGRAPH_MCP_TOKEN");
+
         Self {
             root,
             cache_dir,
@@ -293,6 +303,8 @@ impl AppConfig {
             max_tenants,
             tenant_idle_ttl_seconds,
             cold_store_threshold,
+            trust_proxy,
+            mcp_token,
         }
     }
 

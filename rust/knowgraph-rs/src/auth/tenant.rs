@@ -66,7 +66,7 @@ struct TenantEntry {
 }
 
 pub struct TenantManager {
-    pub default_context: Option<Arc<TenantContext>>,
+    default_context: arc_swap::ArcSwapOption<TenantContext>,
     http_client: reqwest::Client,
     precompress: bool,
     max_tenants: usize,
@@ -81,13 +81,25 @@ impl TenantManager {
         http_client: reqwest::Client,
     ) -> Self {
         Self {
-            default_context,
+            default_context: arc_swap::ArcSwapOption::new(default_context),
             http_client,
             precompress: config.precompress_gzip,
             max_tenants: config.max_tenants.max(1),
             idle_ttl: Duration::from_secs(config.tenant_idle_ttl_seconds),
             entries: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn default_context(&self) -> Option<Arc<TenantContext>> {
+        self.default_context.load_full()
+    }
+
+    pub fn has_default_context(&self) -> bool {
+        self.default_context.load().is_some()
+    }
+
+    pub fn clear_default_context(&self) {
+        self.default_context.store(None);
     }
 
     fn reap_idle_locked(
