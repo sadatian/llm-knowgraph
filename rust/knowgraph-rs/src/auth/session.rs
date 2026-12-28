@@ -57,12 +57,15 @@ pub struct UserSession {
     pub inner: Mutex<UserSessionInner>,
 }
 
+pub type UserExpiredCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct SessionManager {
     secret_bytes: [u8; 32],
     pub ttl_seconds: u64,
     oauth_client: GDriveOAuthClient,
     sessions: RwLock<HashMap<String, Arc<UserSession>>>,
     pending: RwLock<HashMap<String, PendingOAuthState>>,
+    on_user_expired: RwLock<Option<UserExpiredCallback>>,
 }
 
 impl SessionManager {
@@ -84,7 +87,59 @@ impl SessionManager {
             oauth_client,
             sessions: RwLock::new(HashMap::new()),
             pending: RwLock::new(HashMap::new()),
+            on_user_expired: RwLock::new(None),
         }
+    }
+
+    pub fn set_on_user_expired(&self, cb: UserExpiredCallback) {
+        *self.on_user_expired.write() = Some(cb);
+    }
+
+    fn prune_expired_locked(
+        &self,
+        guard: &mut HashMap<String, Arc<UserSession>>,
+        now: u64,
+    ) -> Vec<String> {
+        let mut expired_subs = std::collections::HashSet::new();
+        guard.retain(|_, s| {
+            let keep = match s.inner.try_lock() {
+                Ok(inner) => now.saturating_sub(inner.last_seen_at) <= self.ttl_seconds,
+                Err(_) => true,
+            };
+            if !keep {
+                expired_subs.insert(s.user_sub.clone());
+            }
+            keep
+        });
+        if expired_subs.is_empty() {
+            return Vec::new();
+        }
+        expired_subs
+            .into_iter()
+            .filter(|sub| !guard.values().any(|s| s.user_sub == *sub))
+            .collect()
+    }
+
+    fn notify_expired_users(&self, user_subs: Vec<String>) {
+        if user_subs.is_empty() {
+            return;
+        }
+        let cb = self.on_user_expired.read().clone();
+        if let Some(cb) = cb {
+            for sub in user_subs {
+                cb(&sub);
+            }
+        }
+    }
+
+    pub fn prune_expired_sessions(&self) -> Vec<String> {
+        let now = now_secs();
+        let orphaned = {
+            let mut guard = self.sessions.write();
+            self.prune_expired_locked(&mut guard, now)
+        };
+        self.notify_expired_users(orphaned.clone());
+        orphaned
     }
 
     fn sign(&self, value: &str) -> String {
@@ -197,17 +252,28 @@ impl SessionManager {
                 last_seen_at: now,
             }),
         });
-        let mut guard = self.sessions.write();
-        if guard.len() >= MAX_SESSIONS {
-            if let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, s)| s.created_at)
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest_key);
+        let orphaned = {
+            let mut guard = self.sessions.write();
+            let mut expired = self.prune_expired_locked(&mut guard, now);
+            if guard.len() >= MAX_SESSIONS {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, s)| s.created_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    if let Some(removed) = guard.remove(&oldest_key) {
+                        if !guard.values().any(|s| s.user_sub == removed.user_sub)
+                            && !expired.contains(&removed.user_sub)
+                        {
+                            expired.push(removed.user_sub.clone());
+                        }
+                    }
+                }
             }
-        }
-        guard.insert(session_id.clone(), Arc::clone(&sess));
+            guard.insert(session_id.clone(), Arc::clone(&sess));
+            expired
+        };
+        self.notify_expired_users(orphaned);
         (sess, self.sign(&session_id))
     }
 
@@ -218,7 +284,18 @@ impl SessionManager {
         let mut inner = sess.inner.lock().await;
         if now.saturating_sub(inner.last_seen_at) > self.ttl_seconds {
             drop(inner);
-            self.sessions.write().remove(&sid);
+            let orphaned = {
+                let mut guard = self.sessions.write();
+                guard.remove(&sid);
+                let mut expired = self.prune_expired_locked(&mut guard, now);
+                if !guard.values().any(|s| s.user_sub == sess.user_sub)
+                    && !expired.contains(&sess.user_sub)
+                {
+                    expired.push(sess.user_sub.clone());
+                }
+                expired
+            };
+            self.notify_expired_users(orphaned);
             return None;
         }
         inner.last_seen_at = now;
@@ -277,12 +354,14 @@ impl SessionManager {
 
     pub fn has_active_sessions_for_user(&self, user_sub: &str) -> bool {
         let now = now_secs();
-        let mut guard = self.sessions.write();
-        guard.retain(|_, s| match s.inner.try_lock() {
-            Ok(inner) => now.saturating_sub(inner.last_seen_at) <= self.ttl_seconds,
-            Err(_) => true,
-        });
-        guard.values().any(|s| s.user_sub == user_sub)
+        let (has_active, orphaned) = {
+            let mut guard = self.sessions.write();
+            let expired = self.prune_expired_locked(&mut guard, now);
+            let active = guard.values().any(|s| s.user_sub == user_sub);
+            (active, expired)
+        };
+        self.notify_expired_users(orphaned);
+        has_active
     }
 }
 
@@ -315,5 +394,52 @@ mod tests {
 
         assert!(!sm.has_active_sessions_for_user("zombie-user"));
         assert!(sm.sessions.read().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_last_session_triggers_on_user_expired_callback() {
+        let client = reqwest::Client::new();
+        let oauth = GDriveOAuthClient::new(None, client);
+        let sm = SessionManager::new(Some("test-secret"), 300, oauth);
+        let purged = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let purged_clone = Arc::clone(&purged);
+        sm.set_on_user_expired(Arc::new(move |sub| {
+            purged_clone.lock().push(sub.to_string());
+        }));
+
+        let (sess_a, _cookie_a) = sm.create_session(
+            "user-multi".to_string(),
+            "m@example.com".to_string(),
+            "Multi".to_string(),
+            None,
+            "tok1".to_string(),
+            None,
+            3600,
+        );
+        let (sess_b, _cookie_b) = sm.create_session(
+            "user-multi".to_string(),
+            "m@example.com".to_string(),
+            "Multi".to_string(),
+            None,
+            "tok2".to_string(),
+            None,
+            3600,
+        );
+
+        // Expire only session A: user still has session B, so callback must NOT fire
+        {
+            let mut inner = sess_a.inner.lock().await;
+            inner.last_seen_at = now_secs().saturating_sub(sm.ttl_seconds + 10);
+        }
+        assert!(sm.has_active_sessions_for_user("user-multi"));
+        assert!(purged.lock().is_empty());
+
+        // Expire session B: now user has no active sessions, callback MUST fire
+        {
+            let mut inner = sess_b.inner.lock().await;
+            inner.last_seen_at = now_secs().saturating_sub(sm.ttl_seconds + 10);
+        }
+        assert!(!sm.has_active_sessions_for_user("user-multi"));
+        assert_eq!(purged.lock().as_slice(), &["user-multi".to_string()]);
     }
 }

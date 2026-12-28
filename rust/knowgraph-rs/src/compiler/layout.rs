@@ -1,6 +1,6 @@
 //! Deterministic pure-Rust server-side AOT coordinate computation (force, hierarchical, concentric).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::f64::consts::PI;
 
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +64,180 @@ fn normalize_coords(
     out
 }
 
+const BARNES_HUT_THRESHOLD: usize = 250;
+const BARNES_HUT_THETA: f64 = 0.7;
+const BARNES_HUT_MAX_DEPTH: usize = 40;
+
+#[derive(Debug, Clone)]
+struct QuadNode {
+    cx: f64,
+    cy: f64,
+    half_size: f64,
+    mass: f64,
+    com_x: f64,
+    com_y: f64,
+    /// Single body index if this leaf holds exactly one body.
+    body: Option<usize>,
+    /// Children indices: [NW, NE, SW, SE].
+    children: Option<[usize; 4]>,
+}
+
+impl QuadNode {
+    fn new(cx: f64, cy: f64, half_size: f64) -> Self {
+        Self {
+            cx,
+            cy,
+            half_size,
+            mass: 0.0,
+            com_x: 0.0,
+            com_y: 0.0,
+            body: None,
+            children: None,
+        }
+    }
+
+    fn quadrant(&self, x: f64, y: f64) -> usize {
+        let east = usize::from(x >= self.cx);
+        let south = usize::from(y >= self.cy);
+        south * 2 + east
+    }
+}
+
+struct QuadTree {
+    nodes: Vec<QuadNode>,
+}
+
+impl QuadTree {
+    fn build(pos: &[(f64, f64)]) -> Self {
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &(x, y) in pos {
+            if x < min_x {
+                min_x = x;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+        }
+        let span = (max_x - min_x).max(max_y - min_y).max(1.0);
+        let half_size = span * 0.5 + 1.0;
+        let cx = (min_x + max_x) * 0.5;
+        let cy = (min_y + max_y) * 0.5;
+
+        let mut tree = Self {
+            nodes: Vec::with_capacity(pos.len() * 2),
+        };
+        tree.nodes.push(QuadNode::new(cx, cy, half_size));
+        for (idx, &(x, y)) in pos.iter().enumerate() {
+            tree.insert(0, idx, x, y, pos, 0);
+        }
+        tree
+    }
+
+    fn ensure_children(&mut self, node_idx: usize) -> [usize; 4] {
+        if let Some(c) = self.nodes[node_idx].children {
+            return c;
+        }
+        let cx = self.nodes[node_idx].cx;
+        let cy = self.nodes[node_idx].cy;
+        let q = self.nodes[node_idx].half_size * 0.5;
+        let base = self.nodes.len();
+        self.nodes.push(QuadNode::new(cx - q, cy - q, q)); // NW
+        self.nodes.push(QuadNode::new(cx + q, cy - q, q)); // NE
+        self.nodes.push(QuadNode::new(cx - q, cy + q, q)); // SW
+        self.nodes.push(QuadNode::new(cx + q, cy + q, q)); // SE
+        let children = [base, base + 1, base + 2, base + 3];
+        self.nodes[node_idx].children = Some(children);
+        children
+    }
+
+    fn insert(
+        &mut self,
+        node_idx: usize,
+        body_idx: usize,
+        x: f64,
+        y: f64,
+        pos: &[(f64, f64)],
+        depth: usize,
+    ) {
+        let new_mass = self.nodes[node_idx].mass + 1.0;
+        self.nodes[node_idx].com_x =
+            (self.nodes[node_idx].com_x * self.nodes[node_idx].mass + x) / new_mass;
+        self.nodes[node_idx].com_y =
+            (self.nodes[node_idx].com_y * self.nodes[node_idx].mass + y) / new_mass;
+        self.nodes[node_idx].mass = new_mass;
+
+        if self.nodes[node_idx].children.is_some() {
+            let quad = self.nodes[node_idx].quadrant(x, y);
+            let child = self.nodes[node_idx].children.unwrap()[quad];
+            self.insert(child, body_idx, x, y, pos, depth + 1);
+            return;
+        }
+
+        if let Some(existing_idx) = self.nodes[node_idx].body.take() {
+            if depth >= BARNES_HUT_MAX_DEPTH {
+                // Coincident points at max depth: keep aggregated mass/CoM without subdividing.
+                return;
+            }
+            let children = self.ensure_children(node_idx);
+            let (ex, ey) = pos[existing_idx];
+            let eq = self.nodes[node_idx].quadrant(ex, ey);
+            self.insert(children[eq], existing_idx, ex, ey, pos, depth + 1);
+            let nq = self.nodes[node_idx].quadrant(x, y);
+            self.insert(children[nq], body_idx, x, y, pos, depth + 1);
+        } else if (self.nodes[node_idx].mass - 1.0).abs() < f64::EPSILON {
+            self.nodes[node_idx].body = Some(body_idx);
+        }
+    }
+
+    fn compute_repulsion(&self, target_idx: usize, x: f64, y: f64, k2: f64) -> (f64, f64) {
+        let theta_sq = BARNES_HUT_THETA * BARNES_HUT_THETA;
+        let mut fx = 0.0_f64;
+        let mut fy = 0.0_f64;
+        let mut stack = Vec::with_capacity(64);
+        stack.push(0usize);
+
+        while let Some(node_idx) = stack.pop() {
+            let node = &self.nodes[node_idx];
+            if node.mass == 0.0 {
+                continue;
+            }
+            if node.body == Some(target_idx) && node.children.is_none() {
+                continue;
+            }
+            let dx = x - node.com_x;
+            let dy = y - node.com_y;
+            let raw_dist_sq = dx * dx + dy * dy;
+            let size = node.half_size * 2.0;
+
+            if node.children.is_none() || (size * size < theta_sq * raw_dist_sq) {
+                if raw_dist_sq < 1e-12 && node.mass <= 1.0 {
+                    continue;
+                }
+                let dist_sq = raw_dist_sq.max(1e-4);
+                let factor = (k2 * node.mass) / dist_sq;
+                fx += dx * factor;
+                fy += dy * factor;
+            } else if let Some(children) = node.children {
+                for &child in &children {
+                    if self.nodes[child].mass > 0.0 {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        (fx, fy)
+    }
+}
+
 /// Deterministic Fruchterman-Reingold force-directed layout in pure Rust.
 fn force_layout(node_ids: &[String], edges: &[(String, String)]) -> HashMap<String, (f64, f64)> {
     let n = node_ids.len();
@@ -108,25 +282,36 @@ fn force_layout(node_ids: &[String], edges: &[(String, String)]) -> HashMap<Stri
     let k2 = k * k;
     let iterations = if n <= 400 { 75 } else { 40 };
     let mut temp = area.sqrt() * 0.12;
+    let use_barnes_hut = n > BARNES_HUT_THRESHOLD;
 
     let mut disp = vec![(0.0_f64, 0.0_f64); n];
     for _ in 0..iterations {
         disp.fill((0.0, 0.0));
 
-        // Pairwise repulsion (symmetric O(n^2 / 2))
-        for i in 0..n {
-            let (xi, yi) = pos[i];
-            for j in (i + 1)..n {
-                let dx = xi - pos[j].0;
-                let dy = yi - pos[j].1;
-                let dist = (dx * dx + dy * dy).sqrt().max(1e-2);
-                let rep = k2 / dist;
-                let fx = (dx / dist) * rep;
-                let fy = (dy / dist) * rep;
+        if use_barnes_hut {
+            let tree = QuadTree::build(&pos);
+            for i in 0..n {
+                let (xi, yi) = pos[i];
+                let (fx, fy) = tree.compute_repulsion(i, xi, yi, k2);
                 disp[i].0 += fx;
                 disp[i].1 += fy;
-                disp[j].0 -= fx;
-                disp[j].1 -= fy;
+            }
+        } else {
+            // Pairwise repulsion without sqrt(): fx = dx * (k2 / dist_sq)
+            for i in 0..n {
+                let (xi, yi) = pos[i];
+                for j in (i + 1)..n {
+                    let dx = xi - pos[j].0;
+                    let dy = yi - pos[j].1;
+                    let dist_sq = (dx * dx + dy * dy).max(1e-4);
+                    let factor = k2 / dist_sq;
+                    let fx = dx * factor;
+                    let fy = dy * factor;
+                    disp[i].0 += fx;
+                    disp[i].1 += fy;
+                    disp[j].0 -= fx;
+                    disp[j].1 -= fy;
+                }
             }
         }
 
@@ -282,32 +467,166 @@ fn concentric_layout(
     coords
 }
 
-pub fn compute_graph_layouts(
+pub fn compute_single_layout(
+    layout_name: &str,
     node_ids: &[String],
     edges: &[(String, String)],
+) -> HashMap<String, Point> {
+    let mut sorted_ids = node_ids.to_vec();
+    sorted_ids.sort();
+
+    let raw = match layout_name {
+        "hierarchical" => hierarchical_layout(&sorted_ids, edges),
+        "concentric" => {
+            let mut degrees: HashMap<String, usize> =
+                sorted_ids.iter().map(|nid| (nid.clone(), 0)).collect();
+            for (u, v) in edges {
+                if let Some(d) = degrees.get_mut(u) {
+                    *d += 1;
+                }
+                if let Some(d) = degrees.get_mut(v) {
+                    *d += 1;
+                }
+            }
+            concentric_layout(&sorted_ids, &degrees)
+        }
+        _ => force_layout(&sorted_ids, edges),
+    };
+    normalize_coords(&raw, 1200.0, 820.0)
+}
+
+pub fn compute_graph_layouts_filtered(
+    node_ids: &[String],
+    edges: &[(String, String)],
+    layouts: Option<&[&str]>,
 ) -> HashMap<&'static str, HashMap<String, Point>> {
     let mut sorted_ids = node_ids.to_vec();
     sorted_ids.sort();
 
-    let mut degrees: HashMap<String, usize> =
-        sorted_ids.iter().map(|nid| (nid.clone(), 0)).collect();
-    for (u, v) in edges {
-        if let Some(d) = degrees.get_mut(u) {
-            *d += 1;
+    let want = |name: &str| -> bool {
+        match layouts {
+            None => true,
+            Some(list) => list.contains(&name),
         }
-        if let Some(d) = degrees.get_mut(v) {
-            *d += 1;
+    };
+
+    let mut out = HashMap::new();
+    if want("force") {
+        let raw_force = force_layout(&sorted_ids, edges);
+        out.insert("force", normalize_coords(&raw_force, 1200.0, 820.0));
+    }
+    if want("hierarchical") {
+        let raw_hier = hierarchical_layout(&sorted_ids, edges);
+        out.insert("hierarchical", normalize_coords(&raw_hier, 1200.0, 820.0));
+    }
+    if want("concentric") {
+        let mut degrees: HashMap<String, usize> =
+            sorted_ids.iter().map(|nid| (nid.clone(), 0)).collect();
+        for (u, v) in edges {
+            if let Some(d) = degrees.get_mut(u) {
+                *d += 1;
+            }
+            if let Some(d) = degrees.get_mut(v) {
+                *d += 1;
+            }
+        }
+        let raw_conc = concentric_layout(&sorted_ids, &degrees);
+        out.insert("concentric", normalize_coords(&raw_conc, 1200.0, 820.0));
+    }
+    out
+}
+
+pub fn compute_graph_layouts(
+    node_ids: &[String],
+    edges: &[(String, String)],
+) -> HashMap<&'static str, HashMap<String, Point>> {
+    compute_graph_layouts_filtered(node_ids, edges, None)
+}
+
+/// Pin surviving nodes to precomputed coordinates and place only unpinned (delta-added) nodes
+/// relative to the centroid of their neighbors (task 7.3.4).
+pub fn compute_force_layout_pinned(
+    node_ids: &[String],
+    edges: &[(String, String)],
+    pinned_coords: &HashMap<String, [f64; 2]>,
+) -> HashMap<String, Point> {
+    if node_ids.is_empty() {
+        return HashMap::new();
+    }
+    let mut sorted_ids = node_ids.to_vec();
+    sorted_ids.sort();
+
+    let mut out: HashMap<String, Point> = HashMap::with_capacity(sorted_ids.len());
+    let mut unpinned: Vec<&String> = Vec::new();
+    for nid in &sorted_ids {
+        if let Some(&[x, y]) = pinned_coords.get(nid) {
+            out.insert(nid.clone(), Point { x, y });
+        } else {
+            unpinned.push(nid);
         }
     }
 
-    let raw_force = force_layout(&sorted_ids, edges);
-    let raw_hier = hierarchical_layout(&sorted_ids, edges);
-    let raw_conc = concentric_layout(&sorted_ids, &degrees);
+    if unpinned.is_empty() {
+        return out;
+    }
 
-    let mut out = HashMap::with_capacity(3);
-    out.insert("force", normalize_coords(&raw_force, 1200.0, 820.0));
-    out.insert("hierarchical", normalize_coords(&raw_hier, 1200.0, 820.0));
-    out.insert("concentric", normalize_coords(&raw_conc, 1200.0, 820.0));
+    // Build adjacency map for unpinned nodes only.
+    let unpinned_set: HashSet<&str> = unpinned.iter().map(|s| s.as_str()).collect();
+    let mut neighbors: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (u, v) in edges {
+        if unpinned_set.contains(u.as_str()) {
+            neighbors.entry(u.as_str()).or_default().push(v.as_str());
+        }
+        if unpinned_set.contains(v.as_str()) {
+            neighbors.entry(v.as_str()).or_default().push(u.as_str());
+        }
+    }
+
+    // Fallback ring radius for isolated unpinned nodes.
+    let (mut max_r, mut count_p) = (120.0_f64, 0usize);
+    for pt in out.values() {
+        let r = (pt.x * pt.x + pt.y * pt.y).sqrt();
+        if r > max_r {
+            max_r = r;
+        }
+        count_p += 1;
+    }
+    let fallback_radius = if count_p == 0 {
+        (45.0 * (unpinned.len() as f64).sqrt()).max(120.0)
+    } else {
+        max_r + 120.0
+    };
+
+    for (idx, nid) in unpinned.iter().enumerate() {
+        let mut sx = 0.0_f64;
+        let mut sy = 0.0_f64;
+        let mut cnt = 0usize;
+        if let Some(nbrs) = neighbors.get(nid.as_str()) {
+            for &nbr in nbrs {
+                if let Some(pt) = out.get(nbr) {
+                    sx += pt.x;
+                    sy += pt.y;
+                    cnt += 1;
+                }
+            }
+        }
+        let angle = (2.0 * PI * (idx as f64)) / (unpinned.len().max(1) as f64);
+        let (x, y) = if cnt > 0 {
+            let cx = sx / (cnt as f64);
+            let cy = sy / (cnt as f64);
+            // Small deterministic offset around neighbor centroid so multiple added nodes don't overlap.
+            (cx + angle.cos() * 48.0, cy + angle.sin() * 48.0)
+        } else {
+            (angle.cos() * fallback_radius, angle.sin() * fallback_radius)
+        };
+        out.insert(
+            (*nid).clone(),
+            Point {
+                x: (x * 100.0).round() / 100.0,
+                y: (y * 100.0).round() / 100.0,
+            },
+        );
+    }
     out
 }
 

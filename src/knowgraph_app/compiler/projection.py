@@ -102,19 +102,43 @@ def _extract_xrefs(state: GraphState) -> list[tuple[str, str, str]]:
     return out
 
 
+def hydrate_skeleton_layout(
+    base_skeleton: dict[str, Any],
+    coord_map: dict[str, list[int | float]],
+    layout: str,
+) -> dict[str, Any]:
+    """Hydrate a compact {node_id: [x, y]} coord map onto a base 'force' skeleton."""
+    hydrated_nodes: list[dict[str, Any]] = []
+    for node in base_skeleton.get("nodes") or []:
+        node_copy = dict(node)
+        pt = coord_map.get(node["id"])
+        if pt is not None and len(pt) >= 2:
+            node_copy["x"] = pt[0]
+            node_copy["y"] = pt[1]
+        hydrated_nodes.append(node_copy)
+    out = dict(base_skeleton)
+    out["layout"] = layout
+    out["nodes"] = hydrated_nodes
+    return out
+
+
 def build_slim_projections(
     state: GraphState,
     *,
     schema: dict[str, Any] | None,
     layout_engine: str = "auto",
     slug_hash: str = "",
+    layouts: tuple[str, ...] | None = None,
+    anchor_coords: dict[str, tuple[float, float]] | None = None,
+    compact_secondary_layouts: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """Build per-layout slim topology skeletons (~75-85% smaller than raw JSONL).
+    """Build slim topology skeleton for 'force' and compact {id: [x, y]} maps for secondary layouts.
 
-    Emits one compact skeleton per layout ('force', 'hierarchical', 'concentric') with
-    top-level numeric x/y coordinates and omitted default/null flags so initial paint
-    transfers minimal uncompressed bytes and zero runtime coordinate rewriting.
+    When compact_secondary_layouts is True and 'force' is included alongside 'hierarchical' /
+    'concentric', secondary layouts are emitted as compact {id: [x, y]} coordinate maps to cut
+    on-disk cache size by ~60% (hydrated on demand by CacheReader).
     """
+    requested = layouts if layouts is not None else LAYOUT_NAMES
     edge_dir = schema.get("edge_directionality") if schema else None
     symmetric_rels = (
         frozenset(
@@ -144,7 +168,13 @@ def build_slim_projections(
         if src in state.nodes and dst in state.nodes:
             layout_edges.append((src, dst))
 
-    layouts = compute_graph_layouts(list(state.nodes.keys()), layout_edges, engine=layout_engine)
+    computed_layouts = compute_graph_layouts(
+        list(state.nodes.keys()),
+        layout_edges,
+        engine=layout_engine,
+        layouts=requested,
+        anchor_coords=anchor_coords,
+    )
 
     # Shared compact base fields for nodes (default/null values omitted for byte efficiency)
     base_nodes: list[dict[str, Any]] = []
@@ -223,9 +253,19 @@ def build_slim_projections(
         for s, tg, tn in _extract_xrefs(state)
     ]
 
+    emit_compact = compact_secondary_layouts and "force" in requested
     result: dict[str, dict[str, Any]] = {}
-    for layout_name in LAYOUT_NAMES:
-        coord_map = layouts.get(layout_name, {})
+    for layout_name in requested:
+        coord_map = computed_layouts.get(layout_name, {})
+        if emit_compact and layout_name != "force":
+            result[layout_name] = {
+                bn["id"]: [
+                    int(round(float(coord_map.get(bn["id"], {"x": 0.0, "y": 0.0})["x"]))),
+                    int(round(float(coord_map.get(bn["id"], {"x": 0.0, "y": 0.0})["y"]))),
+                ]
+                for bn in base_nodes
+            }
+            continue
         nodes_for_layout: list[dict[str, Any]] = []
         for bn in base_nodes:
             pt = coord_map.get(bn["id"], {"x": 0.0, "y": 0.0})
@@ -254,15 +294,23 @@ def build_slim_projection(
     layout_engine: str = "auto",
     slug_hash: str = "",
     layout_name: str = "force",
+    layouts: tuple[str, ...] | None = None,
+    anchor_coords: dict[str, tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
     """Build a single slim topology skeleton (defaults to 'force' layout)."""
+    requested = layouts if layouts is not None else (layout_name,)
     all_layouts = build_slim_projections(
         state,
         schema=schema,
         layout_engine=layout_engine,
         slug_hash=slug_hash,
+        layouts=requested,
+        anchor_coords=anchor_coords,
+        compact_secondary_layouts=False,
     )
-    return all_layouts.get(layout_name, all_layouts["force"])
+    if layout_name in all_layouts:
+        return all_layouts[layout_name]
+    return next(iter(all_layouts.values()))
 
 
 def build_meta_graph(

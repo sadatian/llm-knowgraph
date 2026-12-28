@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
@@ -41,6 +41,7 @@ except ImportError:  # pragma: no cover - optional dependency
 
 logger = logging.getLogger("knowgraph_app.api")
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+_BROTLI_THREAD_OFFLOAD_BYTES = 16 * 1024  # 16 KiB
 
 
 class BrotliMiddleware:
@@ -88,7 +89,12 @@ class BrotliMiddleware:
                     assert initial_message is not None
                     mut_headers = MutableHeaders(raw=list(initial_message.get("headers", [])))
                     if len(raw_body) >= self.minimum_size:
-                        compressed = _brotli.compress(raw_body, quality=self.quality)
+                        if len(raw_body) > _BROTLI_THREAD_OFFLOAD_BYTES:
+                            compressed = await asyncio.to_thread(
+                                _brotli.compress, raw_body, quality=self.quality
+                            )
+                        else:
+                            compressed = _brotli.compress(raw_body, quality=self.quality)
                         mut_headers["Content-Encoding"] = "br"
                         mut_headers["Content-Length"] = str(len(compressed))
                         mut_headers.add_vary_header("Accept-Encoding")
@@ -242,6 +248,130 @@ class _TokenBucketRateLimiter:
             return (False, retry_after)
 
 
+_CSP_HEADER_VALUE = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: https:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+
+_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+    ("Content-Security-Policy", _CSP_HEADER_VALUE),
+)
+
+
+def _extract_cookie_from_headers(headers: Headers, name: str) -> str | None:
+    raw = headers.get("cookie")
+    if not raw:
+        return None
+    for part in raw.split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip() == name:
+                return v.strip()
+    return None
+
+
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware enforcing security headers, optional require_auth, and rate limiting."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        require_auth: bool,
+        session_manager: SessionManager,
+        rate_limiter: _TokenBucketRateLimiter,
+    ) -> None:
+        self.app = app
+        self.require_auth = require_auth
+        self.session_manager = session_manager
+        self.rate_limiter = rate_limiter
+
+    @staticmethod
+    def _apply_headers(raw_headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+        mut = MutableHeaders(raw=list(raw_headers))
+        for k, v in _SECURITY_HEADERS:
+            mut.setdefault(k, v)
+        return mut.raw
+
+    async def _send_json_error(
+        self,
+        send: Send,
+        status_code: int,
+        detail: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        payload = dumps_bytes({"detail": detail})
+        headers: list[tuple[bytes, bytes]] = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(payload)).encode("ascii")),
+        ]
+        if extra_headers:
+            for k, v in extra_headers.items():
+                headers.append((k.lower().encode("latin-1"), v.encode("latin-1")))
+        headers = self._apply_headers(headers)
+        await send({"type": "http.response.start", "status": status_code, "headers": headers})
+        await send({"type": "http.response.body", "body": payload, "more_body": False})
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        method = scope.get("method", "GET")
+        req_headers = Headers(scope=scope)
+        sid_cookie = _extract_cookie_from_headers(req_headers, SESSION_COOKIE)
+
+        if self.require_auth and not _is_auth_exempt_path(path):
+            if self.session_manager.get_session(sid_cookie) is None:
+                await self._send_json_error(send, 401, "Authentication required")
+                return
+
+        rule = _rate_limit_rule(method, path)
+        if rule is not None:
+            rule_name, capacity, refill_per_sec = rule
+            if sid_cookie:
+                client_key = f"sid:{sid_cookie}"
+            else:
+                xff = req_headers.get("x-forwarded-for", "")
+                if xff:
+                    client_key = f"ip:{xff.split(',')[0].strip()}"
+                else:
+                    client = scope.get("client")
+                    client_key = f"ip:{client[0]}" if client else "ip:unknown"
+            allowed, retry_after = self.rate_limiter.allow(
+                rule_name, client_key, capacity, refill_per_sec
+            )
+            if not allowed:
+                await self._send_json_error(
+                    send,
+                    429,
+                    "Too many requests",
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return
+
+        async def send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message = {
+                    **message,
+                    "headers": self._apply_headers(list(message.get("headers", []))),
+                }
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
 def create_app(
     config: AppConfig | None = None,
     *,
@@ -319,6 +449,7 @@ def create_app(
         drive_http_get=drive_http_get,
         drive_service_factory=drive_service_factory,
     )
+    session_manager.set_on_user_expired(tenant_manager.purge_user_caches)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -389,66 +520,12 @@ def create_app(
     app.add_middleware(BodySizeLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
 
     rate_limiter = _TokenBucketRateLimiter()
-
-    def _apply_security_headers(response: Response) -> Response:
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "no-referrer")
-        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-        response.headers.setdefault(
-            "Content-Security-Policy",
-            (
-                "default-src 'self'; "
-                "script-src 'self'; "
-                "style-src 'self' 'unsafe-inline'; "
-                "img-src 'self' data: https:; "
-                "connect-src 'self'; "
-                "frame-ancestors 'none'; "
-                "base-uri 'self'; "
-                "form-action 'self'"
-            ),
-        )
-        return response
-
-    @app.middleware("http")
-    async def add_security_headers(request: Request, call_next) -> Response:
-        path = request.url.path
-        if cfg.require_auth and not _is_auth_exempt_path(path):
-            sid_cookie = request.cookies.get(SESSION_COOKIE)
-            if session_manager.get_session(sid_cookie) is None:
-                resp = Response(
-                    content=dumps_bytes({"detail": "Authentication required"}),
-                    status_code=401,
-                    media_type="application/json",
-                )
-                return _apply_security_headers(resp)
-
-        rule = _rate_limit_rule(request.method, path)
-        if rule is not None:
-            rule_name, capacity, refill_per_sec = rule
-            sid_cookie = request.cookies.get(SESSION_COOKIE)
-            if sid_cookie:
-                client_key = f"sid:{sid_cookie}"
-            else:
-                xff = request.headers.get("x-forwarded-for", "")
-                if xff:
-                    client_key = f"ip:{xff.split(',')[0].strip()}"
-                elif request.client is not None:
-                    client_key = f"ip:{request.client.host}"
-                else:
-                    client_key = "ip:unknown"
-            allowed, retry_after = rate_limiter.allow(rule_name, client_key, capacity, refill_per_sec)
-            if not allowed:
-                resp = Response(
-                    content=dumps_bytes({"detail": "Too many requests"}),
-                    status_code=429,
-                    media_type="application/json",
-                    headers={"Retry-After": str(retry_after)},
-                )
-                return _apply_security_headers(resp)
-
-        response: Response = await call_next(request)
-        return _apply_security_headers(response)
+    app.add_middleware(
+        SecurityHeadersMiddleware,
+        require_auth=cfg.require_auth,
+        session_manager=session_manager,
+        rate_limiter=rate_limiter,
+    )
 
     app.state.config = cfg
     app.state.storage = backend

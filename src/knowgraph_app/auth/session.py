@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
 from knowgraph_app.auth.oauth import GDriveOAuthClient, OAuthError, generate_pkce_pair
+
+logger = logging.getLogger("knowgraph_app.session")
 
 SESSION_COOKIE = "knowgraph_sid"
 OAUTH_TX_COOKIE = "knowgraph_oauth_tx"
@@ -59,6 +63,7 @@ class SessionManager:
         secret: str | None = None,
         ttl_seconds: int = 8 * 3600,
         oauth_client: GDriveOAuthClient | None = None,
+        on_user_expired: Callable[[str], None] | None = None,
     ) -> None:
         self._secret_bytes = (
             hashlib.sha256(secret.encode("utf-8")).digest()
@@ -67,9 +72,27 @@ class SessionManager:
         )
         self.ttl_seconds = max(300, ttl_seconds)
         self.oauth_client = oauth_client
+        self._on_user_expired = on_user_expired
         self._lock = threading.RLock()
         self._sessions: dict[str, UserSession] = {}
         self._pending: dict[str, PendingOAuthState] = {}
+
+    def set_on_user_expired(self, callback: Callable[[str], None] | None) -> None:
+        with self._lock:
+            self._on_user_expired = callback
+
+    def _notify_expired_users(self, user_subs: list[str]) -> None:
+        if not user_subs:
+            return
+        with self._lock:
+            cb = self._on_user_expired
+        if cb is None:
+            return
+        for sub in user_subs:
+            try:
+                cb(sub)
+            except Exception:
+                logger.exception("Failed purging caches for expired user")
 
     def _sign(self, value: str) -> str:
         mac = hmac.new(self._secret_bytes, value.encode("ascii"), hashlib.sha256).hexdigest()
@@ -86,7 +109,7 @@ class SessionManager:
             return None
         return val
 
-    def _prune_locked(self, now: float) -> None:
+    def _prune_locked(self, now: float) -> list[str]:
         expired_states = [
             st for st, obj in self._pending.items() if now - obj.created_at > _OAUTH_STATE_TTL_S
         ]
@@ -96,8 +119,15 @@ class SessionManager:
         expired_sids = [
             sid for sid, sess in self._sessions.items() if now - sess.last_seen_at > self.ttl_seconds
         ]
+        expired_subs: set[str] = set()
         for sid in expired_sids:
-            self._sessions.pop(sid, None)
+            removed = self._sessions.pop(sid, None)
+            if removed is not None:
+                expired_subs.add(removed.user_sub)
+        if not expired_subs:
+            return []
+        remaining_subs = {s.user_sub for s in self._sessions.values()}
+        return sorted(expired_subs - remaining_subs)
 
     def create_oauth_transaction(self) -> tuple[str, str, str]:
         """Create a single-use PKCE + state transaction bound to a signed browser nonce cookie.
@@ -109,7 +139,7 @@ class SessionManager:
         browser_nonce = secrets.token_urlsafe(32)
         code_verifier, code_challenge = generate_pkce_pair()
         with self._lock:
-            self._prune_locked(now)
+            orphaned = self._prune_locked(now)
             if len(self._pending) >= _MAX_PENDING_STATES:
                 oldest = min(self._pending.values(), key=lambda p: p.created_at)
                 self._pending.pop(oldest.state, None)
@@ -119,6 +149,7 @@ class SessionManager:
                 browser_nonce=browser_nonce,
                 created_at=now,
             )
+        self._notify_expired_users(orphaned)
         return state, code_challenge, self._sign(browser_nonce)
 
     def consume_oauth_transaction(self, state: str, signed_tx_cookie: str | None) -> PendingOAuthState:
@@ -128,8 +159,9 @@ class SessionManager:
         if not state or not cookie_nonce:
             raise OAuthError("Missing or invalid OAuth state/transaction cookie")
         with self._lock:
-            self._prune_locked(now)
+            orphaned = self._prune_locked(now)
             tx = self._pending.pop(state, None)
+        self._notify_expired_users(orphaned)
         if tx is None:
             raise OAuthError("OAuth state expired or already used")
         if not hmac.compare_digest(tx.browser_nonce, cookie_nonce):
@@ -165,11 +197,16 @@ class SessionManager:
             last_seen_at=now,
         )
         with self._lock:
-            self._prune_locked(now)
+            orphaned = self._prune_locked(now)
             if len(self._sessions) >= _MAX_SESSIONS:
                 oldest = min(self._sessions.values(), key=lambda s: s.last_seen_at)
-                self._sessions.pop(oldest.session_id, None)
+                removed = self._sessions.pop(oldest.session_id, None)
+                if removed is not None and not any(
+                    s.user_sub == removed.user_sub for s in self._sessions.values()
+                ) and removed.user_sub not in orphaned:
+                    orphaned.append(removed.user_sub)
             self._sessions[session_id] = sess
+        self._notify_expired_users(orphaned)
         return sess, self._sign(session_id)
 
     def get_session(self, signed_cookie: str | None) -> UserSession | None:
@@ -178,15 +215,23 @@ class SessionManager:
         if not sid:
             return None
         now = time.time()
+        orphaned: list[str] = []
         with self._lock:
             sess = self._sessions.get(sid)
             if sess is None:
                 return None
             if now - sess.last_seen_at > self.ttl_seconds:
                 self._sessions.pop(sid, None)
-                return None
-            sess.last_seen_at = now
-            return sess
+                orphaned = self._prune_locked(now)
+                if not any(s.user_sub == sess.user_sub for s in self._sessions.values()):
+                    if sess.user_sub not in orphaned:
+                        orphaned.append(sess.user_sub)
+                sess = None
+            else:
+                sess.last_seen_at = now
+        if orphaned:
+            self._notify_expired_users(orphaned)
+        return sess
 
     def verify_csrf(self, session: UserSession, provided_token: str | None) -> bool:
         if not provided_token:
@@ -225,5 +270,7 @@ class SessionManager:
     def has_active_sessions_for_user(self, user_sub: str) -> bool:
         now = time.time()
         with self._lock:
-            self._prune_locked(now)
-            return any(s.user_sub == user_sub for s in self._sessions.values())
+            orphaned = self._prune_locked(now)
+            has_active = any(s.user_sub == user_sub for s in self._sessions.values())
+        self._notify_expired_users(orphaned)
+        return has_active

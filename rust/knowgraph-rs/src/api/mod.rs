@@ -21,9 +21,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tower::ServiceBuilder;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::auth::oauth::{GDriveOAuthClient, GDriveOAuthConfig};
 use crate::auth::session::{SessionManager, SESSION_COOKIE};
@@ -224,6 +226,10 @@ pub async fn init_app_state(config: AppConfig, auto_build: bool) -> Arc<AppState
         default_ctx,
         http_client.clone(),
     ));
+    let tm_for_expiry = Arc::clone(&tenant_manager);
+    session_manager.set_on_user_expired(Arc::new(move |user_sub| {
+        tm_for_expiry.purge_user_caches(user_sub);
+    }));
 
     Arc::new(AppState {
         config,
@@ -246,9 +252,21 @@ pub fn create_router(state: Arc<AppState>) -> Router {
 
     if let Some(static_dir) = state.config.resolved_static_dir() {
         let index_path = static_dir.join("index.html");
+        let index_svc = ServiceBuilder::new()
+            .layer(SetResponseHeaderLayer::overriding(
+                CACHE_CONTROL,
+                HeaderValue::from_static("no-cache"),
+            ))
+            .service(ServeFile::new(index_path));
+        let static_svc = ServiceBuilder::new()
+            .layer(SetResponseHeaderLayer::overriding(
+                CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=3600"),
+            ))
+            .service(ServeDir::new(static_dir));
         app = app
-            .route_service("/", ServeFile::new(index_path))
-            .nest_service("/static", ServeDir::new(static_dir));
+            .route_service("/", index_svc)
+            .nest_service("/static", static_svc);
     }
 
     // Dynamic compression for non-precompressed responses (skips already-encoded responses)
@@ -768,5 +786,46 @@ mod tests {
                 .unwrap();
             assert_ne!(r.status(), StatusCode::UNAUTHORIZED, "uri={uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn cache_control_headers_on_root_and_static() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "<html>ok</html>").unwrap();
+        std::fs::write(dir.path().join("app.js"), "console.log('ok');").unwrap();
+
+        let cfg = AppConfig {
+            static_dir: Some(dir.path().to_path_buf()),
+            root: std::path::PathBuf::from("/nonexistent-ws7c-test-root"),
+            ..AppConfig::default()
+        };
+        let state = init_app_state(cfg, false).await;
+        let app = create_router(state);
+
+        let root_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        assert_eq!(
+            root_resp.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        let static_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/static/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_resp.status(), StatusCode::OK);
+        assert_eq!(
+            static_resp.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("public, max-age=3600")
+        );
     }
 }

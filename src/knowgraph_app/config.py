@@ -44,6 +44,8 @@ class AppConfig:
     hide_paths: bool = False
     lazy_build: bool = False
     require_auth: bool = False
+    max_tenants: int = 8
+    tenant_idle_ttl_seconds: int = 1800
 
     @classmethod
     def from_env(cls) -> AppConfig:
@@ -79,6 +81,8 @@ class AppConfig:
             if hide_paths_raw
             else is_prod
         )
+        max_tenants = max(1, int(os.environ.get("KNOWGRAPH_MAX_TENANTS", "8")))
+        tenant_idle_ttl_seconds = max(0, int(os.environ.get("KNOWGRAPH_TENANT_IDLE_TTL_SECONDS", "1800")))
 
         return cls(
             root=root,
@@ -112,6 +116,8 @@ class AppConfig:
             lazy_build=os.environ.get("KNOWGRAPH_LAZY_BUILD", "false").lower() in {"1", "true", "yes"},
             require_auth=os.environ.get("KNOWGRAPH_REQUIRE_AUTH", "false").strip().lower()
             in {"1", "true", "yes"},
+            max_tenants=max_tenants,
+            tenant_idle_ttl_seconds=tenant_idle_ttl_seconds,
         )
 
     def resolved_cache_dir(self) -> Path:

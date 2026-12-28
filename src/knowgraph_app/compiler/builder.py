@@ -294,11 +294,16 @@ def _compile_single_slug_payload(
     canonical_state = build_canonical_state(parsed_graph, slug)
     folded_state = fold_graph_with_deltas(canonical_state, parsed_deltas, schema=schema)
 
+    zero_deltas = len(parsed_deltas) == 0
     folded_projs = build_slim_projections(
         folded_state, schema=schema, layout_engine=layout_engine, slug_hash=slug_hash
     )
-    canonical_projs = build_slim_projections(
-        canonical_state, schema=schema, layout_engine=layout_engine, slug_hash=slug_hash
+    canonical_projs = (
+        None
+        if zero_deltas
+        else build_slim_projections(
+            canonical_state, schema=schema, layout_engine=layout_engine, slug_hash=slug_hash
+        )
     )
 
     graph_size = len(graph_bytes) if graph_bytes is not None else 0
@@ -321,6 +326,7 @@ def _compile_single_slug_payload(
 
     return {
         "slug": slug,
+        "zero_deltas": zero_deltas,
         "canonical_state": canonical_state,
         "folded_state": folded_state,
         "folded_projs": folded_projs,
@@ -373,8 +379,10 @@ class CompilerBuilder:
             return False
         if manifest and isinstance(manifest.get("slug_hashes"), dict):
             proj_dir = self.cache_dir / "projections"
+            zero_deltas_map = manifest.get("zero_deltas") if isinstance(manifest.get("zero_deltas"), dict) else {}
             for slug in manifest["slug_hashes"]:
-                for mode in ("folded", "canonical"):
+                modes = ("folded",) if zero_deltas_map.get(slug) is True else ("folded", "canonical")
+                for mode in modes:
                     if not (proj_dir / _projection_filename(slug, mode, "force")).is_file():
                         return False
         return True
@@ -612,10 +620,23 @@ class CompilerBuilder:
 
             for res in compiled_results:
                 slug = res["slug"]
-                for mode_key, proj_map in (
-                    ("folded", res["folded_projs"]),
-                    ("canonical", res["canonical_projs"]),
-                ):
+                if res["zero_deltas"]:
+                    # Clean up any stale canonical.* files if slug transitioned from >0 to 0 deltas
+                    for layout in LAYOUT_NAMES:
+                        base_name = _projection_filename(slug, "canonical", layout)
+                        for ext in ("", ".gz", ".br"):
+                            p = work_proj_dir / f"{base_name}{ext}"
+                            if p.exists():
+                                p.unlink()
+                    mode_items: tuple[tuple[str, dict[str, Any]], ...] = (
+                        ("folded", res["folded_projs"]),
+                    )
+                else:
+                    mode_items = (
+                        ("folded", res["folded_projs"]),
+                        ("canonical", res["canonical_projs"]),
+                    )
+                for mode_key, proj_map in mode_items:
                     for layout_name, proj_obj in proj_map.items():
                         dest = work_proj_dir / _projection_filename(slug, mode_key, layout_name)
                         if stage_dir is not None:
@@ -631,19 +652,55 @@ class CompilerBuilder:
                                 precompress_gzip=self.precompress_gzip,
                             )
 
-            # Assemble meta_graph.json + overview_supergraph.slim.json from work_db_path + work_proj_dir
+            # Build zero_deltas map (carry forward clean slugs from cached manifest)
+            prev_zero_deltas = (
+                cached_manifest.get("zero_deltas")
+                if cached_manifest and isinstance(cached_manifest.get("zero_deltas"), dict)
+                else {}
+            )
+            compiled_by_slug = {res["slug"]: res for res in compiled_results}
+            zero_deltas_map: dict[str, bool] = {}
+            for slug in sorted(fp.slug_hashes.keys()):
+                if slug in compiled_by_slug:
+                    zero_deltas_map[slug] = bool(compiled_by_slug[slug]["zero_deltas"])
+                else:
+                    zero_deltas_map[slug] = bool(prev_zero_deltas.get(slug, False))
+
+            # Assemble meta_graph.json + overview_supergraph.slim.json
+            # Reuse in-memory compiled_results for dirty slugs and batch SQLite reads into 2 bulk SELECTs
             folded_projs: dict[str, dict[str, Any]] = {}
             canonical_counts: dict[str, dict[str, int]] = {}
             audit_summaries: dict[str, dict[str, Any]] = {}
             meta_summaries: dict[str, str] = {}
 
-            read_conn = sqlite3.connect(str(work_db_path))
-            try:
-                for slug in sorted(fp.slug_hashes.keys()):
-                    fp_file = work_proj_dir / _projection_filename(slug, "folded", "force")
+            for slug in sorted(fp.slug_hashes.keys()):
+                in_mem = compiled_by_slug.get(slug)
+                if in_mem is not None:
+                    fp_obj = in_mem["folded_projs"]["force"]
+                    folded_projs[slug] = fp_obj
+                    cp_obj = fp_obj if in_mem["zero_deltas"] else in_mem["canonical_projs"]["force"]
+                    canonical_counts[slug] = {
+                        "nodes": cp_obj["meta"]["node_count"],
+                        "edges": cp_obj["meta"]["edge_count"],
+                        "conflicts": cp_obj["meta"]["conflict_count"],
+                    }
+                    continue
+
+                fp_file = work_proj_dir / _projection_filename(slug, "folded", "force")
+                if fp_file.is_file():
+                    fp_obj = loads(fp_file.read_bytes())
+                    folded_projs[slug] = fp_obj
+                else:
+                    fp_obj = None
+
+                if zero_deltas_map.get(slug) is True and fp_obj is not None:
+                    canonical_counts[slug] = {
+                        "nodes": fp_obj["meta"]["node_count"],
+                        "edges": fp_obj["meta"]["edge_count"],
+                        "conflicts": fp_obj["meta"]["conflict_count"],
+                    }
+                else:
                     cp_file = work_proj_dir / _projection_filename(slug, "canonical", "force")
-                    if fp_file.is_file():
-                        folded_projs[slug] = loads(fp_file.read_bytes())
                     if cp_file.is_file():
                         cp = loads(cp_file.read_bytes())
                         canonical_counts[slug] = {
@@ -651,18 +708,18 @@ class CompilerBuilder:
                             "edges": cp["meta"]["edge_count"],
                             "conflicts": cp["meta"]["conflict_count"],
                         }
-                    arow = read_conn.execute(
-                        "SELECT summary_json FROM audits WHERE graph_id = ? AND mode = 'folded'",
-                        (slug,),
-                    ).fetchone()
-                    if arow:
-                        audit_summaries[slug] = loads(arow[0])
-                    mrow = read_conn.execute(
-                        "SELECT payload_json FROM records WHERE graph_id = ? AND mode = 'folded' AND record_type = '_meta' LIMIT 1",
-                        (slug,),
-                    ).fetchone()
-                    if mrow and mrow[0]:
-                        meta_summaries[slug] = str((loads(mrow[0]) or {}).get("summary", ""))
+
+            read_conn = sqlite3.connect(str(work_db_path))
+            try:
+                for gid, summary_blob in read_conn.execute(
+                    "SELECT graph_id, summary_json FROM audits WHERE mode = 'folded'"
+                ):
+                    audit_summaries[gid] = loads(summary_blob)
+                for gid, payload_blob in read_conn.execute(
+                    "SELECT graph_id, payload_json FROM records WHERE mode = 'folded' AND record_type = '_meta'"
+                ):
+                    if payload_blob:
+                        meta_summaries[gid] = str((loads(payload_blob) or {}).get("summary", ""))
             finally:
                 read_conn.close()
 
@@ -688,6 +745,7 @@ class CompilerBuilder:
                 "repo_meta_hash": fp.repo_meta_hash,
                 "global_hash": fp.global_hash,
                 "slug_hashes": fp.slug_hashes,
+                "zero_deltas": zero_deltas_map,
                 "built_at": built_at,
                 "last_build_ms": elapsed_ms,
             }

@@ -6,6 +6,7 @@ import hashlib
 import os
 import shutil
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,8 +63,11 @@ class TenantCacheManager:
         self.default_context = default_context
         self._drive_http_get = drive_http_get
         self._drive_service_factory = drive_service_factory
+        self.max_tenants = max(1, int(config.max_tenants))
+        self.idle_ttl_seconds = max(0, int(config.tenant_idle_ttl_seconds))
         self._lock = threading.RLock()
         self._contexts: dict[tuple[str, str], TenantContext] = {}
+        self._last_accessed: dict[tuple[str, str], float] = {}
 
     def _safe_tenant_cache_dir(self, user_sub: str, folder_id: str) -> tuple[str, Path]:
         safe_folder_id = validate_drive_id(folder_id)
@@ -93,6 +97,43 @@ class TenantCacheManager:
                 pass
         return tenant_key, target_dir
 
+    def _evict_entry_locked(self, key: tuple[str, str]) -> None:
+        ctx = self._contexts.pop(key, None)
+        self._last_accessed.pop(key, None)
+        if ctx is None:
+            return
+        ctx.reader.close_all_conns()
+        target_dir = ctx.builder.cache_dir.resolve()
+        try:
+            target_dir.relative_to(self.users_root)
+        except ValueError:
+            return
+        if target_dir.exists():
+            shutil.rmtree(target_dir, ignore_errors=True)
+
+    def _reap_idle_locked(self, now: float) -> int:
+        expired_keys = [
+            k for k, last_ts in self._last_accessed.items() if now - last_ts > self.idle_ttl_seconds
+        ]
+        for k in expired_keys:
+            self._evict_entry_locked(k)
+        return len(expired_keys)
+
+    def _enforce_max_tenants_locked(self) -> None:
+        while len(self._contexts) > self.max_tenants:
+            lru_key = min(self._contexts, key=lambda k: self._last_accessed.get(k, 0.0))
+            self._evict_entry_locked(lru_key)
+
+    def reap_idle(self, now: float | None = None) -> int:
+        """Evict tenant contexts idle longer than tenant_idle_ttl_seconds."""
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            return self._reap_idle_locked(ts)
+
+    def active_count(self) -> int:
+        with self._lock:
+            return len(self._contexts)
+
     def get_or_build_gdrive_context(
         self,
         session: UserSession,
@@ -110,6 +151,8 @@ class TenantCacheManager:
             return session_manager.get_valid_access_token(session)
 
         with self._lock:
+            now = time.monotonic()
+            self._reap_idle_locked(now)
             existing = self._contexts.get(key)
             if existing is not None:
                 # Re-bind token provider to the caller's live session so refreshed tokens are used
@@ -117,6 +160,7 @@ class TenantCacheManager:
                     existing.storage.rebind_token_provider(_token_provider)
                     existing.storage.folder_name = folder_name or existing.storage.folder_name
                 existing.folder_name = folder_name or existing.folder_name
+                self._last_accessed[key] = now
                 ctx = existing
             else:
                 tenant_key, cache_dir = self._safe_tenant_cache_dir(session.user_sub, safe_folder_id)
@@ -152,6 +196,8 @@ class TenantCacheManager:
                     folder_name=folder_name or safe_folder_id,
                 )
                 self._contexts[key] = ctx
+                self._last_accessed[key] = now
+                self._enforce_max_tenants_locked()
 
         with ctx.builder._build_lock:
             report = ctx.builder.build(force=force_rebuild)
@@ -168,9 +214,17 @@ class TenantCacheManager:
             return None
         key = (session.user_sub, session.selected_folder_id)
         with self._lock:
+            now = time.monotonic()
             ctx = self._contexts.get(key)
-            if ctx is None or ctx.owner_sub != session.user_sub:
+            if ctx is None:
                 return None
+            last_ts = self._last_accessed.get(key, now)
+            if now - last_ts > self.idle_ttl_seconds:
+                self._evict_entry_locked(key)
+                return None
+            if ctx.owner_sub != session.user_sub:
+                return None
+            self._last_accessed[key] = now
             if session_manager is not None and isinstance(ctx.storage, GDriveBackend):
                 def _live_token_provider() -> str:
                     return session_manager.get_valid_access_token(session)
@@ -184,6 +238,7 @@ class TenantCacheManager:
         with self._lock:
             keys_to_remove = [k for k in self._contexts if k[0] == user_sub]
             for k in keys_to_remove:
+                self._last_accessed.pop(k, None)
                 ctx = self._contexts.pop(k, None)
                 if ctx is not None:
                     ctx.reader.close_all_conns()

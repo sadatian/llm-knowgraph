@@ -155,7 +155,27 @@ def replay_graph_up_to(
     replayed = fold_graph_with_deltas(
         canonical, parsed_deltas, schema=schema, up_to_delta=up_to_delta
     )
-    proj = build_slim_projection(replayed, schema=schema, layout_engine=layout_engine)
+    anchor_coords: dict[str, tuple[float, float]] | None = None
+    precomp_bytes = reader.get_skeleton_bytes(
+        slug, mode="folded", layout="force"
+    ) or reader.get_skeleton_bytes(slug, mode="canonical", layout="force")
+    if precomp_bytes:
+        precomp = loads(precomp_bytes)
+        if isinstance(precomp, dict) and isinstance(precomp.get("nodes"), list):
+            anchor_coords = {
+                str(n["id"]): (float(n["x"]), float(n["y"]))
+                for n in precomp["nodes"]
+                if isinstance(n, dict) and "id" in n and "x" in n and "y" in n
+            }
+
+    proj = build_slim_projection(
+        replayed,
+        schema=schema,
+        layout_engine=layout_engine,
+        layout_name="force",
+        layouts=("force",),
+        anchor_coords=anchor_coords,
+    )
     proj["up_to_delta"] = max(0, min(up_to_delta, len(delta_list)))
     proj["total_deltas"] = len(delta_list)
     return proj

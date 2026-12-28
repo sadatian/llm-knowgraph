@@ -5,17 +5,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::compiler::fold::fold_graph_with_deltas;
 use crate::compiler::loader::parse_graph_jsonl;
-use crate::compiler::projection::build_slim_projections;
+use crate::compiler::projection::build_slim_projection_pinned;
 use crate::storage::{StorageBackend, StorageError};
 use crate::store::compiled::{CompiledSlug, CompiledStore, ModeData};
 
 pub fn extract_ego(mdata: &ModeData, node_id: &str, hops: usize) -> Value {
     let max_hops = if hops >= 2 { 2 } else { 1 };
-    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (_, src, dst) in &mdata.skeleton_edges {
-        adj.entry(src.as_str()).or_default().push(dst.as_str());
-        adj.entry(dst.as_str()).or_default().push(src.as_str());
-    }
 
     let mut visited: HashMap<String, usize> = HashMap::new();
     visited.insert(node_id.to_string(), 0);
@@ -26,8 +21,9 @@ pub fn extract_ego(mdata: &ModeData, node_id: &str, hops: usize) -> Value {
         if dist >= max_hops {
             continue;
         }
-        if let Some(neighbors) = adj.get(cur.as_str()) {
-            for &nxt in neighbors {
+        if let Some(edges) = mdata.incident_edges.get(cur.as_str()) {
+            for edge in edges {
+                let nxt = edge.other_id.as_str();
                 if !visited.contains_key(nxt) {
                     visited.insert(nxt.to_string(), dist + 1);
                     queue.push_back((nxt.to_string(), dist + 1));
@@ -38,12 +34,20 @@ pub fn extract_ego(mdata: &ModeData, node_id: &str, hops: usize) -> Value {
 
     let mut node_ids: Vec<String> = visited.keys().cloned().collect();
     node_ids.sort();
-    let edge_ids: Vec<String> = mdata
-        .skeleton_edges
-        .iter()
-        .filter(|(_, src, dst)| visited.contains_key(src) && visited.contains_key(dst))
-        .map(|(eid, _, _)| eid.clone())
-        .collect();
+    let mut edge_id_set: HashSet<String> = HashSet::new();
+    for nid in &node_ids {
+        if let Some(edges) = mdata.incident_edges.get(nid.as_str()) {
+            for edge in edges {
+                if visited.contains_key(edge.src.as_str())
+                    && visited.contains_key(edge.dst.as_str())
+                {
+                    edge_id_set.insert(edge.id.clone());
+                }
+            }
+        }
+    }
+    let mut edge_ids: Vec<String> = edge_id_set.into_iter().collect();
+    edge_ids.sort();
 
     json!({
         "center": node_id,
@@ -64,16 +68,6 @@ pub fn find_shortest_path(mdata: &ModeData, source_id: &str, target_id: &str) ->
         });
     }
 
-    let mut adj: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
-    for (eid, src, dst) in &mdata.skeleton_edges {
-        adj.entry(src.as_str())
-            .or_default()
-            .push((dst.as_str(), eid.as_str()));
-        adj.entry(dst.as_str())
-            .or_default()
-            .push((src.as_str(), eid.as_str()));
-    }
-
     let mut parent: HashMap<String, (String, String)> = HashMap::new();
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(source_id.to_string());
@@ -82,10 +76,11 @@ pub fn find_shortest_path(mdata: &ModeData, source_id: &str, target_id: &str) ->
     let mut found = false;
 
     while let Some(cur) = queue.pop_front() {
-        if let Some(neighbors) = adj.get(cur.as_str()) {
-            for &(nxt, eid) in neighbors {
+        if let Some(edges) = mdata.incident_edges.get(cur.as_str()) {
+            for edge in edges {
+                let nxt = edge.other_id.as_str();
                 if visited.insert(nxt.to_string()) {
-                    parent.insert(nxt.to_string(), (cur.clone(), eid.to_string()));
+                    parent.insert(nxt.to_string(), (cur.clone(), edge.id.clone()));
                     if nxt == target_id {
                         found = true;
                         queue.clear();
@@ -139,8 +134,11 @@ pub fn replay_graph_up_to(
         store.raw_schema.as_ref(),
         Some(clamped),
     );
-    let mut projs = build_slim_projections(&replayed, store.raw_schema.as_ref());
-    let mut proj = projs.remove("force").unwrap_or_else(|| json!({}));
+    let mut proj = build_slim_projection_pinned(
+        &replayed,
+        store.raw_schema.as_ref(),
+        &sdata.folded.force_coords,
+    );
     if let Some(obj) = proj.as_object_mut() {
         obj.insert("up_to_delta".to_string(), json!(clamped));
         obj.insert("total_deltas".to_string(), json!(total_deltas));
@@ -180,8 +178,20 @@ pub async fn compute_archive_diff(
                     .iter()
                     .filter_map(|e| e.data.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
                     .collect();
-                let live_nodes: HashSet<String> = live_slug.folded_state.nodes.keys().cloned().collect();
-                let live_edges: HashSet<String> = live_slug.folded_state.edges.keys().cloned().collect();
+                let live_nodes: HashSet<String> = live_slug
+                    .folded
+                    .records
+                    .values()
+                    .filter(|r| r.record_type == "node")
+                    .map(|r| r.record_id.clone())
+                    .collect();
+                let live_edges: HashSet<String> = live_slug
+                    .folded
+                    .records
+                    .values()
+                    .filter(|r| r.record_type == "edge")
+                    .map(|r| r.record_id.clone())
+                    .collect();
 
                 let mut added_nodes: Vec<String> = live_nodes.difference(&arch_nodes).cloned().collect();
                 let mut removed_nodes: Vec<String> = arch_nodes.difference(&live_nodes).cloned().collect();

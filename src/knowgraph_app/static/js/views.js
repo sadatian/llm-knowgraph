@@ -80,6 +80,7 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
       sort_dir: tblState.sortDir,
       offset: tblState.offset,
       limit: tblState.limit,
+      include_record: false,
     });
     if (seq !== tblState.reqSeq) return;
     tblState.total = res.total || 0;

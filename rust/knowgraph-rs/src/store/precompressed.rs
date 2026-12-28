@@ -1,4 +1,4 @@
-//! Pre-compressed immutable Bytes artifacts (raw + gzip + brotli) with RFC 9110 Accept-Encoding matching.
+//! Pre-compressed immutable Bytes artifacts (raw + gzip) with RFC 9110 Accept-Encoding matching.
 
 use bytes::Bytes;
 use flate2::write::GzEncoder;
@@ -9,20 +9,18 @@ use std::io::Write;
 pub struct PrecompressedBytes {
     pub raw: Bytes,
     pub gz: Option<Bytes>,
-    pub br: Option<Bytes>,
 }
 
 impl PrecompressedBytes {
     pub fn from_vec(raw: Vec<u8>, precompress: bool) -> Self {
-        let (gz, br) = if precompress {
-            (compress_gzip(&raw), compress_brotli(&raw))
+        let gz = if precompress {
+            compress_gzip(&raw)
         } else {
-            (None, None)
+            None
         };
         Self {
             raw: Bytes::from(raw),
             gz,
-            br,
         }
     }
 
@@ -33,11 +31,6 @@ impl PrecompressedBytes {
 
     /// Select best pre-compressed representation with zero-copy Bytes::clone().
     pub fn select(&self, accept_encoding: &str) -> (Bytes, Option<&'static str>) {
-        if accepts_encoding(accept_encoding, "br") {
-            if let Some(ref b) = self.br {
-                return (b.clone(), Some("br"));
-            }
-        }
         if accepts_encoding(accept_encoding, "gzip") {
             if let Some(ref g) = self.gz {
                 return (g.clone(), Some("gzip"));
@@ -51,14 +44,6 @@ fn compress_gzip(raw: &[u8]) -> Option<Bytes> {
     let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::new(6));
     enc.write_all(raw).ok()?;
     enc.finish().ok().map(Bytes::from)
-}
-
-fn compress_brotli(raw: &[u8]) -> Option<Bytes> {
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    let mut writer = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
-    writer.write_all(raw).ok()?;
-    drop(writer);
-    Some(Bytes::from(out))
 }
 
 /// Parse HTTP Accept-Encoding header respecting q=0 exclusions.

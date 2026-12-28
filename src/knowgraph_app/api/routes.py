@@ -330,6 +330,7 @@ def list_graph_records(
     sort_dir: str = Query("asc", pattern="^(asc|desc)$"),
     offset: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
+    include_record: bool = Query(True),
 ) -> Response:
     _validate_slug(slug)
     ctx = _resolve_context(request)
@@ -339,7 +340,8 @@ def list_graph_records(
         slug,
         suffix=(
             f"recs:{mode}:{record_type}:{node_type}:{edge_rel}:{status}:{polarity}:"
-            f"{evidence_tier}:{delta_state}:{min_confidence}:{q}:{sort_by}:{sort_dir}:{offset}:{limit}"
+            f"{evidence_tier}:{delta_state}:{min_confidence}:{q}:{sort_by}:{sort_dir}:"
+            f"{offset}:{limit}:{include_record}"
         ),
         tenant_salt=ctx.tenant_key,
     )
@@ -361,6 +363,7 @@ def list_graph_records(
         sort_dir=sort_dir,
         offset=offset,
         limit=limit,
+        include_record=include_record,
     )
     return _json_obj_response(request, res, etag=etag, is_private=ctx.is_private)
 

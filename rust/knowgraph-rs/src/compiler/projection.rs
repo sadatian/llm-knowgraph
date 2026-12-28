@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::compiler::fold::{symmetric_rels_from_schema, GraphState};
 use crate::compiler::layout::{
-    compute_graph_layouts, compute_meta_graph_layout, compute_overview_cluster_offsets,
+    compute_force_layout_pinned, compute_graph_layouts_filtered, compute_meta_graph_layout,
+    compute_overview_cluster_offsets, compute_single_layout, Point,
 };
 use crate::models::{default_symmetric_edge_types, xref_re};
 
@@ -147,10 +148,63 @@ fn extract_xrefs(state: &GraphState) -> Vec<(String, String, String)> {
     out
 }
 
-pub fn build_slim_projections(
+/// Compact projection result holding a single topology skeleton plus per-layout coordinate maps.
+#[derive(Debug)]
+pub struct ProjectionBundle {
+    pub base_skeleton: Value,
+    pub node_ids: Vec<String>,
+    pub coords: HashMap<&'static str, HashMap<String, [f64; 2]>>,
+    pub xrefs: Vec<Value>,
+}
+
+fn points_to_compact_coords(pts: &HashMap<String, Point>) -> HashMap<String, [f64; 2]> {
+    pts.iter()
+        .map(|(k, pt)| (k.clone(), [pt.x.round(), pt.y.round()]))
+        .collect()
+}
+
+/// Compute compact `{node_id: [x, y]}` coordinate map for a single layout name.
+pub fn compute_layout_coords(
+    layout_name: &str,
+    node_ids: &[String],
+    edges: &[(String, String)],
+) -> HashMap<String, [f64; 2]> {
+    let pts = compute_single_layout(layout_name, node_ids, edges);
+    points_to_compact_coords(&pts)
+}
+
+/// Hydrate a base topology skeleton JSON with coordinates for the requested layout name.
+pub fn hydrate_skeleton_layout(
+    base_skeleton: &Value,
+    layout_name: &str,
+    coords: &HashMap<String, [f64; 2]>,
+) -> Value {
+    let mut out = base_skeleton.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("layout".to_string(), json!(layout_name));
+        if let Some(Value::Array(nodes)) = obj.get_mut("nodes") {
+            for node in nodes {
+                if let Some(nobj) = node.as_object_mut() {
+                    let nid = nobj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let (x, y) = coords
+                        .get(nid)
+                        .map(|c| (c[0].round() as i64, c[1].round() as i64))
+                        .unwrap_or((0, 0));
+                    nobj.insert("x".to_string(), json!(x));
+                    nobj.insert("y".to_string(), json!(y));
+                }
+            }
+        }
+    }
+    out
+}
+
+type TopologyParts = (Vec<String>, Vec<(String, String)>, Value, Vec<Value>);
+
+fn build_topology_parts(
     state: &GraphState,
     schema: Option<&Map<String, Value>>,
-) -> HashMap<&'static str, Value> {
+) -> TopologyParts {
     let symmetric_rels = symmetric_rels_from_schema(schema);
 
     let mut open_conflict_refs: HashSet<String> = HashSet::new();
@@ -184,9 +238,8 @@ pub fn build_slim_projections(
     }
 
     let node_ids: Vec<String> = state.nodes.keys().cloned().collect();
-    let layouts = compute_graph_layouts(&node_ids, &layout_edges);
 
-    let mut base_nodes: Vec<Map<String, Value>> = Vec::with_capacity(state.nodes.len());
+    let mut base_nodes: Vec<Value> = Vec::with_capacity(state.nodes.len());
     for (nid, nrec) in &state.nodes {
         let d = &nrec.data;
         let props = d.get("properties").and_then(|v| v.as_object());
@@ -228,7 +281,9 @@ pub fn build_slim_projections(
         if xrefs_len > 0 {
             entry.insert("xref_count".to_string(), json!(xrefs_len));
         }
-        base_nodes.push(entry);
+        entry.insert("x".to_string(), json!(0));
+        entry.insert("y".to_string(), json!(0));
+        base_nodes.push(Value::Object(entry));
     }
 
     let mut slim_edges: Vec<Value> = Vec::with_capacity(state.edges.len());
@@ -302,37 +357,119 @@ pub fn build_slim_projections(
         })
         .collect();
 
-    let mut result = HashMap::with_capacity(LAYOUT_NAMES.len());
-    for &layout_name in LAYOUT_NAMES {
-        let coord_map = layouts.get(layout_name);
-        let nodes_for_layout: Vec<Value> = base_nodes
-            .iter()
-            .map(|bn| {
-                let mut node_copy = bn.clone();
-                let nid = bn.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let (x, y) = coord_map
-                    .and_then(|cm| cm.get(nid))
-                    .map(|pt| (pt.x.round() as i64, pt.y.round() as i64))
-                    .unwrap_or((0, 0));
-                node_copy.insert("x".to_string(), json!(x));
-                node_copy.insert("y".to_string(), json!(y));
-                Value::Object(node_copy)
-            })
-            .collect();
+    let mut payload = Map::new();
+    payload.insert("graph_id".to_string(), json!(state.slug));
+    payload.insert("mode".to_string(), json!(state.mode));
+    payload.insert("layout".to_string(), json!("force"));
+    payload.insert("meta".to_string(), meta_summary);
+    payload.insert("nodes".to_string(), Value::Array(base_nodes));
+    payload.insert("edges".to_string(), Value::Array(slim_edges));
+    if !xref_list.is_empty() {
+        payload.insert("xrefs".to_string(), Value::Array(xref_list.clone()));
+    }
 
-        let mut payload = Map::new();
-        payload.insert("graph_id".to_string(), json!(state.slug));
-        payload.insert("mode".to_string(), json!(state.mode));
-        payload.insert("layout".to_string(), json!(layout_name));
-        payload.insert("meta".to_string(), meta_summary.clone());
-        payload.insert("nodes".to_string(), Value::Array(nodes_for_layout));
-        payload.insert("edges".to_string(), Value::Array(slim_edges.clone()));
-        if !xref_list.is_empty() {
-            payload.insert("xrefs".to_string(), Value::Array(xref_list.clone()));
+    (node_ids, layout_edges, Value::Object(payload), xref_list)
+}
+
+pub fn build_slim_projection_bundle(
+    state: &GraphState,
+    schema: Option<&Map<String, Value>>,
+    layouts: Option<&[&str]>,
+) -> ProjectionBundle {
+    let (node_ids, layout_edges, mut base_skeleton, xrefs) = build_topology_parts(state, schema);
+    let raw_layouts = compute_graph_layouts_filtered(&node_ids, &layout_edges, layouts);
+
+    let mut coords: HashMap<&'static str, HashMap<String, [f64; 2]>> =
+        HashMap::with_capacity(raw_layouts.len());
+    for (name, pts) in raw_layouts {
+        coords.insert(name, points_to_compact_coords(&pts));
+    }
+
+    // Apply primary layout coords directly onto base_skeleton (no extra clone for "force").
+    if let Some(force_coords) = coords.get("force") {
+        if let Some(nodes) = base_skeleton.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+            for node in nodes {
+                if let Some(nobj) = node.as_object_mut() {
+                    let nid = nobj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let (x, y) = force_coords
+                        .get(nid)
+                        .map(|c| (c[0].round() as i64, c[1].round() as i64))
+                        .unwrap_or((0, 0));
+                    nobj.insert("x".to_string(), json!(x));
+                    nobj.insert("y".to_string(), json!(y));
+                }
+            }
         }
-        result.insert(layout_name, Value::Object(payload));
+    }
+
+    ProjectionBundle {
+        base_skeleton,
+        node_ids,
+        coords,
+        xrefs,
+    }
+}
+
+pub fn build_slim_projections_with_layouts(
+    state: &GraphState,
+    schema: Option<&Map<String, Value>>,
+    layouts: Option<&[&str]>,
+) -> HashMap<&'static str, Value> {
+    let bundle = build_slim_projection_bundle(state, schema, layouts);
+    let target_layouts: &[&str] = layouts.unwrap_or(LAYOUT_NAMES);
+    let mut result = HashMap::with_capacity(target_layouts.len());
+    for &layout_name in target_layouts {
+        let static_name = match layout_name {
+            "force" => "force",
+            "hierarchical" => "hierarchical",
+            "concentric" => "concentric",
+            _ => continue,
+        };
+        if let Some(cmap) = bundle.coords.get(static_name) {
+            if static_name == "force" {
+                result.insert(static_name, bundle.base_skeleton.clone());
+            } else {
+                result.insert(
+                    static_name,
+                    hydrate_skeleton_layout(&bundle.base_skeleton, static_name, cmap),
+                );
+            }
+        }
     }
     result
+}
+
+pub fn build_slim_projections(
+    state: &GraphState,
+    schema: Option<&Map<String, Value>>,
+) -> HashMap<&'static str, Value> {
+    build_slim_projections_with_layouts(state, schema, None)
+}
+
+/// Build a single `"force"` projection for `/replay`, pinning surviving nodes to precomputed
+/// coordinates and placing only delta-added nodes relative to their neighbors (task 7.3.4).
+pub fn build_slim_projection_pinned(
+    state: &GraphState,
+    schema: Option<&Map<String, Value>>,
+    pinned_coords: &HashMap<String, [f64; 2]>,
+) -> Value {
+    let (node_ids, layout_edges, mut base_skeleton, _xrefs) = build_topology_parts(state, schema);
+    let pts = compute_force_layout_pinned(&node_ids, &layout_edges, pinned_coords);
+    let coords = points_to_compact_coords(&pts);
+    if let Some(nodes) = base_skeleton.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+        for node in nodes {
+            if let Some(nobj) = node.as_object_mut() {
+                let nid = nobj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let (x, y) = coords
+                    .get(nid)
+                    .map(|c| (c[0].round() as i64, c[1].round() as i64))
+                    .unwrap_or((0, 0));
+                nobj.insert("x".to_string(), json!(x));
+                nobj.insert("y".to_string(), json!(y));
+            }
+        }
+    }
+    base_skeleton
 }
 
 pub fn build_meta_graph(

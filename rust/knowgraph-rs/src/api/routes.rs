@@ -337,7 +337,7 @@ async fn get_graph_skeleton(
     } else {
         &sdata.folded
     };
-    let Some(art) = mdata.skeletons.get(q.layout.as_str()) else {
+    let Some(art) = mdata.get_skeleton(&q.layout, state.config.precompress_gzip) else {
         return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
     };
     let (bytes, enc) = art.select(accept_encoding_str(&headers));
@@ -370,6 +370,7 @@ struct ListRecordsQuery {
     offset: i64,
     #[serde(default = "default_limit_100")]
     limit: i64,
+    include_record: Option<bool>,
 }
 
 fn default_sort_by() -> String {
@@ -418,10 +419,11 @@ async fn list_graph_records(
         Ok(s) => s,
         Err(r) => return r,
     };
+    let include_record = q.include_record.unwrap_or(true);
     let etag = store.get_etag(
         Some(&slug),
         Some(&format!(
-            "recs:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{}:{}:{}:{}",
+            "recs:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{}:{}:{}:{}:{}",
             q.mode,
             q.record_type,
             q.node_type,
@@ -435,7 +437,8 @@ async fn list_graph_records(
             q.sort_by,
             q.sort_dir,
             q.offset,
-            q.limit
+            q.limit,
+            include_record
         )),
         Some(&ctx.tenant_key),
     );
@@ -462,6 +465,7 @@ async fn list_graph_records(
             sort_dir: &q.sort_dir,
             offset: q.offset as usize,
             limit: q.limit as usize,
+            include_record,
         },
     );
     json_obj_response(&headers, &res, Some(&etag), ctx.is_private)
@@ -549,6 +553,12 @@ async fn replay_graph(
         Some(&format!("replay:{}", q.up_to_delta)),
         Some(&ctx.tenant_key),
     );
+    if etag_matches(
+        headers.get("if-none-match").and_then(|v| v.to_str().ok()),
+        Some(&etag),
+    ) {
+        return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
+    }
     let Some(sdata) = store.slugs.get(&slug) else {
         return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
     };
@@ -595,6 +605,17 @@ async fn get_graph_ego(
         Ok(s) => s,
         Err(r) => return r,
     };
+    let etag = store.get_etag(
+        Some(&slug),
+        Some(&format!("ego:{}:{}:{node_id}", q.mode, q.hops)),
+        Some(&ctx.tenant_key),
+    );
+    if etag_matches(
+        headers.get("if-none-match").and_then(|v| v.to_str().ok()),
+        Some(&etag),
+    ) {
+        return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
+    }
     let Some(sdata) = store.slugs.get(&slug) else {
         return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
     };
@@ -603,11 +624,6 @@ async fn get_graph_ego(
     } else {
         &sdata.folded
     };
-    let etag = store.get_etag(
-        Some(&slug),
-        Some(&format!("ego:{}:{}:{node_id}", q.mode, q.hops)),
-        Some(&ctx.tenant_key),
-    );
     let res = extract_ego(mdata, &node_id, q.hops as usize);
     json_obj_response(&headers, &res, Some(&etag), ctx.is_private)
 }
@@ -647,6 +663,17 @@ async fn get_shortest_path(
         Ok(s) => s,
         Err(r) => return r,
     };
+    let etag = store.get_etag(
+        Some(&slug),
+        Some(&format!("path:{}:{}:{}", q.mode, q.src, q.dst)),
+        Some(&ctx.tenant_key),
+    );
+    if etag_matches(
+        headers.get("if-none-match").and_then(|v| v.to_str().ok()),
+        Some(&etag),
+    ) {
+        return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
+    }
     let Some(sdata) = store.slugs.get(&slug) else {
         return error_response(StatusCode::NOT_FOUND, format!("Graph '{slug}' not found"));
     };
@@ -655,11 +682,6 @@ async fn get_shortest_path(
     } else {
         &sdata.folded
     };
-    let etag = store.get_etag(
-        Some(&slug),
-        Some(&format!("path:{}:{}:{}", q.mode, q.src, q.dst)),
-        Some(&ctx.tenant_key),
-    );
     let res = find_shortest_path(mdata, &q.src, &q.dst);
     json_obj_response(&headers, &res, Some(&etag), ctx.is_private)
 }
@@ -682,10 +704,21 @@ async fn get_graph_deltas(
         Err(r) => return r,
     };
     let etag = store.get_etag(Some(&slug), Some("deltas"), Some(&ctx.tenant_key));
+    if etag_matches(
+        headers.get("if-none-match").and_then(|v| v.to_str().ok()),
+        Some(&etag),
+    ) {
+        return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
+    }
     let deltas: Vec<Value> = store
         .slugs
         .get(&slug)
-        .map(|s| s.processed_deltas.iter().map(|d| d.to_json()).collect())
+        .map(|s| {
+            s.processed_deltas(store.raw_schema.as_ref())
+                .iter()
+                .map(|d| d.to_json())
+                .collect()
+        })
         .unwrap_or_default();
     json_obj_response(
         &headers,
@@ -768,6 +801,12 @@ async fn get_graph_raw(
         Some(&format!("raw:{relpath}:{line_start}:{line_end:?}")),
         Some(&ctx.tenant_key),
     );
+    if etag_matches(
+        headers.get("if-none-match").and_then(|v| v.to_str().ok()),
+        Some(&etag),
+    ) {
+        return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
+    }
     let (sliced, total) = match ctx
         .storage
         .read_lines(&relpath, line_start, line_end)
@@ -832,6 +871,12 @@ async fn get_audit(
         Some(&format!("audit:{}", q.mode)),
         Some(&ctx.tenant_key),
     );
+    if etag_matches(
+        headers.get("if-none-match").and_then(|v| v.to_str().ok()),
+        Some(&etag),
+    ) {
+        return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
+    }
     let data = store.get_audit(q.slug.as_deref(), &q.mode);
     json_obj_response(&headers, &data, Some(&etag), ctx.is_private)
 }
@@ -894,6 +939,12 @@ async fn search_records(
         )),
         Some(&ctx.tenant_key),
     );
+    if etag_matches(
+        headers.get("if-none-match").and_then(|v| v.to_str().ok()),
+        Some(&etag),
+    ) {
+        return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
+    }
     let hits = store.search_index.search(&SearchQuery {
         q: &p.q,
         graph: p.graph.as_deref(),
@@ -924,6 +975,12 @@ async fn list_archive(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         Err(r) => return r,
     };
     let etag = store.get_etag(None, Some("archive"), Some(&ctx.tenant_key));
+    if etag_matches(
+        headers.get("if-none-match").and_then(|v| v.to_str().ok()),
+        Some(&etag),
+    ) {
+        return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
+    }
     let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for item in &store.archive_index {
         let stem = item["stem"].as_str().unwrap_or("").to_string();
@@ -982,6 +1039,12 @@ async fn get_archive_file(
         Some(&format!("archive:{filename}:{}", q.diff_with_live)),
         Some(&ctx.tenant_key),
     );
+    if etag_matches(
+        headers.get("if-none-match").and_then(|v| v.to_str().ok()),
+        Some(&etag),
+    ) {
+        return json_obj_response(&headers, &Value::Null, Some(&etag), ctx.is_private);
+    }
     match compute_archive_diff(ctx.storage.as_ref(), &store, &filename, q.diff_with_live).await {
         Ok(res) => json_obj_response(&headers, &res, Some(&etag), ctx.is_private),
         Err(e) => error_response(StatusCode::NOT_FOUND, e.0),

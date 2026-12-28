@@ -296,14 +296,22 @@ async function switchView(viewName) {
 }
 
 let _searchTimer = null;
+let _searchAbortController = null;
 async function runGlobalSearch() {
+  if (_searchAbortController) {
+    _searchAbortController.abort();
+  }
+  const controller = new AbortController();
+  _searchAbortController = controller;
+
   const q = document.getElementById("global-search-input").value;
   const record_type = document.getElementById("search-type-filter").value;
   const status = document.getElementById("search-status-filter").value;
   const host = document.getElementById("search-results");
   const t0 = performance.now();
   try {
-    const res = await api.search({ q, record_type, status, limit: 40 });
+    const res = await api.search({ q, record_type, status, limit: 40 }, { signal: controller.signal });
+    if (_searchAbortController !== controller) return;
     const ms = (performance.now() - t0).toFixed(1);
     document.getElementById("search-latency").textContent = `${res.count} hit(s) in ${ms} ms`;
 
@@ -333,7 +341,12 @@ async function runGlobalSearch() {
       });
     });
   } catch (err) {
+    if (err.name === "AbortError") return;
     host.innerHTML = `<div class="meta-card"><div class="pill pill-fail">Search error: ${esc(err.message)}</div></div>`;
+  } finally {
+    if (_searchAbortController === controller) {
+      _searchAbortController = null;
+    }
   }
 }
 
@@ -387,9 +400,11 @@ function bindEvents() {
     appState.hideInactive = e.target.checked;
     applyCanvasFilters();
   });
+  let _localFilterTimer = null;
   document.getElementById("local-filter-input")?.addEventListener("input", (e) => {
     appState.localFilter = e.target.value;
-    applyCanvasFilters();
+    clearTimeout(_localFilterTimer);
+    _localFilterTimer = setTimeout(applyCanvasFilters, 120);
   });
 
   document.getElementById("btn-live-fcose")?.addEventListener("click", () => runDynamicLayout("fcose"));
@@ -567,8 +582,7 @@ async function bootstrap() {
     },
   });
 
-  await refreshGDriveStatus();
-  let health = await api.health();
+  let [, health] = await Promise.all([refreshGDriveStatus(), api.health()]);
   updateCacheTelemetry(health);
   updateBuildErrorBanner(health);
   updateReloadButton(health);

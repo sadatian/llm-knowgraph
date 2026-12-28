@@ -58,6 +58,8 @@ pub struct AppConfig {
     pub hide_paths: bool,
     pub lazy_build: bool,
     pub require_auth: bool,
+    pub max_tenants: usize,
+    pub tenant_idle_ttl_seconds: u64,
 }
 
 impl Default for AppConfig {
@@ -93,6 +95,8 @@ impl Default for AppConfig {
             hide_paths: false,
             lazy_build: false,
             require_auth: false,
+            max_tenants: 8,
+            tenant_idle_ttl_seconds: 1800,
         }
     }
 }
@@ -199,6 +203,15 @@ impl AppConfig {
             .and_then(|v| parse_bool_str(&v))
             .unwrap_or(false);
 
+        let max_tenants = env_non_empty("KNOWGRAPH_MAX_TENANTS")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8)
+            .max(1);
+
+        let tenant_idle_ttl_seconds = env_non_empty("KNOWGRAPH_TENANT_IDLE_TTL_SECONDS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1800);
+
         Self {
             root,
             cache_dir,
@@ -235,6 +248,8 @@ impl AppConfig {
             hide_paths,
             lazy_build,
             require_auth,
+            max_tenants,
+            tenant_idle_ttl_seconds,
         }
     }
 

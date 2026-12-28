@@ -31,15 +31,27 @@ function resolveNodePos(n, layoutKey) {
   return n.pos?.[layoutKey] || n.pos?.force || { x: 0, y: 0 };
 }
 
+let lastHighlightDelta = null;
+
 function bindLodZoom(instance) {
+  let prevHideEdge = null;
+  let prevHideNode = null;
   const applyLod = () => {
     const z = instance.zoom();
+    const hideEdge = z < 0.75;
+    const hideNode = z < 0.35;
+    if (hideEdge === prevHideEdge && hideNode === prevHideNode) return;
     instance.batch(() => {
-      if (z < 0.75) instance.edges().addClass("lod-hide-edge-label");
-      else instance.edges().removeClass("lod-hide-edge-label");
-
-      if (z < 0.35) instance.nodes(".kg-node").addClass("lod-hide-node-label");
-      else instance.nodes(".kg-node").removeClass("lod-hide-node-label");
+      if (hideEdge !== prevHideEdge) {
+        if (hideEdge) instance.edges().addClass("lod-hide-edge-label");
+        else instance.edges().removeClass("lod-hide-edge-label");
+        prevHideEdge = hideEdge;
+      }
+      if (hideNode !== prevHideNode) {
+        if (hideNode) instance.nodes(".kg-node").addClass("lod-hide-node-label");
+        else instance.nodes(".kg-node").removeClass("lod-hide-node-label");
+        prevHideNode = hideNode;
+      }
     });
   };
   instance.on("zoom", applyLod);
@@ -52,6 +64,7 @@ function mountCy(elements, { hideEdgesOnViewport = false } = {}) {
     cy.destroy();
     cy = null;
   }
+  lastHighlightDelta = null;
   if (typeof window.cytoscape !== "function") {
     if (container) {
       container.innerHTML = `<div class="empty-state" style="padding:32px;">Graph canvas library (Cytoscape.js) failed to load. Table, Audit, Deltas, Schema, Archive, and Delta Studio views remain fully operational.</div>`;
@@ -425,10 +438,14 @@ export async function runDynamicLayout(name) {
 export function applyCanvasFilters() {
   if (!cy || appState.view !== "graph") return;
   const q = (appState.localFilter || "").trim().toLowerCase();
+  const hlDelta = Boolean(appState.highlightDelta);
   cy.batch(() => {
-    cy.elements().removeClass("delta-hl");
-    if (appState.highlightDelta) {
-      cy.elements().addClass("delta-hl");
+    if (hlDelta !== lastHighlightDelta) {
+      cy.elements().removeClass("delta-hl");
+      if (hlDelta) {
+        cy.elements().addClass("delta-hl");
+      }
+      lastHighlightDelta = hlDelta;
     }
 
     cy.nodes(".kg-node").forEach((n) => {

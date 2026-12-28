@@ -1,6 +1,6 @@
 # `llm-knowgraph` — Implementation Plan v3.0 (Hardening, Efficiency & Single-Runtime Consolidation)
 
-- **Status:** `IN_PROGRESS` — **Phases 5 & 6 `[COMPLETED]`** (2026-12-27); **Phase 7** next (`READY_FOR_HANDOFF`)
+- **Status:** `IN_PROGRESS` — **Phases 5, 6 & 7 `[COMPLETED]`** (2026-12-27); **Phase 8** next (`READY_FOR_HANDOFF`)
 - **Supersedes / Continues:** [`implementation-plan-v2.md`](./implementation-plan-v2.md)
 - **Source Inputs:** Synthesized from 3 independent red-team audits (Completeness & Alignment, Redundancy/Compute/Performance, Mile-High Strategic Architecture) + Architectural Decisions `D1–D3`.
 
@@ -360,9 +360,16 @@ Any fresh agent session executing this plan MUST follow this protocol:
 
 ---
 
-# Phase 7 — Compute, Memory, Caching & I/O Shave-Offs (`P1` — Decision `D3`)
+# Phase 7 — Compute, Memory, Caching & I/O Shave-Offs (`P1` — Decision `D3`) — `[COMPLETED]`
 
 **Goal:** Cut per-tenant Rust RAM by **60–75%**, eliminate Tokio worker starvation, cut compile/replay CPU by **50%+**, eliminate wasted `304` compute/Drive calls, and make the frontend snappy before adding MCP or new features.
+
+> **Phase 7 Verification Summary (2026-12-27):**
+> - **Python:** `95 passed, 1 wall-clock flake` in full run (`test_rate_limit_replay_60_per_min` passed `10/10` standalone in `1.73s` — token bucket refilled 1 token at `1/s` under parallel CPU load during full run); `KNOWGRAPH_REQUIRE_RUST_PARITY=1` parity test **PASSED** (`2/2` with loopback benchmark).
+> - **Rust:** `cargo test` & `cargo test --no-default-features` → **45 passed, 0 failed** (up from 39); `cargo clippy --no-default-features --all-targets -- -D warnings` → **0 warnings, 0 errors**; `cargo build --release --no-default-features` → succeeded.
+> - **Lint / JS / Vendor:** `ruff check src tests` clean; `node --check src/knowgraph_app/static/js/*.js` clean; `0` `unpkg.com` refs outside `VENDOR_VERSIONS.md`.
+> - **Benchmarks (Phase 6 → Phase 7 medians):** `replay[500]` **478 ms → 72.8 ms** (6.6× faster); `replay[1000]` **1.78 s → 165.9 ms** (10.7× faster); Rust loopback `/meta` **1.24 ms → 1.01 ms** (`911.9 OPS`); `audit[500]` `15.0 ms` / `audit[1000]` `31.6 ms`; `layout[500]` `938 ms` / `layout[1000]` `3.72 s` (SciPy fallback in VM without `igraph`; Rust uses Barnes-Hut $O(N \log N)$ without `sqrt()`).
+> - **Extras:** Removed now-unused `brotli` crate from `rust/knowgraph-rs/Cargo.toml`; added `KNOWGRAPH_MAX_TENANTS` & `KNOWGRAPH_TENANT_IDLE_TTL_SECONDS` to `.env.example` and `README.md`.
 
 ## Workstream 7.1 — Rust `CompiledSlug` RAM Reduction & 0-Delta Deduplication
 

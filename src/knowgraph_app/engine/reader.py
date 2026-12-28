@@ -6,10 +6,13 @@ import hashlib
 import re
 import sqlite3
 import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from knowgraph_app._json import loads
+from knowgraph_app._json import dumps_bytes, loads
+from knowgraph_app.compiler.projection import hydrate_skeleton_layout
 
 _FTS_TOKEN_RE = re.compile(r"[\w]+", re.UNICODE)
 _ALLOWED_LAYOUTS: frozenset[str] = frozenset({"force", "hierarchical", "concentric"})
@@ -57,9 +60,11 @@ def _accepts_encoding(accept_encoding: str, encoding: str) -> bool:
 
 
 class CacheReader:
-    """Thread-safe read-only reader over .knowgraph_cache/ with in-memory hot artifact cache."""
+    """Thread-safe read-only reader over .knowgraph_cache/ with in-memory LRU artifact cache."""
 
     _MAX_MEM_ARTIFACTS: int = 128
+    _MAX_MEM_BYTES: int = 16 * 1024 * 1024  # 16 MB per tenant
+    _MANIFEST_STAT_TTL_S: float = 1.0
 
     def __init__(self, cache_dir: Path | str) -> None:
         self.cache_dir = Path(cache_dir).expanduser().resolve()
@@ -68,8 +73,10 @@ class CacheReader:
         self._all_conns: set[sqlite3.Connection] = set()
         self._mem_lock = threading.Lock()
         self._manifest_sig: tuple[int, int] | None = None
+        self._manifest_checked_at: float = 0.0
         self._manifest_cache: dict[str, Any] = {}
-        self._artifact_cache: dict[str, bytes] = {}
+        self._artifact_cache: OrderedDict[str, bytes] = OrderedDict()
+        self._artifact_cache_bytes: int = 0
 
     def _conn(self) -> sqlite3.Connection:
         db_path = self.cache_dir / "store.sqlite"
@@ -88,7 +95,7 @@ class CacheReader:
         uri = f"file:{db_path}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=15.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA mmap_size = 268435456")
+        conn.execute("PRAGMA mmap_size = 33554432")
         conn.execute("PRAGMA query_only = ON")
         with self._conns_lock:
             self._all_conns.add(conn)
@@ -112,8 +119,10 @@ class CacheReader:
         """Clear in-memory manifest and precompressed artifact caches."""
         with self._mem_lock:
             self._manifest_sig = None
+            self._manifest_checked_at = 0.0
             self._manifest_cache = {}
             self._artifact_cache.clear()
+            self._artifact_cache_bytes = 0
 
     def close_all_conns(self) -> None:
         """Close all tracked SQLite connections across worker threads and clear RAM caches."""
@@ -129,7 +138,30 @@ class CacheReader:
         self._local.conn = None
         self._local.inode = None
 
+    def _put_cached_locked(self, key: str, data: bytes) -> None:
+        size = len(data)
+        if size > self._MAX_MEM_BYTES:
+            return
+        old = self._artifact_cache.pop(key, None)
+        if old is not None:
+            self._artifact_cache_bytes -= len(old)
+        while self._artifact_cache and (
+            len(self._artifact_cache) >= self._MAX_MEM_ARTIFACTS
+            or self._artifact_cache_bytes + size > self._MAX_MEM_BYTES
+        ):
+            _k, evicted = self._artifact_cache.popitem(last=False)
+            self._artifact_cache_bytes -= len(evicted)
+        self._artifact_cache[key] = data
+        self._artifact_cache_bytes += size
+
     def _sync_manifest_locked(self) -> dict[str, Any]:
+        now = time.monotonic()
+        if (
+            self._manifest_sig is not None
+            and (now - self._manifest_checked_at) < self._MANIFEST_STAT_TTL_S
+        ):
+            return self._manifest_cache
+        self._manifest_checked_at = now
         mpath = self.cache_dir / "manifest.json"
         try:
             st = mpath.stat()
@@ -137,11 +169,13 @@ class CacheReader:
             self._manifest_sig = None
             self._manifest_cache = {}
             self._artifact_cache.clear()
+            self._artifact_cache_bytes = 0
             return {}
         sig = (st.st_mtime_ns, st.st_size)
         if sig != self._manifest_sig:
             self._manifest_cache = loads(mpath.read_bytes())
             self._artifact_cache.clear()
+            self._artifact_cache_bytes = 0
             self._manifest_sig = sig
         return self._manifest_cache
 
@@ -189,13 +223,13 @@ class CacheReader:
             self._sync_manifest_locked()
             cached = self._artifact_cache.get(relpath)
             if cached is not None:
+                self._artifact_cache.move_to_end(relpath)
                 return cached
         if not target.is_file():
             return None
         data = target.read_bytes()
         with self._mem_lock:
-            if len(self._artifact_cache) < self._MAX_MEM_ARTIFACTS:
-                self._artifact_cache[relpath] = data
+            self._put_cached_locked(relpath, data)
         return data
 
     def get_precompressed_artifact(
@@ -223,18 +257,66 @@ class CacheReader:
             return f"projections/{slug}__{safe_mode}.slim.json"
         return f"projections/{slug}__{safe_mode}__{safe_layout}.slim.json"
 
+    def _effective_mode(self, slug: str, mode: str) -> str:
+        safe_mode = "canonical" if mode == "canonical" else "folded"
+        if safe_mode == "canonical":
+            zd = self.get_manifest().get("zero_deltas")
+            if isinstance(zd, dict) and zd.get(slug) is True:
+                return "folded"
+            if isinstance(zd, list) and slug in zd:
+                return "folded"
+        return safe_mode
+
     def get_skeleton_bytes(
         self, slug: str, mode: str = "folded", layout: str = "force"
     ) -> bytes | None:
-        return self.read_raw_artifact(self.skeleton_relpath(slug, mode=mode, layout=layout))
+        eff_mode = self._effective_mode(slug, mode)
+        safe_layout = layout if layout in _ALLOWED_LAYOUTS else "force"
+        if safe_layout == "force":
+            return self.read_raw_artifact(self.skeleton_relpath(slug, mode=eff_mode, layout="force"))
+
+        hydrated_key = f"__hydrated__:{slug}__{eff_mode}__{safe_layout}"
+        with self._mem_lock:
+            self._sync_manifest_locked()
+            cached = self._artifact_cache.get(hydrated_key)
+            if cached is not None:
+                self._artifact_cache.move_to_end(hydrated_key)
+                return cached
+
+        raw_layout = self.read_raw_artifact(
+            self.skeleton_relpath(slug, mode=eff_mode, layout=safe_layout)
+        )
+        if raw_layout is None:
+            return None
+        parsed_layout = loads(raw_layout)
+        if isinstance(parsed_layout, dict) and "nodes" in parsed_layout:
+            return raw_layout
+
+        base_bytes = self.read_raw_artifact(
+            self.skeleton_relpath(slug, mode=eff_mode, layout="force")
+        )
+        if base_bytes is None:
+            return None
+        hydrated = hydrate_skeleton_layout(loads(base_bytes), parsed_layout, safe_layout)
+        out = dumps_bytes(hydrated)
+        with self._mem_lock:
+            self._put_cached_locked(hydrated_key, out)
+        return out
 
     def get_skeleton_precompressed(
         self, slug: str, mode: str = "folded", layout: str = "force", accept_encoding: str = ""
     ) -> tuple[bytes | None, str | None]:
-        return self.get_precompressed_artifact(
-            self.skeleton_relpath(slug, mode=mode, layout=layout),
-            accept_encoding=accept_encoding,
-        )
+        eff_mode = self._effective_mode(slug, mode)
+        safe_layout = layout if layout in _ALLOWED_LAYOUTS else "force"
+        if safe_layout == "force":
+            return self.get_precompressed_artifact(
+                self.skeleton_relpath(slug, mode=eff_mode, layout="force"),
+                accept_encoding=accept_encoding,
+            )
+        raw = self.get_skeleton_bytes(slug, mode=mode, layout=safe_layout)
+        if raw is None:
+            return None, None
+        return raw, None
 
     def get_meta_bytes(self) -> bytes | None:
         return self.read_raw_artifact("meta_graph.json")
@@ -356,6 +438,7 @@ class CacheReader:
         sort_dir: str = "asc",
         offset: int = 0,
         limit: int = 100,
+        include_record: bool = True,
     ) -> dict[str, Any]:
         """Paginated, filtered records query for Virtualized Table Explorer & Conflicts tab."""
         safe_mode = "canonical" if mode == "canonical" else "folded"
@@ -387,9 +470,16 @@ class CacheReader:
             clauses.append("confidence >= ?")
             params.append(min_confidence)
         if q and q.strip():
-            like = f"%{q.strip()}%"
-            clauses.append("(record_id LIKE ? OR label LIKE ? OR CAST(payload_json AS TEXT) LIKE ?)")
-            params.extend([like, like, like])
+            fts_q = _sanitize_fts_query(q)
+            if fts_q and safe_mode == "folded":
+                clauses.append(
+                    "record_id IN (SELECT record_id FROM search_fts WHERE graph_id = ? AND search_fts MATCH ?)"
+                )
+                params.extend([slug, fts_q])
+            else:
+                like = f"%{q.strip()}%"
+                clauses.append("(record_id LIKE ? OR label LIKE ?)")
+                params.extend([like, like])
 
         where_sql = " AND ".join(clauses)
         col = _ALLOWED_SORT_COLS.get(sort_by, "record_id")
@@ -402,10 +492,11 @@ class CacheReader:
 
         safe_limit = max(1, min(limit, 500))
         safe_offset = max(0, offset)
+        payload_col = ", payload_json" if include_record else ""
         rows = conn.execute(
             f"""
             SELECT record_id, record_type, node_type, edge_rel, label, status, polarity,
-                   evidence_tier, confidence, delta_state, origin_file, origin_line, payload_json
+                   evidence_tier, confidence, delta_state, origin_file, origin_line{payload_col}
             FROM records
             WHERE {where_sql}
             ORDER BY {col} {direction}, record_id ASC
@@ -414,8 +505,9 @@ class CacheReader:
             [*params, safe_limit, safe_offset],
         ).fetchall()
 
-        items = [
-            {
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            item: dict[str, Any] = {
                 "record_id": r["record_id"],
                 "record_type": r["record_type"],
                 "node_type": r["node_type"],
@@ -428,10 +520,10 @@ class CacheReader:
                 "delta_state": r["delta_state"],
                 "origin_file": r["origin_file"],
                 "origin_line": r["origin_line"],
-                "record": loads(r["payload_json"]),
             }
-            for r in rows
-        ]
+            if include_record:
+                item["record"] = loads(r["payload_json"])
+            items.append(item)
         return {
             "graph_id": slug,
             "mode": safe_mode,

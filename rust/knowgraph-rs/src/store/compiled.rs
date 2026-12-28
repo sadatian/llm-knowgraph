@@ -2,6 +2,7 @@
 
 use arc_swap::ArcSwapOption;
 use chrono::Utc;
+use parking_lot::RwLock;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,13 +22,13 @@ use crate::compiler::loader::{
     ParseErrorItem,
 };
 use crate::compiler::projection::{
-    build_meta_graph, build_overview_supergraph, build_slim_projections, compile_schema_artifact,
-    LAYOUT_NAMES,
+    build_meta_graph, build_overview_supergraph, build_slim_projection_bundle,
+    compile_schema_artifact, compute_layout_coords, hydrate_skeleton_layout,
 };
 use crate::models::archive_filename_re;
 use crate::storage::{FileStat, StorageBackend, StorageError};
 use crate::store::precompressed::PrecompressedBytes;
-use crate::store::search::SearchIndex;
+use crate::store::search::{SearchIndex, SearchQuery};
 use crate::COMPILER_VERSION;
 
 #[derive(Debug, Clone)]
@@ -58,7 +59,7 @@ pub struct StoredRecord {
     pub delta_state: String,
     pub origin_file: String,
     pub origin_line: usize,
-    pub record: Value,
+    pub record: Arc<Map<String, Value>>,
     pub lineage: Vec<Value>,
 }
 
@@ -94,27 +95,92 @@ impl IncidentEdge {
 }
 
 #[derive(Debug, Clone)]
+pub struct SlugMetaSummary {
+    pub graph_id: String,
+    pub title: String,
+    pub domain: String,
+    pub tags: Value,
+    pub updated_at: String,
+    pub summary: String,
+    pub node_count: usize,
+    pub edge_count: usize,
+    pub conflict_count: usize,
+    pub open_conflict_count: usize,
+    pub delta_count: usize,
+    pub xrefs: Vec<Value>,
+}
+
+type LazyLayoutEntry = (PrecompressedBytes, HashMap<String, [f64; 2]>);
+type LazyLayoutCache = RwLock<HashMap<&'static str, LazyLayoutEntry>>;
+
+#[derive(Debug)]
 pub struct ModeData {
     pub records: HashMap<String, StoredRecord>,
     pub incident_edges: HashMap<String, Vec<IncidentEdge>>,
-    pub skeletons: HashMap<&'static str, PrecompressedBytes>,
+    pub force_skeleton: PrecompressedBytes,
+    pub force_coords: HashMap<String, [f64; 2]>,
+    pub node_ids: Vec<String>,
     pub skeleton_edges: Vec<(String, String, String)>, // (id, src, dst)
+    lazy_layouts: LazyLayoutCache,
     pub audit_summary: Value,
     pub audit_findings: Vec<Value>,
+}
+
+impl ModeData {
+    /// Return precompressed skeleton bytes for the requested layout (`force`, `hierarchical`, `concentric`).
+    /// `"force"` is computed AOT; `"hierarchical"` and `"concentric"` are computed and memoized lazily on first request.
+    pub fn get_skeleton(&self, layout: &str, precompress: bool) -> Option<PrecompressedBytes> {
+        let static_layout: &'static str = match layout {
+            "force" => return Some(self.force_skeleton.clone()),
+            "hierarchical" => "hierarchical",
+            "concentric" => "concentric",
+            _ => return None,
+        };
+
+        if let Some((bytes, _)) = self.lazy_layouts.read().get(static_layout) {
+            return Some(bytes.clone());
+        }
+
+        // Compute outside the lock so concurrent readers are never blocked.
+        let layout_edges: Vec<(String, String)> = self
+            .skeleton_edges
+            .iter()
+            .map(|(_, s, d)| (s.clone(), d.clone()))
+            .collect();
+        let coords = compute_layout_coords(static_layout, &self.node_ids, &layout_edges);
+        let base_val: Value = serde_json::from_slice(&self.force_skeleton.raw).ok()?;
+        let hydrated = hydrate_skeleton_layout(&base_val, static_layout, &coords);
+        let bytes = PrecompressedBytes::from_json(&hydrated, precompress);
+
+        let mut wguard = self.lazy_layouts.write();
+        wguard
+            .entry(static_layout)
+            .or_insert_with(|| (bytes.clone(), coords));
+        Some(wguard.get(static_layout).unwrap().0.clone())
+    }
 }
 
 #[derive(Debug)]
 pub struct CompiledSlug {
     pub slug: String,
     pub canonical_state: GraphState,
-    pub folded_state: GraphState,
     pub parsed_deltas: Vec<ParsedDeltaFile>,
-    pub processed_deltas: Vec<ProcessedDelta>,
-    pub folded: ModeData,
-    pub canonical: ModeData,
-    pub folded_force_projection: Value,
+    pub folded: Arc<ModeData>,
+    pub canonical: Arc<ModeData>,
+    pub meta_summary: SlugMetaSummary,
     pub canonical_counts: Value,
-    pub meta_summary: String,
+}
+
+impl CompiledSlug {
+    /// Derive processed delta logs on demand (zero retained duplication in CompiledSlug).
+    pub fn processed_deltas(&self, schema: Option<&Map<String, Value>>) -> Vec<ProcessedDelta> {
+        if self.parsed_deltas.is_empty() {
+            return Vec::new();
+        }
+        let folded =
+            fold_graph_with_deltas(&self.canonical_state, &self.parsed_deltas, schema, None);
+        folded.processed_deltas
+    }
 }
 
 #[derive(Debug)]
@@ -131,10 +197,10 @@ pub struct CompiledStore {
     pub slugs: BTreeMap<String, Arc<CompiledSlug>>,
     pub repo_audit: (Value, Vec<Value>),
     pub archive_index: Vec<Value>,
-    pub search_index: SearchIndex,
+    pub search_index: Arc<SearchIndex>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ListRecordsParams<'a> {
     pub mode: &'a str,
     pub record_type: Option<&'a str>,
@@ -150,6 +216,29 @@ pub struct ListRecordsParams<'a> {
     pub sort_dir: &'a str,
     pub offset: usize,
     pub limit: usize,
+    pub include_record: bool,
+}
+
+impl<'a> Default for ListRecordsParams<'a> {
+    fn default() -> Self {
+        Self {
+            mode: "folded",
+            record_type: None,
+            node_type: None,
+            edge_rel: None,
+            status: None,
+            polarity: None,
+            evidence_tier: None,
+            delta_state: None,
+            min_confidence: None,
+            q: None,
+            sort_by: "record_id",
+            sort_dir: "asc",
+            offset: 0,
+            limit: 100,
+            include_record: true,
+        }
+    }
 }
 
 impl CompiledStore {
@@ -202,7 +291,7 @@ impl CompiledStore {
             "delta_state": rec.delta_state,
             "origin_file": rec.origin_file,
             "origin_line": rec.origin_line,
-            "record": rec.record,
+            "record": *rec.record,
             "lineage": rec.lineage,
         });
         if rec.record_type == "node" {
@@ -241,10 +330,44 @@ impl CompiledStore {
         } else {
             &sdata.folded
         };
-        let q_lower = params
-            .q
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty());
+        let q_raw = params.q.map(str::trim).filter(|s| !s.is_empty());
+        let q_lower = q_raw.map(|s| s.to_lowercase());
+
+        // Fast path: route folded-mode text search through SearchIndex inverted index.
+        let search_candidates: Option<HashSet<String>> = if safe_mode == "folded" {
+            q_raw.and_then(|qr| {
+                let has_alnum = qr.chars().any(|c| c.is_alphanumeric() || c == '_');
+                if !has_alnum {
+                    return None;
+                }
+                let hits = self.search_index.search(&SearchQuery {
+                    q: qr,
+                    graph: Some(slug),
+                    record_type: params.record_type,
+                    node_type: params.node_type,
+                    status: params.status,
+                    polarity: params.polarity,
+                    evidence_tier: params.evidence_tier,
+                    min_confidence: params.min_confidence,
+                    limit: 200,
+                });
+                if hits.len() < 200 {
+                    let set: HashSet<String> = hits
+                        .into_iter()
+                        .filter_map(|v| {
+                            v.get("record_id")
+                                .and_then(|rid| rid.as_str())
+                                .map(|s| s.to_string())
+                        })
+                        .collect();
+                    Some(set)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
 
         let mut filtered: Vec<&StoredRecord> = mdata
             .records
@@ -292,15 +415,20 @@ impl CompiledStore {
                     }
                 }
                 if let Some(ref ql) = q_lower {
-                    let in_id = r.record_id.to_lowercase().contains(ql);
-                    let in_label = r.label.to_lowercase().contains(ql);
-                    let in_json = !in_id
-                        && !in_label
-                        && serde_json::to_string(&r.record)
-                            .map(|s| s.to_lowercase().contains(ql))
-                            .unwrap_or(false);
-                    if !in_id && !in_label && !in_json {
-                        return false;
+                    if let Some(ref cset) = search_candidates {
+                        if !cset.contains(&r.record_id)
+                            && !r.record_id.to_lowercase().contains(ql)
+                            && !r.label.to_lowercase().contains(ql)
+                        {
+                            return false;
+                        }
+                    } else {
+                        let in_id = r.record_id.to_lowercase().contains(ql);
+                        let in_label = !in_id && r.label.to_lowercase().contains(ql);
+                        let in_json = !in_id && !in_label && map_contains_lower(&r.record, ql);
+                        if !in_id && !in_label && !in_json {
+                            return false;
+                        }
                     }
                 }
                 true
@@ -328,12 +456,13 @@ impl CompiledStore {
         });
 
         let total = filtered.len();
+        let include_record = params.include_record;
         let items: Vec<Value> = filtered
             .into_iter()
             .skip(safe_offset)
             .take(safe_limit)
             .map(|r| {
-                json!({
+                let mut item = json!({
                     "record_id": r.record_id,
                     "record_type": r.record_type,
                     "node_type": r.node_type,
@@ -346,8 +475,13 @@ impl CompiledStore {
                     "delta_state": r.delta_state,
                     "origin_file": r.origin_file,
                     "origin_line": r.origin_line,
-                    "record": r.record,
-                })
+                });
+                if include_record {
+                    item.as_object_mut()
+                        .unwrap()
+                        .insert("record".to_string(), json!(*r.record));
+                }
+                item
             })
             .collect();
 
@@ -526,206 +660,470 @@ impl StoreHandle {
         }
         let fetched = self.storage.read_bytes_batch(&to_fetch).await?;
 
-        // Reuse clean slugs via Arc::clone
-        let mut new_slugs: BTreeMap<String, Arc<CompiledSlug>> = BTreeMap::new();
-        if let Some(ref prev) = prev_opt {
-            if !cdiff.full_rebuild {
-                for (slug, sdata) in &prev.slugs {
-                    if !cdiff.dirty_slugs.contains(slug) && !cdiff.deleted_slugs.contains(slug) {
-                        new_slugs.insert(slug.clone(), Arc::clone(sdata));
+        // Archive index (skip archive I/O + diffing when archive_dirty == false on incremental builds)
+        let should_rebuild_archive = cdiff.full_rebuild || cdiff.archive_dirty || prev_opt.is_none();
+        let archive_entries: Vec<Value> = if should_rebuild_archive {
+            let mut entries: Vec<Value> = inv
+                .archive_files
+                .iter()
+                .map(classify_archive_file)
+                .collect();
+            if self.storage.backend_name() == "local" {
+                compute_local_archive_diffs(self.storage.as_ref(), &inv, &mut entries).await;
+            }
+            entries.sort_by(|a, b| {
+                let sa = a["stem"].as_str().unwrap_or("");
+                let sb = b["stem"].as_str().unwrap_or("");
+                let ta = a["archived_at"].as_str().unwrap_or("");
+                let tb = b["archived_at"].as_str().unwrap_or("");
+                sa.cmp(sb).then_with(|| tb.cmp(ta))
+            });
+            entries
+        } else {
+            prev_opt
+                .as_ref()
+                .map(|p| p.archive_index.clone())
+                .unwrap_or_default()
+        };
+
+        let precompress = self.precompress;
+        let full_rebuild = cdiff.full_rebuild;
+        let repo_meta_dirty = cdiff.repo_meta_dirty;
+        let slugs_changed = !cdiff.dirty_slugs.is_empty() || !cdiff.deleted_slugs.is_empty();
+        let prev_for_cpu = prev_opt.clone();
+        let dirty_set = cdiff.dirty_slugs.clone();
+        let deleted_set = cdiff.deleted_slugs.clone();
+        let dirty_sorted_for_cpu = dirty_sorted.clone();
+        let mut deleted_sorted: Vec<String> = cdiff.deleted_slugs.iter().cloned().collect();
+        deleted_sorted.sort();
+        let deleted_sorted_for_cpu = deleted_sorted.clone();
+        let fp_for_cpu = fp.clone();
+
+        // Offload all CPU-bound parsing, folding, layout, audit, projection, and gzip compression
+        // off Tokio async worker threads (task 7.3.1).
+        let (store, report) = tokio::task::spawn_blocking(move || {
+            // Reuse clean slugs via Arc::clone
+            let mut new_slugs: BTreeMap<String, Arc<CompiledSlug>> = BTreeMap::new();
+            if let Some(ref prev) = prev_for_cpu {
+                if !full_rebuild {
+                    for (slug, sdata) in &prev.slugs {
+                        if !dirty_set.contains(slug) && !deleted_set.contains(slug) {
+                            new_slugs.insert(slug.clone(), Arc::clone(sdata));
+                        }
                     }
                 }
             }
-        }
 
-        // Compile dirty slugs
-        for slug in &dirty_sorted {
-            let mut parse_errors: Vec<ParseErrorItem> = Vec::new();
-            let mut graph_size = 0usize;
-            let parsed_graph: Option<ParsedGraphFile> = if let Some(gf) = inv.graph_files.get(slug)
-            {
-                let gbytes = fetched
-                    .get(&gf.relpath)
-                    .map(|v| v.as_slice())
-                    .unwrap_or(&[]);
-                graph_size = gbytes.len();
-                let pg = parse_graph_jsonl(slug, &gf.relpath, gbytes);
-                parse_errors.extend(pg.parse_errors.iter().cloned());
-                Some(pg)
-            } else {
-                None
-            };
+            // Retain freshly computed force projections and folded states only for the duration of this build
+            // so we don't duplicate them on CompiledSlug (task 7.1.2).
+            let mut dirty_folded_states: HashMap<String, GraphState> =
+                HashMap::with_capacity(dirty_sorted_for_cpu.len());
+            let mut dirty_force_projs: HashMap<String, Value> =
+                HashMap::with_capacity(dirty_sorted_for_cpu.len());
 
-            let mut parsed_deltas: Vec<ParsedDeltaFile> = Vec::new();
-            if let Some(dfiles) = inv.delta_files.get(slug) {
-                for df in dfiles {
-                    let dbytes = fetched
-                        .get(&df.relpath)
+            // Compile dirty slugs
+            for slug in &dirty_sorted_for_cpu {
+                let mut parse_errors: Vec<ParseErrorItem> = Vec::new();
+                let mut graph_size = 0usize;
+                let parsed_graph: Option<ParsedGraphFile> = if let Some(gf) = inv.graph_files.get(slug) {
+                    let gbytes = fetched
+                        .get(&gf.relpath)
                         .map(|v| v.as_slice())
                         .unwrap_or(&[]);
-                    let pd = parse_delta_jsonl(slug, &df.relpath, dbytes);
-                    parse_errors.extend(pd.parse_errors.iter().cloned());
-                    parsed_deltas.push(pd);
+                    graph_size = gbytes.len();
+                    let pg = parse_graph_jsonl(slug, &gf.relpath, gbytes);
+                    parse_errors.extend(pg.parse_errors.iter().cloned());
+                    Some(pg)
+                } else {
+                    None
+                };
+
+                let mut parsed_deltas: Vec<ParsedDeltaFile> = Vec::new();
+                if let Some(dfiles) = inv.delta_files.get(slug) {
+                    for df in dfiles {
+                        let dbytes = fetched
+                            .get(&df.relpath)
+                            .map(|v| v.as_slice())
+                            .unwrap_or(&[]);
+                        let pd = parse_delta_jsonl(slug, &df.relpath, dbytes);
+                        parse_errors.extend(pd.parse_errors.iter().cloned());
+                        parsed_deltas.push(pd);
+                    }
                 }
+
+                let canonical_state = build_canonical_state(parsed_graph.as_ref(), slug);
+                let idx_entry = index_by_slug.get(slug);
+                let canonical_counts = json!({
+                    "nodes": canonical_state.nodes.len(),
+                    "edges": canonical_state.edges.len(),
+                    "conflicts": canonical_state.conflicts.len(),
+                });
+
+                // Task 7.1.1: When there are 0 deltas, build ModeData + audit + projection ONCE
+                // and share the Arc<ModeData> between canonical and folded.
+                let (canonical_mode, folded_mode, meta_summary, folded_state_for_search, force_proj_val) =
+                    if parsed_deltas.is_empty() {
+                        let bundle = build_slim_projection_bundle(
+                            &canonical_state,
+                            schema_data.as_ref(),
+                            Some(&["force"]),
+                        );
+                        let (can_sum, can_find) = audit_graph_state(
+                            &canonical_state,
+                            schema_data.as_ref(),
+                            graph_size,
+                            0,
+                            &parse_errors,
+                            idx_entry,
+                        );
+                        let summary = extract_slug_meta_summary(&canonical_state, &bundle.xrefs);
+                        let force_val = bundle.base_skeleton;
+                        let force_coords = bundle.coords.get("force").cloned().unwrap_or_default();
+                        let shared_mode = Arc::new(build_mode_data(
+                            &canonical_state,
+                            None,
+                            &force_val,
+                            force_coords,
+                            bundle.node_ids,
+                            can_sum,
+                            can_find,
+                            precompress,
+                        ));
+                        (
+                            Arc::clone(&shared_mode),
+                            shared_mode,
+                            summary,
+                            canonical_state.clone(),
+                            force_val,
+                        )
+                    } else {
+                        let folded_state = fold_graph_with_deltas(
+                            &canonical_state,
+                            &parsed_deltas,
+                            schema_data.as_ref(),
+                            None,
+                        );
+                        let can_bundle = build_slim_projection_bundle(
+                            &canonical_state,
+                            schema_data.as_ref(),
+                            Some(&["force"]),
+                        );
+                        let fold_bundle = build_slim_projection_bundle(
+                            &folded_state,
+                            schema_data.as_ref(),
+                            Some(&["force"]),
+                        );
+                        let (can_sum, can_find) = audit_graph_state(
+                            &canonical_state,
+                            schema_data.as_ref(),
+                            graph_size,
+                            parsed_deltas.len(),
+                            &parse_errors,
+                            idx_entry,
+                        );
+                        let (fold_sum, fold_find) = audit_graph_state(
+                            &folded_state,
+                            schema_data.as_ref(),
+                            graph_size,
+                            parsed_deltas.len(),
+                            &parse_errors,
+                            idx_entry,
+                        );
+                        let summary = extract_slug_meta_summary(&folded_state, &fold_bundle.xrefs);
+                        let can_force_val = can_bundle.base_skeleton;
+                        let can_force_coords =
+                            can_bundle.coords.get("force").cloned().unwrap_or_default();
+                        let canonical_mode = Arc::new(build_mode_data(
+                            &canonical_state,
+                            None,
+                            &can_force_val,
+                            can_force_coords,
+                            can_bundle.node_ids,
+                            can_sum,
+                            can_find,
+                            precompress,
+                        ));
+                        let fold_force_val = fold_bundle.base_skeleton;
+                        let fold_force_coords =
+                            fold_bundle.coords.get("force").cloned().unwrap_or_default();
+                        // Share Arc<Map<String, Value>> with canonical for unchanged ("base") records.
+                        let folded_mode = Arc::new(build_mode_data(
+                            &folded_state,
+                            Some(&canonical_mode.records),
+                            &fold_force_val,
+                            fold_force_coords,
+                            fold_bundle.node_ids,
+                            fold_sum,
+                            fold_find,
+                            precompress,
+                        ));
+                        (
+                            canonical_mode,
+                            folded_mode,
+                            summary,
+                            folded_state,
+                            fold_force_val,
+                        )
+                    };
+
+                dirty_folded_states.insert(slug.clone(), folded_state_for_search);
+                dirty_force_projs.insert(slug.clone(), force_proj_val);
+
+                new_slugs.insert(
+                    slug.clone(),
+                    Arc::new(CompiledSlug {
+                        slug: slug.clone(),
+                        canonical_state,
+                        parsed_deltas,
+                        folded: folded_mode,
+                        canonical: canonical_mode,
+                        meta_summary,
+                        canonical_counts,
+                    }),
+                );
             }
 
-            let canonical_state = build_canonical_state(parsed_graph.as_ref(), slug);
-            let folded_state =
-                fold_graph_with_deltas(&canonical_state, &parsed_deltas, schema_data.as_ref(), None);
+            // Task 7.3.6: Gate repo-wide audit when repo_meta_dirty == false and no slugs changed.
+            let repo_audit = if !full_rebuild && !repo_meta_dirty && !slugs_changed {
+                if let Some(ref prev) = prev_for_cpu {
+                    prev.repo_audit.clone()
+                } else {
+                    audit_repository(&inv, schema_data.as_ref())
+                }
+            } else {
+                audit_repository(&inv, schema_data.as_ref())
+            };
 
-            let folded_projs = build_slim_projections(&folded_state, schema_data.as_ref());
-            let canonical_projs = build_slim_projections(&canonical_state, schema_data.as_ref());
+            // Assemble meta_graph & overview_supergraph from dirty projections or deserialized clean force_skeletons.
+            let mut folded_projs_map = BTreeMap::new();
+            let mut canonical_counts_map = HashMap::new();
+            let mut audit_summaries_map = HashMap::new();
+            let mut meta_summaries_map = HashMap::new();
+            for (slug, sdata) in &new_slugs {
+                let proj_val = if let Some(val) = dirty_force_projs.remove(slug) {
+                    val
+                } else {
+                    serde_json::from_slice::<Value>(&sdata.folded.force_skeleton.raw)
+                        .unwrap_or_else(|_| json!({}))
+                };
+                folded_projs_map.insert(slug.clone(), proj_val);
+                canonical_counts_map.insert(slug.clone(), sdata.canonical_counts.clone());
+                audit_summaries_map.insert(slug.clone(), sdata.folded.audit_summary.clone());
+                meta_summaries_map.insert(slug.clone(), sdata.meta_summary.summary.clone());
+            }
 
-            let idx_entry = index_by_slug.get(slug);
-            let (can_sum, can_find) = audit_graph_state(
-                &canonical_state,
-                schema_data.as_ref(),
-                graph_size,
-                parsed_deltas.len(),
-                &parse_errors,
-                idx_entry,
+            let meta_graph_val = build_meta_graph(
+                &folded_projs_map,
+                &canonical_counts_map,
+                &audit_summaries_map,
+                index_data.as_ref(),
+                inv.archive_files.len(),
+                &meta_summaries_map,
             );
-            let (fold_sum, fold_find) = audit_graph_state(
-                &folded_state,
-                schema_data.as_ref(),
-                graph_size,
-                parsed_deltas.len(),
-                &parse_errors,
-                idx_entry,
-            );
+            let overview_val = build_overview_supergraph(&folded_projs_map);
+            let schema_compiled_val = compile_schema_artifact(schema_data.as_ref());
 
-            let folded_force_projection = folded_projs["force"].clone();
-            let canonical_counts = json!({
-                "nodes": canonical_state.nodes.len(),
-                "edges": canonical_state.edges.len(),
-                "conflicts": canonical_state.conflicts.len(),
-            });
-            let meta_summary = folded_state
-                .meta
-                .data
-                .get("summary")
+            // Task 7.3.6: Skip SearchIndex rebuild when no slugs changed on incremental builds.
+            let search_index = if !full_rebuild && !slugs_changed {
+                if let Some(ref prev) = prev_for_cpu {
+                    Arc::clone(&prev.search_index)
+                } else {
+                    Arc::new(SearchIndex::build(std::iter::empty()))
+                }
+            } else {
+                let mut temp_clean_states: Vec<GraphState> = Vec::new();
+                for (slug, sdata) in &new_slugs {
+                    if !dirty_folded_states.contains_key(slug) {
+                        temp_clean_states.push(graph_state_from_mode_data(slug, &sdata.folded));
+                    }
+                }
+                let idx = SearchIndex::build(
+                    dirty_folded_states
+                        .values()
+                        .chain(temp_clean_states.iter()),
+                );
+                drop(temp_clean_states);
+                drop(dirty_folded_states);
+                Arc::new(idx)
+            };
+
+            let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+            let built_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+            let report = BuildReport {
+                cache_hit: false,
+                full_rebuild,
+                dirty_slugs: dirty_sorted_for_cpu,
+                deleted_slugs: deleted_sorted_for_cpu,
+                total_slugs: fp_for_cpu.slug_hashes.len(),
+                elapsed_ms,
+                global_hash: fp_for_cpu.global_hash.clone(),
+                built_at: built_at.clone(),
+            };
+
+            let schema_version = schema_data
+                .as_ref()
+                .and_then(|s| s.get("schema_version"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
+                .unwrap_or("1.1.1")
                 .to_string();
 
-            let folded_mode =
-                build_mode_data(&folded_state, &folded_projs, fold_sum, fold_find, self.precompress);
-            let canonical_mode = build_mode_data(
-                &canonical_state,
-                &canonical_projs,
-                can_sum,
-                can_find,
-                self.precompress,
-            );
-            let processed_deltas = folded_state.processed_deltas.clone();
-
-            new_slugs.insert(
-                slug.clone(),
-                Arc::new(CompiledSlug {
-                    slug: slug.clone(),
-                    canonical_state,
-                    folded_state,
-                    parsed_deltas,
-                    processed_deltas,
-                    folded: folded_mode,
-                    canonical: canonical_mode,
-                    folded_force_projection,
-                    canonical_counts,
-                    meta_summary,
-                }),
-            );
-        }
-
-        // Repo-wide audit
-        let repo_audit = audit_repository(&inv, schema_data.as_ref());
-
-        // Archive index
-        let mut archive_entries: Vec<Value> = inv
-            .archive_files
-            .iter()
-            .map(classify_archive_file)
-            .collect();
-        if self.storage.backend_name() == "local" {
-            compute_local_archive_diffs(self.storage.as_ref(), &inv, &mut archive_entries).await;
-        }
-        archive_entries.sort_by(|a, b| {
-            let sa = a["stem"].as_str().unwrap_or("");
-            let sb = b["stem"].as_str().unwrap_or("");
-            let ta = a["archived_at"].as_str().unwrap_or("");
-            let tb = b["archived_at"].as_str().unwrap_or("");
-            sa.cmp(sb).then_with(|| tb.cmp(ta))
-        });
-
-        // Assemble meta_graph & overview_supergraph
-        let mut folded_projs_map = BTreeMap::new();
-        let mut canonical_counts_map = HashMap::new();
-        let mut audit_summaries_map = HashMap::new();
-        let mut meta_summaries_map = HashMap::new();
-        for (slug, sdata) in &new_slugs {
-            folded_projs_map.insert(slug.clone(), sdata.folded_force_projection.clone());
-            canonical_counts_map.insert(slug.clone(), sdata.canonical_counts.clone());
-            audit_summaries_map.insert(slug.clone(), sdata.folded.audit_summary.clone());
-            meta_summaries_map.insert(slug.clone(), sdata.meta_summary.clone());
-        }
-
-        let meta_graph_val = build_meta_graph(
-            &folded_projs_map,
-            &canonical_counts_map,
-            &audit_summaries_map,
-            index_data.as_ref(),
-            inv.archive_files.len(),
-            &meta_summaries_map,
-        );
-        let overview_val = build_overview_supergraph(&folded_projs_map);
-        let schema_compiled_val = compile_schema_artifact(schema_data.as_ref());
-        let search_index = SearchIndex::build(new_slugs.values().map(|s| &s.folded_state));
-
-        let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
-        let built_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let mut deleted_sorted: Vec<String> = cdiff.deleted_slugs.iter().cloned().collect();
-        deleted_sorted.sort();
-
-        let report = BuildReport {
-            cache_hit: false,
-            full_rebuild: cdiff.full_rebuild,
-            dirty_slugs: dirty_sorted,
-            deleted_slugs: deleted_sorted,
-            total_slugs: fp.slug_hashes.len(),
-            elapsed_ms,
-            global_hash: fp.global_hash.clone(),
-            built_at: built_at.clone(),
-        };
-
-        let schema_version = schema_data
-            .as_ref()
-            .and_then(|s| s.get("schema_version"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("1.1.1")
-            .to_string();
-
-        let store = CompiledStore {
-            fingerprint: fp,
-            schema_version,
-            built_at,
-            last_build_ms: elapsed_ms,
-            last_report: report.clone(),
-            raw_schema: schema_data,
-            schema_compiled: PrecompressedBytes::from_json(&schema_compiled_val, self.precompress),
-            meta_graph: PrecompressedBytes::from_json(&meta_graph_val, self.precompress),
-            overview_supergraph: PrecompressedBytes::from_json(&overview_val, self.precompress),
-            slugs: new_slugs,
-            repo_audit,
-            archive_index: archive_entries,
-            search_index,
-        };
+            let store = CompiledStore {
+                fingerprint: fp_for_cpu,
+                schema_version,
+                built_at,
+                last_build_ms: elapsed_ms,
+                last_report: report.clone(),
+                raw_schema: schema_data,
+                schema_compiled: PrecompressedBytes::from_json(&schema_compiled_val, precompress),
+                meta_graph: PrecompressedBytes::from_json(&meta_graph_val, precompress),
+                overview_supergraph: PrecompressedBytes::from_json(&overview_val, precompress),
+                slugs: new_slugs,
+                repo_audit,
+                archive_index: archive_entries,
+                search_index,
+            };
+            (store, report)
+        })
+        .await
+        .map_err(|e| StorageError(format!("Compiler worker failed: {e}")))?;
 
         self.current.store(Some(Arc::new(store)));
         Ok(report)
     }
 }
 
-fn stored_from_mat(m: &MaterializedRecord, label: String, node_type: Option<String>, edge_rel: Option<String>, edge_src: Option<String>, edge_dst: Option<String>) -> StoredRecord {
+fn map_contains_lower(map: &Map<String, Value>, q_lower: &str) -> bool {
+    for (k, v) in map {
+        if k.to_lowercase().contains(q_lower) || value_contains_lower(v, q_lower) {
+            return true;
+        }
+    }
+    false
+}
+
+fn value_contains_lower(val: &Value, q_lower: &str) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => (if *b { "true" } else { "false" }).contains(q_lower),
+        Value::Number(n) => n.to_string().contains(q_lower),
+        Value::String(s) => s.to_lowercase().contains(q_lower),
+        Value::Array(arr) => arr.iter().any(|item| value_contains_lower(item, q_lower)),
+        Value::Object(map) => map_contains_lower(map, q_lower),
+    }
+}
+
+fn extract_slug_meta_summary(state: &GraphState, xrefs: &[Value]) -> SlugMetaSummary {
+    let open_conflicts = state
+        .conflicts
+        .values()
+        .filter(|c| c.data.get("status").and_then(|v| v.as_str()) == Some("open"))
+        .count();
+    let m = &state.meta.data;
+    let updated_at = m
+        .get("updated_at")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| m.get("created_at").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    SlugMetaSummary {
+        graph_id: state.slug.clone(),
+        title: m
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&state.slug)
+            .to_string(),
+        domain: m
+            .get("domain")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        tags: m
+            .get("tags")
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+        updated_at,
+        summary: m
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        node_count: state.nodes.len(),
+        edge_count: state.edges.len(),
+        conflict_count: state.conflicts.len(),
+        open_conflict_count: open_conflicts,
+        delta_count: state.processed_deltas.len(),
+        xrefs: xrefs.to_vec(),
+    }
+}
+
+/// Reconstruct a temporary GraphState view from retained ModeData records for SearchIndex::build.
+fn graph_state_from_mode_data(slug: &str, mdata: &ModeData) -> GraphState {
+    let mut nodes = BTreeMap::new();
+    let mut edges = BTreeMap::new();
+    let mut conflicts = BTreeMap::new();
+    let mut meta = MaterializedRecord {
+        record_type: "_meta".to_string(),
+        record_id: "_meta".to_string(),
+        data: Map::new(),
+        origin_file: String::new(),
+        origin_line: 0,
+        delta_state: "base".to_string(),
+        lineage: Vec::new(),
+    };
+    for (rid, rec) in &mdata.records {
+        let mat = MaterializedRecord {
+            record_type: rec.record_type.clone(),
+            record_id: rec.record_id.clone(),
+            data: (*rec.record).clone(),
+            origin_file: rec.origin_file.clone(),
+            origin_line: rec.origin_line,
+            delta_state: rec.delta_state.clone(),
+            lineage: rec.lineage.clone(),
+        };
+        match rec.record_type.as_str() {
+            "node" => {
+                nodes.insert(rid.clone(), mat);
+            }
+            "edge" => {
+                edges.insert(rid.clone(), mat);
+            }
+            "conflict" => {
+                conflicts.insert(rid.clone(), mat);
+            }
+            "_meta" => {
+                meta = mat;
+            }
+            _ => {}
+        }
+    }
+    GraphState {
+        slug: slug.to_string(),
+        mode: "folded".to_string(),
+        meta,
+        nodes,
+        edges,
+        conflicts,
+        processed_deltas: Vec::new(),
+    }
+}
+
+fn stored_from_mat(
+    m: &MaterializedRecord,
+    shared_record: Option<Arc<Map<String, Value>>>,
+    label: String,
+    node_type: Option<String>,
+    edge_rel: Option<String>,
+    edge_src: Option<String>,
+    edge_dst: Option<String>,
+) -> StoredRecord {
     let d = &m.data;
+    let record_arc = match shared_record {
+        Some(existing) if m.delta_state == "base" => existing,
+        _ => Arc::new(m.data.clone()),
+    };
     StoredRecord {
         record_id: m.record_id.clone(),
         record_type: m.record_type.clone(),
@@ -741,14 +1139,18 @@ fn stored_from_mat(m: &MaterializedRecord, label: String, node_type: Option<Stri
         delta_state: m.delta_state.clone(),
         origin_file: m.origin_file.clone(),
         origin_line: m.origin_line,
-        record: Value::Object(m.data.clone()),
+        record: record_arc,
         lineage: m.lineage.clone(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_mode_data(
     state: &GraphState,
-    projs: &HashMap<&'static str, Value>,
+    shared_records: Option<&HashMap<String, StoredRecord>>,
+    force_proj: &Value,
+    force_coords: HashMap<String, [f64; 2]>,
+    node_ids: Vec<String>,
     audit_summary: Value,
     audit_findings: Vec<Value>,
     precompress: bool,
@@ -757,6 +1159,12 @@ fn build_mode_data(
         1 + state.nodes.len() + state.edges.len() + state.conflicts.len(),
     );
 
+    let shared_arc = |id: &str| -> Option<Arc<Map<String, Value>>> {
+        shared_records
+            .and_then(|sr| sr.get(id))
+            .map(|r| Arc::clone(&r.record))
+    };
+
     let meta_title = state
         .meta
         .data
@@ -764,7 +1172,15 @@ fn build_mode_data(
         .and_then(|v| v.as_str())
         .unwrap_or(&state.slug)
         .to_string();
-    let mut meta_stored = stored_from_mat(&state.meta, meta_title, None, None, None, None);
+    let mut meta_stored = stored_from_mat(
+        &state.meta,
+        shared_arc("_meta"),
+        meta_title,
+        None,
+        None,
+        None,
+        None,
+    );
     meta_stored.status = Some("active".to_string());
     records.insert("_meta".to_string(), meta_stored);
 
@@ -778,7 +1194,7 @@ fn build_mode_data(
         let ntype = nrec.data.get("type").and_then(|v| v.as_str()).map(|s| s.to_string());
         records.insert(
             nid.clone(),
-            stored_from_mat(nrec, label, ntype, None, None, None),
+            stored_from_mat(nrec, shared_arc(nid), label, ntype, None, None, None),
         );
     }
 
@@ -825,7 +1241,15 @@ fn build_mode_data(
 
         records.insert(
             eid.clone(),
-            stored_from_mat(erec, label, None, Some(rel), Some(src), Some(dst)),
+            stored_from_mat(
+                erec,
+                shared_arc(eid),
+                label,
+                None,
+                Some(rel),
+                Some(src),
+                Some(dst),
+            ),
         );
     }
 
@@ -842,22 +1266,18 @@ fn build_mode_data(
         let kind = crec.data.get("kind").and_then(|v| v.as_str()).map(|s| s.to_string());
         records.insert(
             cid.clone(),
-            stored_from_mat(crec, cid.clone(), kind, None, None, None),
+            stored_from_mat(crec, shared_arc(cid), cid.clone(), kind, None, None, None),
         );
-    }
-
-    let mut skeletons = HashMap::with_capacity(LAYOUT_NAMES.len());
-    for &layout in LAYOUT_NAMES {
-        if let Some(val) = projs.get(layout) {
-            skeletons.insert(layout, PrecompressedBytes::from_json(val, precompress));
-        }
     }
 
     ModeData {
         records,
         incident_edges,
-        skeletons,
+        force_skeleton: PrecompressedBytes::from_json(force_proj, precompress),
+        force_coords,
+        node_ids,
         skeleton_edges,
+        lazy_layouts: RwLock::new(HashMap::new()),
         audit_summary,
         audit_findings,
     }

@@ -5,8 +5,6 @@ from __future__ import annotations
 import math
 from collections import defaultdict, deque
 
-import numpy as np
-
 try:
     import igraph as _ig
 
@@ -55,6 +53,8 @@ def _force_layout_scipy(
     if n == 1:
         return {node_ids[0]: (0.0, 0.0)}
 
+    import numpy as np
+
     idx_map = {nid: i for i, nid in enumerate(node_ids)}
     # Deterministic initial circle placement seeded by node order
     angles = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
@@ -66,6 +66,8 @@ def _force_layout_scipy(
         for u, v in edges
         if u in idx_map and v in idx_map and u != v
     ]
+    u_idx = np.array([p[0] for p in edge_pairs], dtype=np.int32) if edge_pairs else None
+    v_idx = np.array([p[1] for p in edge_pairs], dtype=np.int32) if edge_pairs else None
 
     area = max(400.0 * 400.0, n * 18_000.0)
     k = math.sqrt(area / max(n, 1))
@@ -95,9 +97,7 @@ def _force_layout_scipy(
                 disp[start:end] = np.sum((delta / dist[:, :, None]) * rep_mag[:, :, None], axis=1)
 
         # Edge attraction
-        if edge_pairs:
-            u_idx = np.array([p[0] for p in edge_pairs], dtype=np.int32)
-            v_idx = np.array([p[1] for p in edge_pairs], dtype=np.int32)
+        if u_idx is not None and v_idx is not None:
             ed = pos[u_idx] - pos[v_idx]
             ed_dist = np.maximum(np.linalg.norm(ed, axis=1), 1e-2)
             att = (ed_dist * ed_dist) / k
@@ -129,14 +129,12 @@ def _force_layout_igraph(
     ]
     if valid_edges:
         g.add_edges(valid_edges)
-    # Seeded deterministic Fruchterman-Reingold
+    # Seeded deterministic Fruchterman-Reingold (pure math, no numpy import needed)
     n = len(node_ids)
-    angles = np.linspace(0.0, 2.0 * math.pi, max(n, 1), endpoint=False)
-    seed = [(float(math.cos(a)), float(math.sin(a))) for a in angles[:n]]
+    angles = [2.0 * math.pi * i / max(n, 1) for i in range(n)]
+    seed = [(math.cos(a), math.sin(a)) for a in angles]
     layout = g.layout_fruchterman_reingold(seed=seed, niter=250)
     return {node_ids[i]: (float(layout[i][0]), float(layout[i][1])) for i in range(n)}
-
-
 
 
 def _hierarchical_layout_igraph(
@@ -184,7 +182,7 @@ def _hierarchical_layout(
 
     while remaining:
         if not queue:
-            best = min(sorted(remaining), key=lambda x: (indeg[x], x))
+            best = min(remaining, key=lambda x: (indeg[x], x))
             queue.append(best)
         while queue:
             u = queue.popleft()
@@ -239,38 +237,107 @@ def _concentric_layout(
     return coords
 
 
+def _anchored_force_layout(
+    node_ids: list[str],
+    edges: list[tuple[str, str]],
+    anchor_coords: dict[str, tuple[float, float]],
+) -> dict[str, dict[str, float]]:
+    """Keep surviving nodes pinned at anchor_coords and place only new nodes near neighbors."""
+    out: dict[str, dict[str, float]] = {}
+    adj: dict[str, list[str]] = defaultdict(list)
+    for u, v in edges:
+        if u != v:
+            adj[u].append(v)
+            adj[v].append(u)
+
+    unanchored: list[str] = []
+    for nid in node_ids:
+        if nid in anchor_coords:
+            ax, ay = anchor_coords[nid]
+            if not (math.isfinite(ax) and math.isfinite(ay)):
+                ax, ay = 0.0, 0.0
+            out[nid] = {"x": round(float(ax), 2), "y": round(float(ay), 2)}
+        else:
+            unanchored.append(nid)
+
+    if not unanchored:
+        return out
+
+    # Fallback ring around centroid of anchored nodes for completely disconnected new nodes
+    if out:
+        cx = sum(p["x"] for p in out.values()) / len(out)
+        cy = sum(p["y"] for p in out.values()) / len(out)
+    else:
+        cx, cy = 0.0, 0.0
+
+    for idx, nid in enumerate(unanchored):
+        nbr_pts = [
+            (out[nb]["x"], out[nb]["y"])
+            for nb in adj.get(nid, [])
+            if nb in out
+        ]
+        angle = 2.0 * math.pi * idx / max(len(unanchored), 1)
+        if nbr_pts:
+            mx = sum(p[0] for p in nbr_pts) / len(nbr_pts)
+            my = sum(p[1] for p in nbr_pts) / len(nbr_pts)
+            offset = 75.0
+            nx = mx + math.cos(angle) * offset
+            ny = my + math.sin(angle) * offset
+        else:
+            offset = 180.0
+            nx = cx + math.cos(angle) * offset
+            ny = cy + math.sin(angle) * offset
+        if not (math.isfinite(nx) and math.isfinite(ny)):
+            nx, ny = 0.0, 0.0
+        out[nid] = {"x": round(nx, 2), "y": round(ny, 2)}
+
+    return out
+
+
 def compute_graph_layouts(
     node_ids: list[str],
     edges: list[tuple[str, str]],
     *,
     engine: str = "auto",
+    layouts: tuple[str, ...] | None = None,
+    anchor_coords: dict[str, tuple[float, float]] | None = None,
 ) -> dict[str, dict[str, dict[str, float]]]:
-    """Pre-compute force, hierarchical, and concentric (x, y) presets for a graph."""
+    """Pre-compute requested layout presets (default: force, hierarchical, concentric)."""
+    requested = layouts if layouts is not None else ("force", "hierarchical", "concentric")
     sorted_ids = sorted(node_ids)
-    degrees: dict[str, int] = {nid: 0 for nid in sorted_ids}
-    for u, v in edges:
-        if u in degrees:
-            degrees[u] += 1
-        if v in degrees:
-            degrees[v] += 1
-
     use_igraph = HAS_IGRAPH and engine in {"auto", "igraph"}
-    if use_igraph:
-        raw_force = _force_layout_igraph(sorted_ids, edges)
-    else:
-        raw_force = _force_layout_scipy(sorted_ids, edges)
+    result: dict[str, dict[str, dict[str, float]]] = {}
 
-    if use_igraph:
-        raw_hier = _hierarchical_layout_igraph(sorted_ids, edges)
-    else:
-        raw_hier = _hierarchical_layout(sorted_ids, edges)
-    raw_conc = _concentric_layout(sorted_ids, degrees)
+    if "force" in requested:
+        if anchor_coords:
+            result["force"] = _anchored_force_layout(sorted_ids, edges, anchor_coords)
+        else:
+            raw_force = (
+                _force_layout_igraph(sorted_ids, edges)
+                if use_igraph
+                else _force_layout_scipy(sorted_ids, edges)
+            )
+            result["force"] = _normalize_coords(raw_force)
 
-    return {
-        "force": _normalize_coords(raw_force),
-        "hierarchical": _normalize_coords(raw_hier),
-        "concentric": _normalize_coords(raw_conc),
-    }
+    if "hierarchical" in requested:
+        raw_hier = (
+            _hierarchical_layout_igraph(sorted_ids, edges)
+            if use_igraph
+            else _hierarchical_layout(sorted_ids, edges)
+        )
+        result["hierarchical"] = _normalize_coords(raw_hier)
+
+    if "concentric" in requested:
+        degrees: dict[str, int] = {nid: 0 for nid in sorted_ids}
+        for u, v in edges:
+            if u in degrees:
+                degrees[u] += 1
+            if v in degrees:
+                degrees[v] += 1
+        raw_conc = _concentric_layout(sorted_ids, degrees)
+        result["concentric"] = _normalize_coords(raw_conc)
+
+    return result
 
 
 def compute_meta_graph_layout(

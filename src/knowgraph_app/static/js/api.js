@@ -30,15 +30,17 @@ export function setCsrfToken(token) {
   csrfToken = token || null;
 }
 
-export async function apiGet(path, { useCache = true } = {}) {
+export async function apiGet(path, { useCache = true, signal } = {}) {
   if (useCache) {
     const cached = lruGet(path);
     if (cached !== null) return cached;
   }
-  const resp = await fetch(path, {
+  const fetchOpts = {
     credentials: "same-origin",
     headers: { Accept: "application/json" },
-  });
+  };
+  if (signal) fetchOpts.signal = signal;
+  const resp = await fetch(path, fetchOpts);
   if (!resp.ok) {
     const txt = await resp.text();
     const err = new Error(`HTTP ${resp.status}: ${txt}`);
@@ -99,10 +101,14 @@ export const api = {
   record: (slug, recordId, mode = "folded") =>
     apiGet(`/api/v1/graphs/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}?mode=${mode}`),
   records: (slug, params = {}) => {
-    const qs = new URLSearchParams(
-      Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== "")
-    ).toString();
-    return apiGet(`/api/v1/graphs/${encodeURIComponent(slug)}/records?${qs}`, { useCache: false });
+    const entries = Object.entries(params).filter(
+      ([, v]) => v !== null && v !== undefined && v !== ""
+    );
+    const qs = new URLSearchParams(entries);
+    if (params.include_record !== undefined && params.include_record !== null) {
+      qs.set("include_record", String(Boolean(params.include_record)));
+    }
+    return apiGet(`/api/v1/graphs/${encodeURIComponent(slug)}/records?${qs.toString()}`, { useCache: false });
   },
   replay: (slug, upToDelta) =>
     apiGet(`/api/v1/graphs/${encodeURIComponent(slug)}/replay?up_to_delta=${upToDelta}`, { useCache: false }),
@@ -118,11 +124,11 @@ export const api = {
     if (slug) qs.set("slug", slug);
     return apiGet(`/api/v1/audit?${qs.toString()}`);
   },
-  search: (params = {}) => {
+  search: (params = {}, { signal } = {}) => {
     const qs = new URLSearchParams(
       Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== "")
     ).toString();
-    return apiGet(`/api/v1/search?${qs}`, { useCache: false });
+    return apiGet(`/api/v1/search?${qs}`, { useCache: false, signal });
   },
   archiveList: () => apiGet("/api/v1/archive"),
   archiveFile: (filename, diffWithLive = true) =>

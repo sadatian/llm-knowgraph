@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -9,8 +10,7 @@ import re
 import threading
 import urllib.error
 import urllib.parse
-import urllib.request
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from datetime import datetime
 from io import BytesIO
@@ -26,8 +26,11 @@ READONLY_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 FOLDER_MIME = "application/vnd.google-apps.folder"
 KNOWN_SUBDIRS = ("graphs", "deltas", "archive")
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
+DRIVE_API_HOST = "www.googleapis.com"
 DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _HTTP_TIMEOUT_S = 20
+_DEFAULT_CONN_POOL_SIZE = 16
+_DEFAULT_READ_CACHE_MAX_BYTES = 16 * 1024 * 1024  # 16 MiB
 
 
 def validate_drive_id(file_id: str, *, allow_root: bool = False) -> str:
@@ -55,34 +58,111 @@ def _rfc3339_to_ns(ts: str | None) -> int:
         return 0
 
 
+class _HTTPSConnectionPool:
+    """Thread-safe keep-alive HTTPSConnection pool for Google Drive API v3."""
+
+    def __init__(
+        self,
+        host: str = DRIVE_API_HOST,
+        *,
+        max_size: int = _DEFAULT_CONN_POOL_SIZE,
+        timeout: int = _HTTP_TIMEOUT_S,
+    ) -> None:
+        self._host = host
+        self._max_size = max(1, max_size)
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._idle: list[http.client.HTTPSConnection] = []
+
+    def acquire(self) -> tuple[http.client.HTTPSConnection, bool]:
+        with self._lock:
+            if self._idle:
+                return self._idle.pop(), True
+        return http.client.HTTPSConnection(self._host, 443, timeout=self._timeout), False
+
+    def release(self, conn: http.client.HTTPSConnection) -> None:
+        with self._lock:
+            if len(self._idle) < self._max_size:
+                self._idle.append(conn)
+                return
+        conn.close()
+
+    def close_all(self) -> None:
+        with self._lock:
+            conns = self._idle
+            self._idle = []
+        for conn in conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+_SHARED_DRIVE_POOL = _HTTPSConnectionPool()
+
+
 def _drive_http_get(
     url: str,
     access_token: str,
     *,
     timeout: int = _HTTP_TIMEOUT_S,
+    pool: _HTTPSConnectionPool | None = None,
 ) -> bytes:
     """Perform a strictly read-only authenticated GET request against Google Drive API v3."""
     if not url.startswith("https://www.googleapis.com/drive/v3/"):
         raise StorageError("Blocked non-Drive API URL")
-    req = urllib.request.Request(
-        url,
-        method="GET",
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Accept": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            raise StorageError("Google Drive authorization failed or access denied") from exc
-        if exc.code == 404:
-            raise StorageError("Google Drive resource not found") from exc
-        raise StorageError(f"Google Drive API error (HTTP {exc.code})") from exc
-    except urllib.error.URLError as exc:
-        raise StorageError("Google Drive network request failed") from exc
+    parsed = urllib.parse.urlsplit(url)
+    target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+        "Connection": "keep-alive",
+    }
+    active_pool = pool or _SHARED_DRIVE_POOL
+    max_attempts = 2
+    for attempt in range(max_attempts):
+        conn, reused = active_pool.acquire()
+        if conn.timeout != timeout:
+            conn.timeout = timeout
+        try:
+            conn.request("GET", target, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            status = resp.status
+            conn_hdr = (resp.getheader("Connection") or "").lower()
+            if conn_hdr == "close":
+                conn.close()
+            else:
+                active_pool.release(conn)
+        except (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            ConnectionResetError,
+            BrokenPipeError,
+        ) as exc:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if reused and attempt == 0:
+                continue
+            raise StorageError("Google Drive network request failed") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            raise StorageError("Google Drive network request failed") from exc
+
+        if 200 <= status < 300:
+            return body
+        if status in (401, 403):
+            raise StorageError("Google Drive authorization failed or access denied")
+        if status == 404:
+            raise StorageError("Google Drive resource not found")
+        raise StorageError(f"Google Drive API error (HTTP {status})")
+
+    raise StorageError("Google Drive network request failed")
 
 
 class _RestDriveFilesResource:
@@ -92,9 +172,15 @@ class _RestDriveFilesResource:
         self,
         token_provider: Callable[[], str],
         http_get: Callable[[str, str], bytes] | None = None,
+        pool: _HTTPSConnectionPool | None = None,
     ) -> None:
         self._token_provider = token_provider
-        self._http_get = http_get or _drive_http_get
+        self._pool = pool
+        if http_get is not None:
+            self._http_get = http_get
+        else:
+            use_pool = pool or _SHARED_DRIVE_POOL
+            self._http_get = lambda url, token: _drive_http_get(url, token, pool=use_pool)
 
     def list(
         self,
@@ -183,8 +269,10 @@ class _RestDriveService:
         self,
         token_provider: Callable[[], str],
         http_get: Callable[[str, str], bytes] | None = None,
+        pool: _HTTPSConnectionPool | None = None,
     ) -> None:
-        self._files = _RestDriveFilesResource(token_provider, http_get=http_get)
+        self._pool = pool
+        self._files = _RestDriveFilesResource(token_provider, http_get=http_get, pool=pool)
 
     def files(self) -> _RestDriveFilesResource:
         return self._files
@@ -333,6 +421,7 @@ class GDriveBackend:
         service: Any | None = None,
         access_token_provider: Callable[[], str] | None = None,
         http_get: Callable[[str, str], bytes] | None = None,
+        read_cache_max_bytes: int = _DEFAULT_READ_CACHE_MAX_BYTES,
     ) -> None:
         self.folder_id = validate_drive_id(folder_id) if folder_id else None
         self.folder_name = folder_name
@@ -349,6 +438,11 @@ class GDriveBackend:
         self._local = threading.local()
         self._relpath_to_file_id: dict[str, str] = {}
         self._relpath_to_mime: dict[str, str] = {}
+        self._relpath_to_mtime_ns: dict[str, int] = {}
+        self._read_cache_max_bytes = max(0, int(read_cache_max_bytes))
+        self._read_cache: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+        self._read_cache_bytes = 0
+        self._read_cache_lock = threading.Lock()
 
     def _resolve_credentials(self) -> Any:
         try:
@@ -569,17 +663,20 @@ class GDriveBackend:
 
         new_file_ids: dict[str, str] = {}
         new_mimes: dict[str, str] = {}
+        new_mtimes: dict[str, int] = {}
         stats: list[FileStat] = []
         for rel, item in sorted(best_by_relpath.items()):
             fid = validate_drive_id(str(item["id"]))
             mime = item.get("mimeType", "application/octet-stream")
+            mtime_ns = _rfc3339_to_ns(item.get("modifiedTime"))
             new_file_ids[rel] = fid
             new_mimes[rel] = mime
+            new_mtimes[rel] = mtime_ns
             stats.append(
                 FileStat(
                     relpath=rel,
                     size_bytes=int(item.get("size") or 0),
-                    mtime_ns=_rfc3339_to_ns(item.get("modifiedTime")),
+                    mtime_ns=mtime_ns,
                     checksum=item.get("md5Checksum"),
                     mime_type=mime,
                     file_id=fid,
@@ -588,7 +685,32 @@ class GDriveBackend:
             )
         self._relpath_to_file_id = new_file_ids
         self._relpath_to_mime = new_mimes
+        self._relpath_to_mtime_ns = new_mtimes
         return stats
+
+    def _cache_get(self, key: tuple[str, int]) -> bytes | None:
+        if self._read_cache_max_bytes <= 0:
+            return None
+        with self._read_cache_lock:
+            cached = self._read_cache.get(key)
+            if cached is not None:
+                self._read_cache.move_to_end(key)
+            return cached
+
+    def _cache_put(self, key: tuple[str, int], data: bytes) -> None:
+        size = len(data)
+        if self._read_cache_max_bytes <= 0 or size > self._read_cache_max_bytes:
+            return
+        with self._read_cache_lock:
+            prev = self._read_cache.pop(key, None)
+            if prev is not None:
+                self._read_cache_bytes -= len(prev)
+            self._read_cache[key] = data
+            self._read_cache_bytes += size
+            self._read_cache.move_to_end(key)
+            while self._read_cache_bytes > self._read_cache_max_bytes and self._read_cache:
+                _, evicted = self._read_cache.popitem(last=False)
+                self._read_cache_bytes -= len(evicted)
 
     def read_bytes(self, relpath: str) -> bytes:
         norm = relpath.replace("\\", "/").lstrip("/")
@@ -600,12 +722,21 @@ class GDriveBackend:
         if not file_id:
             raise StorageError(f"Drive file not found: {norm}")
 
+        mtime_ns = self._relpath_to_mtime_ns.get(norm, 0)
+        cache_key = (file_id, mtime_ns)
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached
+
         service = self._get_service()
         mime = self._relpath_to_mime.get(norm, "")
         if getattr(service, "is_rest_shim", False):
             if mime.startswith("application/vnd.google-apps."):
-                return bytes(service.files().export_media(fileId=file_id, mimeType="text/plain").execute())
-            return bytes(service.files().get_media(fileId=file_id).execute())
+                data = bytes(service.files().export_media(fileId=file_id, mimeType="text/plain").execute())
+            else:
+                data = bytes(service.files().get_media(fileId=file_id).execute())
+            self._cache_put(cache_key, data)
+            return data
 
         try:
             from googleapiclient.http import MediaIoBaseDownload
@@ -619,7 +750,9 @@ class GDriveBackend:
             done = False
             while not done:
                 _, done = downloader.next_chunk()
-            return buf.getvalue()
+            data = buf.getvalue()
+            self._cache_put(cache_key, data)
+            return data
         except Exception as exc:
             raise StorageError(f"Failed downloading Drive file {norm}: {exc}") from exc
 
