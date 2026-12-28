@@ -57,6 +57,8 @@ pub struct ProcessedDelta {
     pub filename: String,
     pub relpath: String,
     pub meta: Map<String, Value>,
+    pub meta_missing: bool,
+    pub meta_line: usize,
     pub ops: Vec<DeltaOpLog>,
 }
 
@@ -80,6 +82,8 @@ pub struct GraphState {
     pub edges: BTreeMap<String, MaterializedRecord>,
     pub conflicts: BTreeMap<String, MaterializedRecord>,
     pub processed_deltas: Vec<ProcessedDelta>,
+    pub duplicate_base_ids: Vec<(String, String, usize, String)>, // (record_type, id, line_no, origin_file)
+    pub other_records: Vec<(String, usize, String)>, // (record_type, line_no, origin_file)
 }
 
 pub fn symmetric_rels_from_schema(schema: Option<&Map<String, Value>>) -> HashSet<String> {
@@ -101,15 +105,26 @@ pub fn symmetric_rels_from_schema(schema: Option<&Map<String, Value>>) -> HashSe
         .collect()
 }
 
-fn canonicalize_symmetric_edge(edge: &mut Map<String, Value>, symmetric_rels: &HashSet<String>) -> bool {
-    let rel = edge.get("rel").and_then(|v| v.as_str()).unwrap_or("");
+pub fn canonicalize_symmetric_edge(
+    edge: &mut Map<String, Value>,
+    symmetric_rels: &HashSet<String>,
+) -> bool {
+    let rel = edge.get("rel").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let src = edge.get("src").and_then(|v| v.as_str()).map(|s| s.to_string());
     let dst = edge.get("dst").and_then(|v| v.as_str()).map(|s| s.to_string());
-    if symmetric_rels.contains(rel) {
-        if let (Some(s), Some(d)) = (src, dst) {
-            if s > d {
-                edge.insert("src".to_string(), Value::String(d));
-                edge.insert("dst".to_string(), Value::String(s));
+    if symmetric_rels.contains(&rel) {
+        if let (Some(old_src), Some(old_dst)) = (src, dst) {
+            if old_src > old_dst {
+                edge.insert("src".to_string(), Value::String(old_dst.clone()));
+                edge.insert("dst".to_string(), Value::String(old_src.clone()));
+                // P1-2 / S3: Rewrite reversed <src>__<rel>__<dst> inside edge.id when it matches.
+                if let Some(Value::String(cur_id)) = edge.get("id").cloned() {
+                    let old_mid = format!("edge:{old_src}__{rel}__{old_dst}__");
+                    let new_mid = format!("edge:{old_dst}__{rel}__{old_src}__");
+                    if let Some(rest) = cur_id.strip_prefix(&old_mid) {
+                        edge.insert("id".to_string(), Value::String(format!("{new_mid}{rest}")));
+                    }
+                }
                 return true;
             }
         }
@@ -202,6 +217,8 @@ fn deep_merge_properties(
             if target.remove(key).is_some() {
                 diffs.push(format!("del {path}"));
             }
+            // P1-4: Clearing prior tracking prevents false delta_collision after explicit null delete.
+            prior_writes.remove(&path);
             continue;
         }
 
@@ -237,7 +254,9 @@ fn deep_merge_properties(
             }
         }
 
-        if let Some((prev_val, prev_df, _)) = prior_writes.get(&path) {
+        // P1-3 / S2: Keep latest by (delta.ts, delta_filename) on cross-delta leaf collision.
+        let mut keep_incoming = true;
+        if let Some((prev_val, prev_df, prev_ts)) = prior_writes.get(&path) {
             if prev_df != delta_filename && prev_val != val {
                 collisions.push((
                     path.clone(),
@@ -246,14 +265,19 @@ fn deep_merge_properties(
                     val.clone(),
                     delta_filename.to_string(),
                 ));
+                if !prev_ts.is_empty() && ts < prev_ts.as_str() {
+                    keep_incoming = false;
+                }
             }
         }
 
-        let old_val = target.get(key).cloned();
-        target.insert(key.clone(), val.clone());
-        prior_writes.insert(path.clone(), (val.clone(), delta_filename.to_string(), ts.to_string()));
-        if old_val.as_ref() != Some(val) {
-            diffs.push(format!("set {path}"));
+        if keep_incoming {
+            let old_val = target.get(key).cloned();
+            target.insert(key.clone(), val.clone());
+            prior_writes.insert(path.clone(), (val.clone(), delta_filename.to_string(), ts.to_string()));
+            if old_val.as_ref() != Some(val) {
+                diffs.push(format!("set {path}"));
+            }
         }
     }
 }
@@ -298,6 +322,8 @@ pub fn build_canonical_state(parsed_graph: Option<&ParsedGraphFile>, slug: &str)
         edges: BTreeMap::new(),
         conflicts: BTreeMap::new(),
         processed_deltas: Vec::new(),
+        duplicate_base_ids: Vec::new(),
+        other_records: Vec::new(),
     };
 
     let Some(pg) = parsed_graph else {
@@ -312,6 +338,11 @@ pub fn build_canonical_state(parsed_graph: Option<&ParsedGraphFile>, slug: &str)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("__missing_id_line_{}", n.line_no));
+        if state.nodes.contains_key(&nid) {
+            state
+                .duplicate_base_ids
+                .push(("node".to_string(), nid.clone(), n.line_no, pg.relpath.clone()));
+        }
         state.nodes.insert(
             nid.clone(),
             MaterializedRecord {
@@ -334,6 +365,11 @@ pub fn build_canonical_state(parsed_graph: Option<&ParsedGraphFile>, slug: &str)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("__missing_id_line_{}", e.line_no));
+        if state.edges.contains_key(&eid) {
+            state
+                .duplicate_base_ids
+                .push(("edge".to_string(), eid.clone(), e.line_no, pg.relpath.clone()));
+        }
         state.edges.insert(
             eid.clone(),
             MaterializedRecord {
@@ -356,6 +392,11 @@ pub fn build_canonical_state(parsed_graph: Option<&ParsedGraphFile>, slug: &str)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("__missing_id_line_{}", c.line_no));
+        if state.conflicts.contains_key(&cid) {
+            state
+                .duplicate_base_ids
+                .push(("conflict".to_string(), cid.clone(), c.line_no, pg.relpath.clone()));
+        }
         state.conflicts.insert(
             cid.clone(),
             MaterializedRecord {
@@ -368,6 +409,16 @@ pub fn build_canonical_state(parsed_graph: Option<&ParsedGraphFile>, slug: &str)
                 lineage: Vec::new(),
             },
         );
+    }
+
+    for other in &pg.other_records {
+        let rt = other
+            .data
+            .get("record_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        state.other_records.push((rt, other.line_no, pg.relpath.clone()));
     }
 
     state
@@ -421,9 +472,13 @@ pub fn fold_graph_with_deltas(
         edges: canonical.edges.clone(),
         conflicts: canonical.conflicts.clone(),
         processed_deltas: Vec::new(),
+        duplicate_base_ids: canonical.duplicate_base_ids.clone(),
+        other_records: canonical.other_records.clone(),
     };
 
     let mut node_delta_writes: HashMap<String, HashMap<String, (Value, String, String)>> =
+        HashMap::new();
+    let mut edge_delta_writes: HashMap<String, HashMap<String, (Value, String, String)>> =
         HashMap::new();
     let mut latest_ts = folded
         .meta
@@ -435,18 +490,18 @@ pub fn fold_graph_with_deltas(
 
     for (idx, dfile) in sorted_deltas.iter().enumerate() {
         let seq = idx + 1;
-        let dmeta: Map<String, Value> = match &dfile.meta {
-            Some(m) => m.data.clone(),
+        let (meta_missing, meta_line, dmeta): (bool, usize, Map<String, Value>) = match &dfile.meta {
+            Some(m) => (false, m.line_no, m.data.clone()),
             None => {
                 let mut m = Map::new();
                 m.insert("record_type".to_string(), json!("_delta_meta"));
-                m.insert("schema_version".to_string(), json!("1.1.1"));
+                m.insert("schema_version".to_string(), json!("1.2.0"));
                 m.insert("target_graph".to_string(), json!(canonical.slug));
                 m.insert("created_at".to_string(), json!(""));
                 m.insert("actor".to_string(), json!("unknown"));
                 m.insert("source_chat".to_string(), json!(""));
                 m.insert("summary".to_string(), json!(""));
-                m
+                (true, 0, m)
             }
         };
 
@@ -471,6 +526,8 @@ pub fn fold_graph_with_deltas(
             filename: dfile.filename.clone(),
             relpath: dfile.relpath.clone(),
             meta: dmeta.clone(),
+            meta_missing,
+            meta_line,
             ops: Vec::new(),
         };
 
@@ -673,10 +730,14 @@ pub fn fold_graph_with_deltas(
                                 {
                                     diffs.push(format!("del {k}"));
                                 }
+                                // P1-4: Clearing prior tracking prevents false delta_collision after null delete.
+                                prior_writes.remove(k);
                                 continue;
                             }
 
-                            if let Some((prev_val, prev_df, _)) = prior_writes.get(k) {
+                            // P1-3 / S2: Keep latest by (delta.ts, delta_filename) on cross-delta leaf collision.
+                            let mut keep_incoming = true;
+                            if let Some((prev_val, prev_df, prev_ts)) = prior_writes.get(k) {
                                 if prev_df != &dfile.filename && prev_val != v {
                                     collisions.push((
                                         k.clone(),
@@ -685,16 +746,21 @@ pub fn fold_graph_with_deltas(
                                         v.clone(),
                                         dfile.filename.clone(),
                                     ));
+                                    if !prev_ts.is_empty() && ts.as_str() < prev_ts.as_str() {
+                                        keep_incoming = false;
+                                    }
                                 }
                             }
-                            let old_v = node_data.get(k).cloned();
-                            node_data.insert(k.clone(), v.clone());
-                            prior_writes.insert(
-                                k.clone(),
-                                (v.clone(), dfile.filename.clone(), ts.clone()),
-                            );
-                            if old_v.as_ref() != Some(v) {
-                                diffs.push(format!("set {k}"));
+                            if keep_incoming {
+                                let old_v = node_data.get(k).cloned();
+                                node_data.insert(k.clone(), v.clone());
+                                prior_writes.insert(
+                                    k.clone(),
+                                    (v.clone(), dfile.filename.clone(), ts.clone()),
+                                );
+                                if old_v.as_ref() != Some(v) {
+                                    diffs.push(format!("set {k}"));
+                                }
                             }
                         }
 
@@ -831,6 +897,130 @@ pub fn fold_graph_with_deltas(
                                 make_lineage("synthetic_collision", None),
                             ),
                         );
+                    }
+                }
+
+                "update_edge" => {
+                    if let Some(existing) = folded.edges.get_mut(&target_id) {
+                        let prior_writes = edge_delta_writes.entry(target_id.clone()).or_default();
+                        let mut collisions: Vec<(String, Value, String, Value, String)> = Vec::new();
+                        let mut diffs: Vec<String> = Vec::new();
+                        let edge_data = &mut existing.data;
+
+                        for (k, v) in &payload {
+                            if k == "properties" {
+                                if let Value::Object(patch_props) = v {
+                                    if !matches!(edge_data.get("properties"), Some(Value::Object(_))) {
+                                        edge_data.insert("properties".to_string(), Value::Object(Map::new()));
+                                    }
+                                    if let Some(Value::Object(props)) = edge_data.get_mut("properties") {
+                                        deep_merge_properties(
+                                            props,
+                                            patch_props,
+                                            "properties",
+                                            &dfile.filename,
+                                            &ts,
+                                            prior_writes,
+                                            &mut collisions,
+                                            &mut diffs,
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+
+                            if v.is_null() {
+                                if k == "valid_to" || k == "updated_at" || k == "superseded_by" {
+                                    edge_data.insert(k.clone(), Value::Null);
+                                    diffs.push(format!("set {k}=null"));
+                                } else if !matches!(
+                                    k.as_str(),
+                                    "id" | "record_type" | "src" | "rel" | "dst"
+                                ) && edge_data.remove(k).is_some()
+                                {
+                                    diffs.push(format!("del {k}"));
+                                }
+                                prior_writes.remove(k);
+                                continue;
+                            }
+
+                            let mut keep_incoming = true;
+                            if let Some((prev_val, prev_df, prev_ts)) = prior_writes.get(k) {
+                                if prev_df != &dfile.filename && prev_val != v {
+                                    collisions.push((
+                                        k.clone(),
+                                        prev_val.clone(),
+                                        prev_df.clone(),
+                                        v.clone(),
+                                        dfile.filename.clone(),
+                                    ));
+                                    if !prev_ts.is_empty() && ts.as_str() < prev_ts.as_str() {
+                                        keep_incoming = false;
+                                    }
+                                }
+                            }
+                            if keep_incoming {
+                                let old_v = edge_data.get(k).cloned();
+                                edge_data.insert(k.clone(), v.clone());
+                                prior_writes.insert(
+                                    k.clone(),
+                                    (v.clone(), dfile.filename.clone(), ts.clone()),
+                                );
+                                if old_v.as_ref() != Some(v) {
+                                    diffs.push(format!("set {k}"));
+                                }
+                            }
+                        }
+
+                        if !ts.is_empty() {
+                            edge_data.insert("updated_at".to_string(), json!(ts));
+                        }
+                        if existing.delta_state == "base" {
+                            existing.delta_state = "updated".to_string();
+                        }
+                        log.diff_summary = diffs.clone();
+
+                        if !collisions.is_empty() {
+                            log.outcome = "collision".to_string();
+                            let src_eff = if source.is_empty() {
+                                dfile.filename.clone()
+                            } else {
+                                source.clone()
+                            };
+                            for (path, old_val, old_df, new_val, new_df) in collisions {
+                                let cid = make_collision_id(
+                                    &canonical.slug,
+                                    &target_id,
+                                    &format!("update_edge_{path}_{seq}_{}", op_rec.line_no),
+                                );
+                                log.collision_id = Some(cid.clone());
+                                let note = truncate_chars(
+                                    &format!(
+                                        "Uncompacted update_edge collision on {target_id}.{path}: {old_df}={old_val} vs {new_df}={new_val}; kept latest ({ts})"
+                                    ),
+                                    240,
+                                );
+                                folded.conflicts.insert(
+                                    cid.clone(),
+                                    synthetic_collision_record(
+                                        &cid,
+                                        vec![target_id.clone()],
+                                        note,
+                                        src_eff.clone(),
+                                        ts.clone(),
+                                        dfile.relpath.clone(),
+                                        op_rec.line_no,
+                                        make_lineage("synthetic_collision", None),
+                                    ),
+                                );
+                            }
+                        }
+
+                        existing
+                            .lineage
+                            .push(make_lineage(&log.outcome, Some(("diffs", json!(diffs)))));
+                    } else {
+                        log.outcome = "missing_target".to_string();
                     }
                 }
 

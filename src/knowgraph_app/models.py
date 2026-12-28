@@ -63,12 +63,15 @@ DEFAULT_ALLOWED_DELTA_OPS: frozenset[str] = frozenset(
         "add_node",
         "update_node",
         "add_edge",
+        "update_edge",
         "supersede_edge",
         "retract_edge",
         "flag_conflict",
         "resolve_conflict",
     }
 )
+DEFAULT_ALLOWED_AUDIT_STATUSES: frozenset[str] = frozenset({"alive", "dead", "uncertain"})
+DEFAULT_ALLOWED_DEATH_TYPES: frozenset[str] = frozenset({"fundamental", "circumstantial"})
 DEFAULT_EVIDENCE_TIERS: frozenset[str] = frozenset(
     {
         "primary_empirical",
@@ -105,10 +108,13 @@ NODE_ID_RE = re.compile(r"^[a-z][a-z0-9_]*:[a-z0-9][a-z0-9_]*$")
 EDGE_ID_RE = re.compile(r"^edge:.+__.+__.+__\d{4}-\d{2}-\d{2}(_\d+)?$")
 CONFLICT_ID_RE = re.compile(r"^conflict:[a-z0-9][a-z0-9_]*$")
 XREF_RE = re.compile(r"^xref:[a-z0-9][a-z0-9_\-]*:[a-z][a-z0-9_]*:[a-z0-9][a-z0-9_]*$")
-# Match standalone LLM-STE cross-record aliases (`::alias` or `alias::` followed by whitespace/punct/EOL),
-# without false-positiving on C++/Rust namespaces (`std::vector`) or SQL casts (`x::int`).
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+# Match standalone LLM-STE cross-record aliases (`::alias` or `alias::` bounded by
+# whitespace/quotes/parens/punct/EOL) without false-positiving on C++/Rust namespaces
+# (`std::vector`) or SQL casts (`x::int`).
 CROSS_RECORD_ALIAS_RE = re.compile(
-    r"(?:(?<!\S)::[A-Za-z0-9_]+|(?<=\s)::[A-Za-z0-9_]+|\b[A-Za-z0-9_]+::(?=\s|$|[.,;)\]]))"
+    r"(?:(?:^|[\s(\[{\"'/;,])::[A-Za-z0-9_]+|\b[A-Za-z0-9_]+::(?=$|[\s.,;\)\]}\"'!?]))"
 )
 DELTA_FILENAME_RE = re.compile(
     r"^(?P<slug>[a-z0-9][a-z0-9_\-]*)__(?P<ts>\d{8}T\d{6}Z)__(?P<actor>[a-z0-9_\-]+)\.jsonl$"

@@ -49,11 +49,14 @@ pub const DEFAULT_ALLOWED_DELTA_OPS: &[&str] = &[
     "add_node",
     "update_node",
     "add_edge",
+    "update_edge",
     "supersede_edge",
     "retract_edge",
     "flag_conflict",
     "resolve_conflict",
 ];
+pub const DEFAULT_ALLOWED_AUDIT_STATUSES: &[&str] = &["alive", "dead", "uncertain"];
+pub const DEFAULT_ALLOWED_DEATH_TYPES: &[&str] = &["fundamental", "circumstantial"];
 pub const DEFAULT_EVIDENCE_TIERS: &[&str] = &[
     "primary_empirical",
     "tool_output",
@@ -133,6 +136,18 @@ pub fn archive_filename_re() -> &'static Regex {
     })
 }
 
+pub fn date_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap())
+}
+
+pub fn iso_utc_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$").unwrap()
+    })
+}
+
 /// Match standalone LLM-STE cross-record aliases (`::alias` or `alias::` followed by
 /// whitespace/punct/EOL) without false-positiving on C++/Rust namespaces (`std::vector`)
 /// or SQL casts (`x::int`).
@@ -142,15 +157,20 @@ pub fn has_cross_record_alias(text: &str) -> bool {
     let mut i = 0;
     while i + 1 < len {
         if bytes[i] == b':' && bytes[i + 1] == b':' {
-            let prev_is_ws_or_start = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            let prev_is_boundary = i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || matches!(bytes[i - 1], b'(' | b'[' | b'{' | b'"' | b'\'' | b',' | b';' | b'/');
             let next_is_ident = i + 2 < len && is_ident_byte(bytes[i + 2]);
-            if prev_is_ws_or_start && next_is_ident {
+            if prev_is_boundary && next_is_ident {
                 return true;
             }
             let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
             let next_is_boundary = i + 2 == len
                 || bytes[i + 2].is_ascii_whitespace()
-                || matches!(bytes[i + 2], b'.' | b',' | b';' | b')' | b']');
+                || matches!(
+                    bytes[i + 2],
+                    b'.' | b',' | b';' | b')' | b']' | b'}' | b'"' | b'\'' | b'!' | b'?'
+                );
             if prev_is_ident && next_is_boundary {
                 return true;
             }

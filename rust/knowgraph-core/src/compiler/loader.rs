@@ -62,10 +62,15 @@ fn preview_bytes(raw: &[u8], max_bytes: usize) -> String {
     String::from_utf8_lossy(slice).to_string()
 }
 
+fn strip_utf8_bom(raw: &[u8]) -> &[u8] {
+    raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw)
+}
+
 pub fn parse_json_bytes(
     raw: &[u8],
     relpath: &str,
 ) -> (Option<Map<String, Value>>, Option<ParseErrorItem>) {
+    let raw = strip_utf8_bom(raw);
     match serde_json::from_slice::<Value>(raw) {
         Ok(Value::Object(map)) => (Some(map), None),
         Ok(_) => (
@@ -102,7 +107,7 @@ pub fn parse_graph_jsonl(slug: &str, relpath: &str, raw: &[u8]) -> ParsedGraphFi
         parse_errors: Vec::new(),
     };
 
-    for (idx, line) in raw.split(|&b| b == b'\n').enumerate() {
+    for (idx, line) in strip_utf8_bom(raw).split(|&b| b == b'\n').enumerate() {
         let line_no = idx + 1;
         let trimmed = trim_ascii_whitespace(line);
         if trimmed.is_empty() {
@@ -163,7 +168,7 @@ pub fn parse_delta_jsonl(slug: &str, relpath: &str, raw: &[u8]) -> ParsedDeltaFi
         parse_errors: Vec::new(),
     };
 
-    for (idx, line) in raw.split(|&b| b == b'\n').enumerate() {
+    for (idx, line) in strip_utf8_bom(raw).split(|&b| b == b'\n').enumerate() {
         let line_no = idx + 1;
         let trimmed = trim_ascii_whitespace(line);
         if trimmed.is_empty() {

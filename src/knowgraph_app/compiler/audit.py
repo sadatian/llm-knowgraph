@@ -10,7 +10,11 @@ from knowgraph_app.compiler.fingerprint import RepoInventory
 from knowgraph_app.compiler.fold import GraphState
 from knowgraph_app.compiler.loader import ParseErrorItem
 from knowgraph_app.models import (
+    CONFLICT_ID_RE,
     CROSS_RECORD_ALIAS_RE,
+    DATE_RE,
+    DEFAULT_ALLOWED_AUDIT_STATUSES,
+    DEFAULT_ALLOWED_DEATH_TYPES,
     DEFAULT_ALLOWED_MIMES,
     DEFAULT_ALLOWED_STATUSES,
     DEFAULT_CHAR_CAPS,
@@ -19,6 +23,9 @@ from knowgraph_app.models import (
     DEFAULT_NODE_TYPES,
     DEFAULT_PARTITION_LIMITS,
     DEFAULT_SYMMETRIC_EDGE_TYPES,
+    EDGE_ID_RE,
+    ISO_UTC_RE,
+    NODE_ID_RE,
     XREF_RE,
     validate_record_model,
 )
@@ -265,6 +272,59 @@ def audit_graph_state(
                             message=f"_meta.open_questions[{i}] contains forbidden cross-record '::' alias",
                         )
                     )
+    # P2-2: Duplicate base IDs & unexpected/extra record types in graphs/<slug>.jsonl
+    for rt, dup_id, line_no, origin_file in state.duplicate_base_ids:
+        findings.append(
+            _finding(
+                code="duplicate_record_id",
+                severity="warn",
+                graph_id=slug,
+                target_id=dup_id,
+                record_type=rt,
+                origin_file=origin_file,
+                origin_line=line_no,
+                message=f"Duplicate {rt} id '{dup_id}' in {origin_file}:{line_no} (later record overwrote earlier)",
+            )
+        )
+    for rt, line_no, origin_file in state.other_records:
+        msg = (
+            f"Extra _meta record at {origin_file}:{line_no} ignored"
+            if rt == "_meta"
+            else f"Unexpected record_type '{rt}' at {origin_file}:{line_no}"
+        )
+        findings.append(
+            _finding(
+                code="unexpected_record_type",
+                severity="warn",
+                graph_id=slug,
+                record_type=rt,
+                origin_file=origin_file,
+                origin_line=line_no,
+                message=msg,
+            )
+        )
+    # P2-5: _meta internal count drift (canonical mode only)
+    if state.mode == "canonical":
+        meta_diffs: list[str] = []
+        if isinstance(state.meta.data.get("node_count"), int) and state.meta.data["node_count"] != len(state.nodes):
+            meta_diffs.append(f"node_count: meta={state.meta.data['node_count']} vs actual={len(state.nodes)}")
+        if isinstance(state.meta.data.get("edge_count"), int) and state.meta.data["edge_count"] != len(state.edges):
+            meta_diffs.append(f"edge_count: meta={state.meta.data['edge_count']} vs actual={len(state.edges)}")
+        if isinstance(state.meta.data.get("conflict_count"), int) and state.meta.data["conflict_count"] != len(state.conflicts):
+            meta_diffs.append(f"conflict_count: meta={state.meta.data['conflict_count']} vs actual={len(state.conflicts)}")
+        if meta_diffs:
+            findings.append(
+                _finding(
+                    code="meta_count_drift",
+                    severity="info",
+                    graph_id=slug,
+                    target_id="_meta",
+                    record_type="_meta",
+                    origin_file=state.meta.origin_file,
+                    origin_line=state.meta.origin_line,
+                    message=f"_meta count drift for {slug} ({'; '.join(meta_diffs)})",
+                )
+            )
 
     # Track incident degrees & duplicate labels
     incident_counts: dict[str, int] = {nid: 0 for nid in state.nodes}
@@ -407,24 +467,121 @@ def audit_graph_state(
                     )
                 )
         props = d.get("properties")
-        if isinstance(props, dict) and isinstance(props.get("xrefs"), list):
-            for i, xr in enumerate(props["xrefs"]):
-                if isinstance(xr, str) and not XREF_RE.match(xr):
-                    findings.append(
-                        _finding(
-                            code="invalid_xref_format",
-                            severity="warn",
-                            graph_id=slug,
-                            target_id=nid,
-                            record_type="node",
-                            origin_file=nrec.origin_file,
-                            origin_line=nrec.origin_line,
-                            message=(
-                                f"Node {nid} properties.xrefs[{i}] invalid format '{xr}' "
-                                "(expected xref:<graph_id>:<node_id>)"
-                            ),
+        if isinstance(props, dict):
+            if isinstance(props.get("xrefs"), list):
+                for i, xr in enumerate(props["xrefs"]):
+                    if isinstance(xr, str) and not XREF_RE.match(xr):
+                        findings.append(
+                            _finding(
+                                code="invalid_xref_format",
+                                severity="warn",
+                                graph_id=slug,
+                                target_id=nid,
+                                record_type="node",
+                                origin_file=nrec.origin_file,
+                                origin_line=nrec.origin_line,
+                                message=(
+                                    f"Node {nid} properties.xrefs[{i}] invalid format '{xr}' "
+                                    "(expected xref:<graph_id>:<node_id>)"
+                                ),
+                            )
                         )
+            audit_st = str(props.get("audit_status") or "")
+            if audit_st and audit_st not in DEFAULT_ALLOWED_AUDIT_STATUSES:
+                findings.append(
+                    _finding(
+                        code="invalid_enum_value",
+                        severity="warn",
+                        graph_id=slug,
+                        target_id=nid,
+                        record_type="node",
+                        origin_file=nrec.origin_file,
+                        origin_line=nrec.origin_line,
+                        message=f"Node {nid} has invalid properties.audit_status '{audit_st}'",
                     )
+                )
+            death_type = str(props.get("death_type") or "")
+            if death_type and death_type not in DEFAULT_ALLOWED_DEATH_TYPES:
+                findings.append(
+                    _finding(
+                        code="invalid_enum_value",
+                        severity="warn",
+                        graph_id=slug,
+                        target_id=nid,
+                        record_type="node",
+                        origin_file=nrec.origin_file,
+                        origin_line=nrec.origin_line,
+                        message=f"Node {nid} has invalid properties.death_type '{death_type}'",
+                    )
+                )
+            elif audit_st == "dead" and not death_type:
+                findings.append(
+                    _finding(
+                        code="missing_death_type",
+                        severity="info",
+                        graph_id=slug,
+                        target_id=nid,
+                        record_type="node",
+                        origin_file=nrec.origin_file,
+                        origin_line=nrec.origin_line,
+                        message=f"Node {nid} has audit_status='dead' without properties.death_type (fundamental|circumstantial)",
+                    )
+                )
+        if not NODE_ID_RE.match(nid):
+            findings.append(
+                _finding(
+                    code="invalid_id_format",
+                    severity="warn",
+                    graph_id=slug,
+                    target_id=nid,
+                    record_type="node",
+                    origin_file=nrec.origin_file,
+                    origin_line=nrec.origin_line,
+                    message=f"Node id '{nid}' does not match <type>:<lowercase_snake_case>",
+                )
+            )
+        vf = d.get("valid_from")
+        if isinstance(vf, str) and vf and not DATE_RE.match(vf):
+            findings.append(
+                _finding(
+                    code="invalid_date_format",
+                    severity="warn",
+                    graph_id=slug,
+                    target_id=nid,
+                    record_type="node",
+                    origin_file=nrec.origin_file,
+                    origin_line=nrec.origin_line,
+                    message=f"Node {nid} valid_from '{vf}' does not match YYYY-MM-DD",
+                )
+            )
+        vt = d.get("valid_to")
+        if isinstance(vt, str) and vt and not DATE_RE.match(vt):
+            findings.append(
+                _finding(
+                    code="invalid_date_format",
+                    severity="warn",
+                    graph_id=slug,
+                    target_id=nid,
+                    record_type="node",
+                    origin_file=nrec.origin_file,
+                    origin_line=nrec.origin_line,
+                    message=f"Node {nid} valid_to '{vt}' does not match YYYY-MM-DD",
+                )
+            )
+        ra = d.get("recorded_at")
+        if isinstance(ra, str) and ra and not ISO_UTC_RE.match(ra):
+            findings.append(
+                _finding(
+                    code="invalid_date_format",
+                    severity="warn",
+                    graph_id=slug,
+                    target_id=nid,
+                    record_type="node",
+                    origin_file=nrec.origin_file,
+                    origin_line=nrec.origin_line,
+                    message=f"Node {nid} recorded_at '{ra}' does not match ISO-8601 UTC",
+                )
+            )
 
         nlabel = str(d.get("label") or "").strip().lower()
         if ntype and nlabel:
@@ -618,6 +775,91 @@ def audit_graph_state(
                     message=f"Unresolved same_as_candidate edge {eid}: {src} <-> {dst}",
                 )
             )
+        if rel == "isomorphic_to":
+            p = props if isinstance(props, dict) else {}
+            if not str(p.get("holds_where") or "").strip() or not str(p.get("breaks_where") or "").strip():
+                findings.append(
+                    _finding(
+                        code="isomorphic_missing_bounds",
+                        severity="info",
+                        graph_id=slug,
+                        target_id=eid,
+                        record_type="edge",
+                        origin_file=erec.origin_file,
+                        origin_line=erec.origin_line,
+                        message=f"isomorphic_to edge {eid} should include properties.holds_where and properties.breaks_where",
+                    )
+                )
+        if epol == "refuted":
+            p = props if isinstance(props, dict) else {}
+            if not str(p.get("evidence_excerpt") or "").strip():
+                findings.append(
+                    _finding(
+                        code="refuted_missing_evidence_excerpt",
+                        severity="info",
+                        graph_id=slug,
+                        target_id=eid,
+                        record_type="edge",
+                        origin_file=erec.origin_file,
+                        origin_line=erec.origin_line,
+                        message=f"Refuted edge {eid} should include properties.evidence_excerpt",
+                    )
+                )
+        if not EDGE_ID_RE.match(eid):
+            findings.append(
+                _finding(
+                    code="invalid_id_format",
+                    severity="warn",
+                    graph_id=slug,
+                    target_id=eid,
+                    record_type="edge",
+                    origin_file=erec.origin_file,
+                    origin_line=erec.origin_line,
+                    message=f"Edge id '{eid}' does not match edge:<src>__<rel>__<dst>__<YYYY-MM-DD>",
+                )
+            )
+        vf = d.get("valid_from")
+        if isinstance(vf, str) and vf and not DATE_RE.match(vf):
+            findings.append(
+                _finding(
+                    code="invalid_date_format",
+                    severity="warn",
+                    graph_id=slug,
+                    target_id=eid,
+                    record_type="edge",
+                    origin_file=erec.origin_file,
+                    origin_line=erec.origin_line,
+                    message=f"Edge {eid} valid_from '{vf}' does not match YYYY-MM-DD",
+                )
+            )
+        vt = d.get("valid_to")
+        if isinstance(vt, str) and vt and not DATE_RE.match(vt):
+            findings.append(
+                _finding(
+                    code="invalid_date_format",
+                    severity="warn",
+                    graph_id=slug,
+                    target_id=eid,
+                    record_type="edge",
+                    origin_file=erec.origin_file,
+                    origin_line=erec.origin_line,
+                    message=f"Edge {eid} valid_to '{vt}' does not match YYYY-MM-DD",
+                )
+            )
+        ra = d.get("recorded_at")
+        if isinstance(ra, str) and ra and not ISO_UTC_RE.match(ra):
+            findings.append(
+                _finding(
+                    code="invalid_date_format",
+                    severity="warn",
+                    graph_id=slug,
+                    target_id=eid,
+                    record_type="edge",
+                    origin_file=erec.origin_file,
+                    origin_line=erec.origin_line,
+                    message=f"Edge {eid} recorded_at '{ra}' does not match ISO-8601 UTC",
+                )
+            )
 
         for prop_path, val in _walk_strings(props, "properties"):
             if len(val) > caps["property_string"]:
@@ -788,9 +1030,61 @@ def audit_graph_state(
                     message=f"Open {d.get('kind', 'conflict')} {cid}: {cnote[:120]}",
                 )
             )
+        if not CONFLICT_ID_RE.match(cid):
+            findings.append(
+                _finding(
+                    code="invalid_id_format",
+                    severity="warn",
+                    graph_id=slug,
+                    target_id=cid,
+                    record_type="conflict",
+                    origin_file=crec.origin_file,
+                    origin_line=crec.origin_line,
+                    message=f"Conflict id '{cid}' does not match conflict:<lowercase_snake_case>",
+                )
+            )
+        ca = d.get("created_at")
+        if isinstance(ca, str) and ca and not ISO_UTC_RE.match(ca):
+            findings.append(
+                _finding(
+                    code="invalid_date_format",
+                    severity="warn",
+                    graph_id=slug,
+                    target_id=cid,
+                    record_type="conflict",
+                    origin_file=crec.origin_file,
+                    origin_line=crec.origin_line,
+                    message=f"Conflict {cid} created_at '{ca}' does not match ISO-8601 UTC",
+                )
+            )
 
-    # 6. Delta meta summary, reason char caps, :: alias check & uncompacted backlog
+    # 6. Delta meta header, summary, reason char caps, :: alias check & uncompacted backlog
     for pdelta in state.processed_deltas:
+        if pdelta.meta_missing:
+            findings.append(
+                _finding(
+                    code="missing_delta_meta",
+                    severity="warn",
+                    graph_id=slug,
+                    target_id="_delta_meta",
+                    record_type="_delta_meta",
+                    origin_file=pdelta.relpath,
+                    message=f"Delta file {pdelta.filename} is missing _delta_meta header line",
+                )
+            )
+        elif pdelta.meta_line > 1:
+            findings.append(
+                _finding(
+                    code="delta_meta_misplaced",
+                    severity="info",
+                    graph_id=slug,
+                    target_id="_delta_meta",
+                    record_type="_delta_meta",
+                    origin_file=pdelta.relpath,
+                    origin_line=pdelta.meta_line,
+                    message=f"_delta_meta in {pdelta.filename} appears on line {pdelta.meta_line} instead of line 1",
+                )
+            )
         dmeta_summary = str((pdelta.meta or {}).get("summary") or "")
         if len(dmeta_summary) > caps["node_summary"]:
             findings.append(
@@ -998,10 +1292,15 @@ def audit_repository(
                 )
             )
         if st.mime_type not in allowed_mimes:
+            sev = (
+                "warn"
+                if st.relpath.endswith(".jsonl") and st.mime_type == "application/octet-stream"
+                else "fail"
+            )
             findings.append(
                 _finding(
                     code="mime_violation",
-                    severity="fail",
+                    severity=sev,
                     graph_id="__repo__",
                     origin_file=st.relpath,
                     message=(

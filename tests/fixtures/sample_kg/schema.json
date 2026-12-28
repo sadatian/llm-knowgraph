@@ -1,7 +1,7 @@
 {
-  "schema_version": "1.1.1",
+  "schema_version": "1.2.0",
   "compatibility_policy": "additive_only",
-  "updated_at": "2026-12-27T05:01:00Z",
+  "updated_at": "2026-12-28T09:55:00Z",
   "directory_layout": {
     "root": "knowledge-graphs",
     "index": "knowledge-graphs/index.json",
@@ -58,6 +58,7 @@
     "add_node",
     "update_node",
     "add_edge",
+    "update_edge",
     "supersede_edge",
     "retract_edge",
     "flag_conflict",
@@ -239,8 +240,9 @@
       "filename ASC"
     ],
     "add_node": "Insert if id absent; if exact duplicate skip (idempotent); if id exists w/ differing payload emit delta_collision conflict",
-    "update_node": "Deep-merge properties objects; set-union arrays (aliases, tags, xrefs); overwrite scalars; explicit null deletes optional property key; set updated_at=delta.ts; conflicting scalar edits across uncompacted deltas keep latest + emit delta_collision conflict",
-    "add_edge": "Insert if id absent; canonicalize src<dst for symmetric rels; if exact duplicate skip; else emit delta_collision conflict",
+    "update_node": "Deep-merge properties objects; set-union arrays (aliases, tags, xrefs); overwrite scalars; explicit null deletes optional property key (clears prior collision state); set updated_at=delta.ts; conflicting scalar edits across uncompacted deltas keep latest by (delta.ts, _delta_meta.created_at, filename) + emit delta_collision conflict",
+    "add_edge": "Insert if id absent; canonicalize src<dst for symmetric rels (and rewrite reversed <src>__<rel>__<dst> in edge.id); if exact duplicate skip; else emit delta_collision conflict",
+    "update_edge": "Deep-merge properties objects; overwrite scalars (eg status=disputed, confidence, polarity); explicit null deletes optional property key; set updated_at=delta.ts; conflicting scalar edits across uncompacted deltas keep latest by (delta.ts, _delta_meta.created_at, filename) + emit delta_collision conflict",
     "supersede_edge": "Set target status=superseded, valid_to=data.valid_to (or date(delta.ts)), superseded_by=data.new_edge_id, updated_at=delta.ts",
     "retract_edge": "Set target status=retracted, valid_to=data.valid_to, updated_at=delta.ts, properties.retraction_reason=delta.reason",
     "flag_conflict": "Insert conflict record with status=open",

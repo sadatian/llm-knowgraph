@@ -3,7 +3,7 @@ name: knowledge-graph
 description: Create, update, query, compact, and audit LLM-optimized JSONL labeled property knowledge graphs in Google Drive folder knowledge-graphs. Use when the user asks to save/build/update/query a knowledge graph, persist entities/edges/claims across chats, log idea-audit findings, or run compaction/hygiene checks.
 ---
 
-# knowledge-graph-drive (v2.1.0 | Schema v1.1.1 | Standalone)
+# knowledge-graph-drive (v2.1.0 | Schema v1.2.0 | Standalone)
 
 ## 0. Storage, Drive Choreography & Hard Rules
 
@@ -35,7 +35,7 @@ description: Create, update, query, compact, and audit LLM-optimized JSONL label
 
 ## 2. JSONL Record Specs (1 JSON object/line, UTF-8, LF, no trailing comma)
 
-  - **GRAPH line 1 (`_meta`):** `{"record_type":"_meta","schema_version":"1.1.1","graph_id":"<slug>","title":"<str>","domain":"<str>","summary":"<s8<=280>","node_count":0,"edge_count":0,"conflict_count":0,"open_questions":[],"created_at":"<ISO>","updated_at":"<ISO>","source_chats":[],"tags":[]}`
+  - **GRAPH line 1 (`_meta`):** `{"record_type":"_meta","schema_version":"1.2.0","graph_id":"<slug>","title":"<str>","domain":"<str>","summary":"<s8<=280>","node_count":0,"edge_count":0,"conflict_count":0,"open_questions":[],"created_at":"<ISO>","updated_at":"<ISO>","source_chats":[],"tags":[]}`
   - **Node:** `{"record_type":"node","id":"<node_id>","type":"<node_type>","label":"<str>","summary":"<s8<=180>","aliases":[],"properties":{},"source":"<str>","confidence":0.9,"evidence_tier":"<tier>","valid_from":"<YYYY-MM-DD>","valid_to":null,"recorded_at":"<ISO>","updated_at":"<ISO>","status":"active"}`
       - `node_type`: `person|org|concept|method|tool|dataset|compound|source|event|location|claim`.
       - Standard `properties`: `external_ids` (`{doi,cas,url,repo,version}`), `xrefs` (`["xref:<graph_id>:<node_id>"]`), `audit_status` (`alive|dead|uncertain`), `death_type` (`fundamental|circumstantial`), `metrics` (`[{name,value,unit,conditions}]`).
@@ -43,8 +43,8 @@ description: Create, update, query, compact, and audit LLM-optimized JSONL label
       - `polarity`: `asserted|refuted`.
       - Standard `properties`: `conditions`, `quantifiers` (`[{metric,value,unit,range}]`), `mechanism`, `scope`, `evidence_excerpt`, `holds_where`, `breaks_where`, `relation_detail`.
   - **Conflict:** `{"record_type":"conflict","id":"conflict:<slug>","kind":"contradiction|entity_ambiguity|delta_collision","refs":["<id1>","<id2>"],"note":"<s8<=240>","source":"<str>","status":"open","created_at":"<ISO>","resolved_at":null,"resolution_note":null,"resolved_by":null}`
-  - **DELTA line 1 (`_delta_meta`):** `{"record_type":"_delta_meta","schema_version":"1.1.1","target_graph":"<slug>","created_at":"<ISO>","actor":"gemini","source_chat":"<id>","summary":"<s8<=180>"}`
-  - **DELTA op:** `{"record_type":"delta","op":"add_node|update_node|add_edge|supersede_edge|retract_edge|flag_conflict|resolve_conflict","target_id":"<id>","data":{},"reason":"<s8<=180>","source":"<str>","ts":"<ISO>"}`
+  - **DELTA line 1 (`_delta_meta`):** `{"record_type":"_delta_meta","schema_version":"1.2.0","target_graph":"<slug>","created_at":"<ISO>","actor":"gemini","source_chat":"<id>","summary":"<s8<=180>"}`
+  - **DELTA op:** `{"record_type":"delta","op":"add_node|update_node|add_edge|update_edge|supersede_edge|retract_edge|flag_conflict|resolve_conflict","target_id":"<id>","data":{},"reason":"<s8<=180>","source":"<str>","ts":"<ISO>"}`
   - **Enums:** `status`: `active|superseded|retracted|disputed`; `conflict.status`: `open|resolved|dismissed`; `evidence_tier`: `primary_empirical|tool_output|secondary_consensus|inference|user_assertion`.
 
 ## 3. Pre-Write Completeness Gate (Run Before Every Graph/Delta Write)
@@ -76,7 +76,7 @@ Extract all 6 dimensions from source context before emitting JSONL:
   - **ENTITY RESOLUTION:** Merge ONLY IF `type` matches AND context agrees (`confidence>=0.95`). Never merge on string similarity alone. If uncertain: keep separate nodes + emit `same_as_candidate` (`src<dst`) + `conflict` (`entity_ambiguity`).
   - **CONTRADICTION:**
       - Newer evidence replaces stale fact -> `supersede_edge` (`old.status="superseded"`, `old.valid_to=<date>`, `old.superseded_by=<new_id>`) + companion `add_edge`.
-      - Both credible -> update both to `status="disputed"` + `flag_conflict` (`contradiction`).
+      - Both credible -> `update_edge` both to `status="disputed"` + `flag_conflict` (`contradiction`).
       - Resolving open conflict -> `resolve_conflict` (`data.status="resolved"|"dismissed"`, `reason`).
   - **IDEA-AUDIT MAPPING:** Dead idea -> `properties.audit_status="dead"`, `properties.death_type="fundamental|circumstantial"`, edge `failed_because` -> failure mode. Cross-domain transfer -> `isomorphic_to` (`src<dst`) w/ `properties.holds_where` + `properties.breaks_where`.
 
@@ -84,8 +84,8 @@ Extract all 6 dimensions from source context before emitting JSONL:
 
 1.  Load `graphs/<slug>.jsonl` + all `deltas/<slug>__*.jsonl` sorted by `(_delta_meta.created_at ASC, filename ASC)`.
 2.  Fold deterministically:
-      - `add_node` / `add_edge`: insert if `id` absent; canonicalize `src<dst` on symmetric edges; exact duplicate = no-op; differing payload on existing `id` = keep existing + emit `conflict` (`delta_collision`).
-      - `update_node`: deep-merge `properties`; set-union arrays (`aliases`, `tags`, `xrefs`); overwrite scalars; explicit `null` deletes optional property key; set `updated_at=delta.ts`. If two uncompacted deltas set different non-null values on same leaf -> keep latest by `ts` + emit `conflict` (`delta_collision`) listing both values & delta filenames.
+      - `add_node` / `add_edge`: insert if `id` absent; canonicalize `src<dst` on symmetric edges (and rewrite reversed `<src>__<rel>__<dst>` in `edge.id` when it matches the swapped endpoints); exact duplicate = no-op; differing payload on existing `id` = keep existing + emit `conflict` (`delta_collision`).
+      - `update_node` / `update_edge`: deep-merge `properties`; set-union arrays (`aliases`, `tags`, `xrefs`); overwrite scalars; explicit `null` deletes optional property key (and clears prior collision tracking for that key); set `updated_at=delta.ts`. If two uncompacted deltas set different non-null values on same leaf -> keep latest by `(delta.ts, _delta_meta.created_at, filename)` + emit `conflict` (`delta_collision`) listing both values & delta filenames.
       - `supersede_edge`: set `status="superseded"`, `valid_to=data.valid_to` (default `date(delta.ts)`), `superseded_by=data.new_edge_id`, `updated_at=delta.ts`.
       - `retract_edge`: set `status="retracted"`, `valid_to=data.valid_to`, `updated_at=delta.ts`, `properties.retraction_reason=delta.reason`.
       - `flag_conflict`: add conflict (`status="open"`).

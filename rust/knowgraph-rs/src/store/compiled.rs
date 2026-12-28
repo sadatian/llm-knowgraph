@@ -1201,6 +1201,8 @@ fn graph_state_from_mode_data(slug: &str, mdata: &ModeData) -> GraphState {
         edges,
         conflicts,
         processed_deltas: Vec::new(),
+        duplicate_base_ids: Vec::new(),
+        other_records: Vec::new(),
     }
 }
 

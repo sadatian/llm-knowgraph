@@ -51,6 +51,8 @@ class ProcessedDelta:
     filename: str
     relpath: str
     meta: dict[str, Any]
+    meta_missing: bool = False
+    meta_line: int = 1
     ops: list[DeltaOpLog] = field(default_factory=list)
 
 
@@ -65,6 +67,8 @@ class GraphState:
     edges: dict[str, MaterializedRecord] = field(default_factory=dict)
     conflicts: dict[str, MaterializedRecord] = field(default_factory=dict)
     processed_deltas: list[ProcessedDelta] = field(default_factory=list)
+    duplicate_base_ids: list[tuple[str, str, int, str]] = field(default_factory=list)
+    other_records: list[tuple[str, int, str]] = field(default_factory=list)
 
 
 def _symmetric_rels_from_schema(schema: dict[str, Any] | None) -> frozenset[str]:
@@ -81,12 +85,18 @@ def _symmetric_rels_from_schema(schema: dict[str, Any] | None) -> frozenset[str]
 
 
 def _canonicalize_symmetric_edge(edge: dict[str, Any], symmetric_rels: frozenset[str]) -> bool:
-    """Swap src/dst when rel is symmetric and src > dst. Returns True if swapped."""
+    """Swap src/dst when rel is symmetric and src > dst, and rewrite reversed edge.id (P1-2/S3)."""
     rel = edge.get("rel")
     src = edge.get("src")
     dst = edge.get("dst")
     if rel in symmetric_rels and isinstance(src, str) and isinstance(dst, str) and src > dst:
         edge["src"], edge["dst"] = dst, src
+        cur_id = edge.get("id")
+        if isinstance(cur_id, str):
+            old_prefix = f"edge:{src}__{rel}__{dst}__"
+            new_prefix = f"edge:{dst}__{rel}__{src}__"
+            if cur_id.startswith(old_prefix):
+                edge["id"] = new_prefix + cur_id[len(old_prefix) :]
         return True
     return False
 
@@ -140,6 +150,8 @@ def _deep_merge_properties(
             if key in target:
                 del target[key]
                 diffs.append(f"del {path}")
+            # P1-4: Clear prior write tracking after explicit null delete.
+            prior_writes.pop(path, None)
             continue
 
         if isinstance(val, dict) and isinstance(target.get(key), dict):
@@ -164,6 +176,7 @@ def _deep_merge_properties(
             continue
 
         # Scalar or non-union replacement: detect uncompacted cross-delta leaf collision
+        keep_incoming = True
         prev_write = prior_writes.get(path)
         if (
             prev_write is not None
@@ -171,12 +184,15 @@ def _deep_merge_properties(
             and prev_write[0] != val
         ):
             collisions.append((path, prev_write[0], prev_write[1], val, delta_filename))
+            if prev_write[2] and ts < prev_write[2]:
+                keep_incoming = False
 
-        old_val = target.get(key)
-        target[key] = copy.deepcopy(val)
-        prior_writes[path] = (copy.deepcopy(val), delta_filename, ts)
-        if old_val != val:
-            diffs.append(f"set {path}")
+        if keep_incoming:
+            old_val = target.get(key)
+            target[key] = copy.deepcopy(val)
+            prior_writes[path] = (copy.deepcopy(val), delta_filename, ts)
+            if old_val != val:
+                diffs.append(f"set {path}")
 
 
 def build_canonical_state(parsed_graph: ParsedGraphFile | None, slug: str) -> GraphState:
@@ -222,6 +238,8 @@ def build_canonical_state(parsed_graph: ParsedGraphFile | None, slug: str) -> Gr
 
     for n in parsed_graph.nodes:
         nid = str(n.data.get("id") or f"__missing_id_line_{n.line_no}")
+        if nid in state.nodes:
+            state.duplicate_base_ids.append(("node", nid, n.line_no, parsed_graph.relpath))
         state.nodes[nid] = MaterializedRecord(
             record_type="node",
             record_id=nid,
@@ -233,6 +251,8 @@ def build_canonical_state(parsed_graph: ParsedGraphFile | None, slug: str) -> Gr
 
     for e in parsed_graph.edges:
         eid = str(e.data.get("id") or f"__missing_id_line_{e.line_no}")
+        if eid in state.edges:
+            state.duplicate_base_ids.append(("edge", eid, e.line_no, parsed_graph.relpath))
         state.edges[eid] = MaterializedRecord(
             record_type="edge",
             record_id=eid,
@@ -244,6 +264,8 @@ def build_canonical_state(parsed_graph: ParsedGraphFile | None, slug: str) -> Gr
 
     for c in parsed_graph.conflicts:
         cid = str(c.data.get("id") or f"__missing_id_line_{c.line_no}")
+        if cid in state.conflicts:
+            state.duplicate_base_ids.append(("conflict", cid, c.line_no, parsed_graph.relpath))
         state.conflicts[cid] = MaterializedRecord(
             record_type="conflict",
             record_id=cid,
@@ -252,6 +274,10 @@ def build_canonical_state(parsed_graph: ParsedGraphFile | None, slug: str) -> Gr
             origin_line=c.line_no,
             delta_state="base",
         )
+
+    for other in parsed_graph.other_records:
+        rt = str(other.data.get("record_type") or "")
+        state.other_records.append((rt, other.line_no, parsed_graph.relpath))
 
     return state
 
@@ -277,16 +303,21 @@ def fold_graph_with_deltas(
         edges=copy.deepcopy(canonical.edges),
         conflicts=copy.deepcopy(canonical.conflicts),
         processed_deltas=[],
+        duplicate_base_ids=list(canonical.duplicate_base_ids),
+        other_records=list(canonical.other_records),
     )
 
-    # Track per-node leaf writes across uncompacted deltas for delta_collision detection
+    # Track per-node and per-edge leaf writes across uncompacted deltas for delta_collision detection
     node_delta_writes: dict[str, dict[str, tuple[Any, str, str]]] = {}
+    edge_delta_writes: dict[str, dict[str, tuple[Any, str, str]]] = {}
     latest_ts = str(folded.meta.data.get("updated_at") or "")
 
     for seq, dfile in enumerate(sorted_deltas, start=1):
+        meta_missing = dfile.meta is None
+        meta_line = dfile.meta.line_no if dfile.meta is not None else 0
         dmeta = copy.deepcopy(dfile.meta.data) if dfile.meta else {
             "record_type": "_delta_meta",
-            "schema_version": "1.1.1",
+            "schema_version": "1.2.0",
             "target_graph": canonical.slug,
             "created_at": "",
             "actor": "unknown",
@@ -298,6 +329,8 @@ def fold_graph_with_deltas(
             filename=dfile.filename,
             relpath=dfile.relpath,
             meta=dmeta,
+            meta_missing=meta_missing,
+            meta_line=meta_line,
             ops=[],
         )
 
@@ -430,7 +463,9 @@ def fold_graph_with_deltas(
                             elif k in node_data and k not in {"id", "record_type", "type", "label"}:
                                 del node_data[k]
                                 diffs.append(f"del {k}")
+                            prior_writes.pop(k, None)
                         else:
+                            keep_incoming = True
                             prev_write = prior_writes.get(k)
                             if (
                                 prev_write is not None
@@ -438,11 +473,14 @@ def fold_graph_with_deltas(
                                 and prev_write[0] != v
                             ):
                                 collisions.append((k, prev_write[0], prev_write[1], v, dfile.filename))
-                            old_v = node_data.get(k)
-                            node_data[k] = copy.deepcopy(v)
-                            prior_writes[k] = (copy.deepcopy(v), dfile.filename, ts)
-                            if old_v != v:
-                                diffs.append(f"set {k}")
+                                if prev_write[2] and ts < prev_write[2]:
+                                    keep_incoming = False
+                            if keep_incoming:
+                                old_v = node_data.get(k)
+                                node_data[k] = copy.deepcopy(v)
+                                prior_writes[k] = (copy.deepcopy(v), dfile.filename, ts)
+                                if old_v != v:
+                                    diffs.append(f"set {k}")
 
                     if ts:
                         node_data["updated_at"] = ts
@@ -537,6 +575,99 @@ def fold_graph_with_deltas(
                         delta_state="added",
                         lineage=[{**lineage_entry, "outcome": "synthetic_collision"}],
                     )
+
+            elif op == "update_edge":
+                existing = folded.edges.get(target_id)
+                if existing is None:
+                    log.outcome = "missing_target"
+                else:
+                    prior_writes = edge_delta_writes.setdefault(target_id, {})
+                    collisions = []
+                    diffs = []
+                    edge_data = existing.data
+
+                    for k, v in payload.items():
+                        if k == "properties" and isinstance(v, dict):
+                            props = edge_data.setdefault("properties", {})
+                            if not isinstance(props, dict):
+                                props = {}
+                                edge_data["properties"] = props
+                            _deep_merge_properties(
+                                props,
+                                v,
+                                prefix="properties",
+                                delta_filename=dfile.filename,
+                                ts=ts,
+                                prior_writes=prior_writes,
+                                collisions=collisions,
+                                diffs=diffs,
+                            )
+                        elif v is None:
+                            if k in {"valid_to", "updated_at", "superseded_by"}:
+                                edge_data[k] = None
+                                diffs.append(f"set {k}=null")
+                            elif k in edge_data and k not in {"id", "record_type", "src", "rel", "dst"}:
+                                del edge_data[k]
+                                diffs.append(f"del {k}")
+                            prior_writes.pop(k, None)
+                        else:
+                            keep_incoming = True
+                            prev_write = prior_writes.get(k)
+                            if (
+                                prev_write is not None
+                                and prev_write[1] != dfile.filename
+                                and prev_write[0] != v
+                            ):
+                                collisions.append((k, prev_write[0], prev_write[1], v, dfile.filename))
+                                if prev_write[2] and ts < prev_write[2]:
+                                    keep_incoming = False
+                            if keep_incoming:
+                                old_v = edge_data.get(k)
+                                edge_data[k] = copy.deepcopy(v)
+                                prior_writes[k] = (copy.deepcopy(v), dfile.filename, ts)
+                                if old_v != v:
+                                    diffs.append(f"set {k}")
+
+                    if ts:
+                        edge_data["updated_at"] = ts
+                    if existing.delta_state == "base":
+                        existing.delta_state = "updated"
+                    log.diff_summary = diffs
+
+                    if collisions:
+                        log.outcome = "collision"
+                        for path, old_val, old_df, new_val, new_df in collisions:
+                            cid = _make_collision_id(
+                                canonical.slug, target_id, f"update_edge_{path}_{seq}_{op_rec.line_no}"
+                            )
+                            log.collision_id = cid
+                            note = (
+                                f"Uncompacted update_edge collision on {target_id}.{path}: "
+                                f"{old_df}={old_val!r} vs {new_df}={new_val!r}; kept latest ({ts})"
+                            )[:240]
+                            folded.conflicts[cid] = MaterializedRecord(
+                                record_type="conflict",
+                                record_id=cid,
+                                data={
+                                    "record_type": "conflict",
+                                    "id": cid,
+                                    "kind": "delta_collision",
+                                    "refs": [target_id],
+                                    "note": note,
+                                    "source": source or dfile.filename,
+                                    "status": "open",
+                                    "created_at": ts,
+                                    "resolved_at": None,
+                                    "resolution_note": None,
+                                    "resolved_by": None,
+                                },
+                                origin_file=dfile.relpath,
+                                origin_line=op_rec.line_no,
+                                delta_state="added",
+                                lineage=[{**lineage_entry, "outcome": "synthetic_collision"}],
+                            )
+
+                    existing.lineage.append({**lineage_entry, "outcome": log.outcome, "diffs": diffs})
 
             elif op == "supersede_edge":
                 existing = folded.edges.get(target_id)

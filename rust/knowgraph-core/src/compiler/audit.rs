@@ -7,12 +7,14 @@ use crate::compiler::fingerprint::RepoInventory;
 use crate::compiler::fold::{symmetric_rels_from_schema, GraphState};
 use crate::compiler::loader::ParseErrorItem;
 use crate::models::{
-    default_edge_types, has_cross_record_alias, validate_record_model, xref_re,
-    DEFAULT_ALLOWED_CONFLICT_KINDS, DEFAULT_ALLOWED_CONFLICT_STATUSES, DEFAULT_ALLOWED_MIMES,
-    DEFAULT_ALLOWED_POLARITY, DEFAULT_ALLOWED_STATUSES, DEFAULT_CHAR_CAP_CONFLICT_NOTE,
-    DEFAULT_CHAR_CAP_DELTA_REASON, DEFAULT_CHAR_CAP_META_SUMMARY, DEFAULT_CHAR_CAP_NODE_SUMMARY,
-    DEFAULT_CHAR_CAP_PROPERTY_STRING, DEFAULT_COMPACTION_DELTA_THRESHOLD, DEFAULT_EVIDENCE_TIERS,
-    DEFAULT_NODE_TYPES, DEFAULT_SOFT_MAX_BYTES, DEFAULT_SOFT_MAX_RECORDS,
+    conflict_id_re, date_re, default_edge_types, edge_id_re, has_cross_record_alias, iso_utc_re,
+    node_id_re, validate_record_model, xref_re, DEFAULT_ALLOWED_AUDIT_STATUSES,
+    DEFAULT_ALLOWED_CONFLICT_KINDS, DEFAULT_ALLOWED_CONFLICT_STATUSES, DEFAULT_ALLOWED_DEATH_TYPES,
+    DEFAULT_ALLOWED_MIMES, DEFAULT_ALLOWED_POLARITY, DEFAULT_ALLOWED_STATUSES,
+    DEFAULT_CHAR_CAP_CONFLICT_NOTE, DEFAULT_CHAR_CAP_DELTA_REASON, DEFAULT_CHAR_CAP_META_SUMMARY,
+    DEFAULT_CHAR_CAP_NODE_SUMMARY, DEFAULT_CHAR_CAP_PROPERTY_STRING,
+    DEFAULT_COMPACTION_DELTA_THRESHOLD, DEFAULT_EVIDENCE_TIERS, DEFAULT_NODE_TYPES,
+    DEFAULT_SOFT_MAX_BYTES, DEFAULT_SOFT_MAX_RECORDS,
 };
 
 fn walk_strings(val: &Value, prefix: &str, out: &mut Vec<(String, String)>) {
@@ -368,6 +370,70 @@ pub fn audit_graph_state(
             }
         }
     }
+    // P2-2: Duplicate base IDs & unexpected/extra record types in graphs/<slug>.jsonl
+    for (rt, dup_id, line_no, origin_file) in &state.duplicate_base_ids {
+        findings.push(finding(
+            "duplicate_record_id",
+            "warn",
+            slug,
+            format!("Duplicate {rt} id '{dup_id}' in {origin_file}:{line_no} (later record overwrote earlier)"),
+            Some(dup_id),
+            Some(rt),
+            Some(origin_file),
+            Some(*line_no),
+            None,
+        ));
+    }
+    for (rt, line_no, origin_file) in &state.other_records {
+        let msg = if rt == "_meta" {
+            format!("Extra _meta record at {origin_file}:{line_no} ignored")
+        } else {
+            format!("Unexpected record_type '{rt}' at {origin_file}:{line_no}")
+        };
+        findings.push(finding(
+            "unexpected_record_type",
+            "warn",
+            slug,
+            msg,
+            None,
+            Some(rt),
+            Some(origin_file),
+            Some(*line_no),
+            None,
+        ));
+    }
+    // P2-5: _meta internal count drift (canonical mode only; folded mode recomputes counts)
+    if state.mode == "canonical" {
+        let mut meta_diffs = Vec::new();
+        if let Some(n) = state.meta.data.get("node_count").and_then(|v| v.as_u64()) {
+            if n as usize != state.nodes.len() {
+                meta_diffs.push(format!("node_count: meta={n} vs actual={}", state.nodes.len()));
+            }
+        }
+        if let Some(e) = state.meta.data.get("edge_count").and_then(|v| v.as_u64()) {
+            if e as usize != state.edges.len() {
+                meta_diffs.push(format!("edge_count: meta={e} vs actual={}", state.edges.len()));
+            }
+        }
+        if let Some(c) = state.meta.data.get("conflict_count").and_then(|v| v.as_u64()) {
+            if c as usize != state.conflicts.len() {
+                meta_diffs.push(format!("conflict_count: meta={c} vs actual={}", state.conflicts.len()));
+            }
+        }
+        if !meta_diffs.is_empty() {
+            findings.push(finding(
+                "meta_count_drift",
+                "info",
+                slug,
+                format!("_meta count drift for {slug} ({})", meta_diffs.join("; ")),
+                Some("_meta"),
+                Some("_meta"),
+                Some(&state.meta.origin_file),
+                Some(state.meta.origin_line),
+                None,
+            ));
+        }
+    }
 
     let mut incident_counts: HashMap<&str, usize> =
         state.nodes.keys().map(|k| (k.as_str(), 0)).collect();
@@ -536,6 +602,106 @@ pub fn audit_graph_state(
                         }
                     }
                 }
+            }
+            // P3-1: audit_status & death_type enum validation + dead-idea lint
+            let audit_st = props.get("audit_status").and_then(|v| v.as_str()).unwrap_or("");
+            if !audit_st.is_empty() && !DEFAULT_ALLOWED_AUDIT_STATUSES.contains(&audit_st) {
+                findings.push(finding(
+                    "invalid_enum_value",
+                    "warn",
+                    slug,
+                    format!("Node {nid} has invalid properties.audit_status '{audit_st}'"),
+                    Some(nid),
+                    Some("node"),
+                    Some(&nrec.origin_file),
+                    Some(nrec.origin_line),
+                    None,
+                ));
+            }
+            let death_type = props.get("death_type").and_then(|v| v.as_str()).unwrap_or("");
+            if !death_type.is_empty() && !DEFAULT_ALLOWED_DEATH_TYPES.contains(&death_type) {
+                findings.push(finding(
+                    "invalid_enum_value",
+                    "warn",
+                    slug,
+                    format!("Node {nid} has invalid properties.death_type '{death_type}'"),
+                    Some(nid),
+                    Some("node"),
+                    Some(&nrec.origin_file),
+                    Some(nrec.origin_line),
+                    None,
+                ));
+            } else if audit_st == "dead" && death_type.is_empty() {
+                findings.push(finding(
+                    "missing_death_type",
+                    "info",
+                    slug,
+                    format!("Node {nid} has audit_status='dead' without properties.death_type (fundamental|circumstantial)"),
+                    Some(nid),
+                    Some("node"),
+                    Some(&nrec.origin_file),
+                    Some(nrec.origin_line),
+                    None,
+                ));
+            }
+        }
+        // P2-4: Node ID & bitemporal date format checks
+        if !node_id_re().is_match(nid) {
+            findings.push(finding(
+                "invalid_id_format",
+                "warn",
+                slug,
+                format!("Node id '{nid}' does not match <type>:<lowercase_snake_case>"),
+                Some(nid),
+                Some("node"),
+                Some(&nrec.origin_file),
+                Some(nrec.origin_line),
+                None,
+            ));
+        }
+        if let Some(vf) = d.get("valid_from").and_then(|v| v.as_str()) {
+            if !vf.is_empty() && !date_re().is_match(vf) {
+                findings.push(finding(
+                    "invalid_date_format",
+                    "warn",
+                    slug,
+                    format!("Node {nid} valid_from '{vf}' does not match YYYY-MM-DD"),
+                    Some(nid),
+                    Some("node"),
+                    Some(&nrec.origin_file),
+                    Some(nrec.origin_line),
+                    None,
+                ));
+            }
+        }
+        if let Some(vt) = d.get("valid_to").and_then(|v| v.as_str()) {
+            if !vt.is_empty() && !date_re().is_match(vt) {
+                findings.push(finding(
+                    "invalid_date_format",
+                    "warn",
+                    slug,
+                    format!("Node {nid} valid_to '{vt}' does not match YYYY-MM-DD"),
+                    Some(nid),
+                    Some("node"),
+                    Some(&nrec.origin_file),
+                    Some(nrec.origin_line),
+                    None,
+                ));
+            }
+        }
+        if let Some(ra) = d.get("recorded_at").and_then(|v| v.as_str()) {
+            if !ra.is_empty() && !iso_utc_re().is_match(ra) {
+                findings.push(finding(
+                    "invalid_date_format",
+                    "warn",
+                    slug,
+                    format!("Node {nid} recorded_at '{ra}' does not match ISO-8601 UTC"),
+                    Some(nid),
+                    Some("node"),
+                    Some(&nrec.origin_file),
+                    Some(nrec.origin_line),
+                    None,
+                ));
             }
         }
 
@@ -753,6 +919,112 @@ pub fn audit_graph_state(
             ));
         }
 
+        // P3-1: Soft RoT info lints for isomorphic_to and refuted edges
+        if rel == "isomorphic_to" {
+            let holds = props
+                .and_then(|p| p.get("holds_where"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let breaks = props
+                .and_then(|p| p.get("breaks_where"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if holds.is_empty() || breaks.is_empty() {
+                findings.push(finding(
+                    "isomorphic_missing_bounds",
+                    "info",
+                    slug,
+                    format!("isomorphic_to edge {eid} should include properties.holds_where and properties.breaks_where"),
+                    Some(eid),
+                    Some("edge"),
+                    Some(&erec.origin_file),
+                    Some(erec.origin_line),
+                    None,
+                ));
+            }
+        }
+        if epol == "refuted" {
+            let excerpt = props
+                .and_then(|p| p.get("evidence_excerpt"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if excerpt.is_empty() {
+                findings.push(finding(
+                    "refuted_missing_evidence_excerpt",
+                    "info",
+                    slug,
+                    format!("Refuted edge {eid} should include properties.evidence_excerpt"),
+                    Some(eid),
+                    Some("edge"),
+                    Some(&erec.origin_file),
+                    Some(erec.origin_line),
+                    None,
+                ));
+            }
+        }
+        // P2-4: Edge ID & bitemporal date format checks
+        if !edge_id_re().is_match(eid) {
+            findings.push(finding(
+                "invalid_id_format",
+                "warn",
+                slug,
+                format!("Edge id '{eid}' does not match edge:<src>__<rel>__<dst>__<YYYY-MM-DD>"),
+                Some(eid),
+                Some("edge"),
+                Some(&erec.origin_file),
+                Some(erec.origin_line),
+                None,
+            ));
+        }
+        if let Some(vf) = d.get("valid_from").and_then(|v| v.as_str()) {
+            if !vf.is_empty() && !date_re().is_match(vf) {
+                findings.push(finding(
+                    "invalid_date_format",
+                    "warn",
+                    slug,
+                    format!("Edge {eid} valid_from '{vf}' does not match YYYY-MM-DD"),
+                    Some(eid),
+                    Some("edge"),
+                    Some(&erec.origin_file),
+                    Some(erec.origin_line),
+                    None,
+                ));
+            }
+        }
+        if let Some(vt) = d.get("valid_to").and_then(|v| v.as_str()) {
+            if !vt.is_empty() && !date_re().is_match(vt) {
+                findings.push(finding(
+                    "invalid_date_format",
+                    "warn",
+                    slug,
+                    format!("Edge {eid} valid_to '{vt}' does not match YYYY-MM-DD"),
+                    Some(eid),
+                    Some("edge"),
+                    Some(&erec.origin_file),
+                    Some(erec.origin_line),
+                    None,
+                ));
+            }
+        }
+        if let Some(ra) = d.get("recorded_at").and_then(|v| v.as_str()) {
+            if !ra.is_empty() && !iso_utc_re().is_match(ra) {
+                findings.push(finding(
+                    "invalid_date_format",
+                    "warn",
+                    slug,
+                    format!("Edge {eid} recorded_at '{ra}' does not match ISO-8601 UTC"),
+                    Some(eid),
+                    Some("edge"),
+                    Some(&erec.origin_file),
+                    Some(erec.origin_line),
+                    None,
+                ));
+            }
+        }
+
         if let Some(p) = props {
             let mut strs = Vec::new();
             walk_strings(p, "properties", &mut strs);
@@ -940,10 +1212,68 @@ pub fn audit_graph_state(
                 None,
             ));
         }
+        // P2-4: Conflict ID & created_at format checks
+        if !conflict_id_re().is_match(cid) {
+            findings.push(finding(
+                "invalid_id_format",
+                "warn",
+                slug,
+                format!("Conflict id '{cid}' does not match conflict:<lowercase_snake_case>"),
+                Some(cid),
+                Some("conflict"),
+                Some(&crec.origin_file),
+                Some(crec.origin_line),
+                None,
+            ));
+        }
+        if let Some(ca) = d.get("created_at").and_then(|v| v.as_str()) {
+            if !ca.is_empty() && !iso_utc_re().is_match(ca) {
+                findings.push(finding(
+                    "invalid_date_format",
+                    "warn",
+                    slug,
+                    format!("Conflict {cid} created_at '{ca}' does not match ISO-8601 UTC"),
+                    Some(cid),
+                    Some("conflict"),
+                    Some(&crec.origin_file),
+                    Some(crec.origin_line),
+                    None,
+                ));
+            }
+        }
     }
 
-    // 6. Delta meta summary, reason char caps, :: alias & backlog
+    // 6. Delta meta header, summary, reason char caps, :: alias & backlog
     for pdelta in &state.processed_deltas {
+        // P2-3: Detect missing or misplaced _delta_meta header
+        if pdelta.meta_missing {
+            findings.push(finding(
+                "missing_delta_meta",
+                "warn",
+                slug,
+                format!("Delta file {} is missing _delta_meta header line", pdelta.filename),
+                Some("_delta_meta"),
+                Some("_delta_meta"),
+                Some(&pdelta.relpath),
+                None,
+                None,
+            ));
+        } else if pdelta.meta_line > 1 {
+            findings.push(finding(
+                "delta_meta_misplaced",
+                "info",
+                slug,
+                format!(
+                    "_delta_meta in {} appears on line {} instead of line 1",
+                    pdelta.filename, pdelta.meta_line
+                ),
+                Some("_delta_meta"),
+                Some("_delta_meta"),
+                Some(&pdelta.relpath),
+                Some(pdelta.meta_line),
+                None,
+            ));
+        }
         let dmeta_summary = pdelta
             .meta
             .get("summary")
@@ -1183,9 +1513,15 @@ pub fn audit_repository(
         if !allowed_mimes.contains(&st.mime_type) {
             let mut sorted: Vec<&String> = allowed_mimes.iter().collect();
             sorted.sort();
+            // P3-2: Drive/Python uploaders sometimes default .jsonl to octet-stream; warn rather than hard-fail.
+            let sev = if st.relpath.ends_with(".jsonl") && st.mime_type == "application/octet-stream" {
+                "warn"
+            } else {
+                "fail"
+            };
             findings.push(finding(
                 "mime_violation",
-                "fail",
+                sev,
                 "__repo__",
                 format!("MIME violation on {}: '{}' not in {:?}", st.relpath, st.mime_type, sorted),
                 None,

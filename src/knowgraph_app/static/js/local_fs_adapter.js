@@ -160,7 +160,8 @@ export async function readKnowledgeGraphFile(rootHandle, relativePath) {
 function parseJsonlRecords(text, relpath) {
   const records = [];
   const errors = [];
-  const lines = String(text || "").split(/\r?\n/);
+  const cleaned = String(text || "").replace(/^\uFEFF/, "");
+  const lines = cleaned.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
     const trimmed = lines[i].trim();
     if (!trimmed) continue;
@@ -231,62 +232,488 @@ function computeCircularPositions(ids, radiusBase = 220) {
   return pos;
 }
 
-function applyDeltaOps(nodesMap, edgesMap, conflictsMap, deltaOps, relpath) {
+const SET_UNION_ARRAY_KEYS = new Set(["aliases", "tags", "xrefs"]);
+const DEFAULT_SYMMETRIC_RELS = new Set([
+  "contradicts",
+  "isomorphic_to",
+  "related_to",
+  "interacts_with",
+  "alternative_to",
+  "same_as_candidate",
+]);
+
+function getSymmetricRels(rawSchema) {
+  const ed = rawSchema?.edge_directionality;
+  if (!ed || typeof ed !== "object") return DEFAULT_SYMMETRIC_RELS;
+  const out = new Set();
+  for (const [rel, spec] of Object.entries(ed)) {
+    if (spec && typeof spec === "object" && spec.dir === "symmetric") {
+      out.add(rel);
+    }
+  }
+  return out.size > 0 ? out : DEFAULT_SYMMETRIC_RELS;
+}
+
+function stableJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(value[k])}`).join(",")}}`;
+}
+
+function recordsEquivalent(a, b) {
+  const strip = (obj) => {
+    const out = {};
+    for (const [k, v] of Object.entries(obj || {})) {
+      if (k !== "updated_at" && k !== "recorded_at") out[k] = v;
+    }
+    return out;
+  };
+  return stableJson(strip(a)) === stableJson(strip(b));
+}
+
+function setUnionList(existing, incoming) {
+  const out = Array.isArray(existing) ? existing.slice() : [];
+  const seen = new Set(out.map(stableJson));
+  for (const item of incoming) {
+    const key = stableJson(item);
+    if (!seen.has(key)) {
+      out.push(item);
+      seen.add(key);
+    }
+  }
+  return out;
+}
+
+function dateFromIso(ts) {
+  if (typeof ts === "string" && ts.length >= 10 && ts[4] === "-" && ts[7] === "-") {
+    return ts.slice(0, 10);
+  }
+  return String(ts || "");
+}
+
+function canonicalizeSymmetricEdge(edge, symmetricRels) {
+  const rel = edge?.rel;
+  const src = edge?.src;
+  const dst = edge?.dst;
+  if (symmetricRels.has(rel) && typeof src === "string" && typeof dst === "string" && src > dst) {
+    edge.src = dst;
+    edge.dst = src;
+    if (typeof edge.id === "string") {
+      const oldPrefix = `edge:${src}__${rel}__${dst}__`;
+      const newPrefix = `edge:${dst}__${rel}__${src}__`;
+      if (edge.id.startsWith(oldPrefix)) {
+        edge.id = newPrefix + edge.id.slice(oldPrefix.length);
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function makeLocalCollisionId(slug, targetId, suffix) {
+  const safe = String(targetId || "item")
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, "_")
+    .slice(0, 36);
+  const sfx = String(suffix || "").replace(/[^a-z0-9_]/g, "_").slice(0, 24);
+  return `conflict:delta_collision_${safe}_${sfx}`;
+}
+
+function deepMergeProperties(target, patch, prefix, filename, ts, priorWrites, collisions, diffs) {
+  for (const [key, val] of Object.entries(patch || {})) {
+    const path = prefix ? `${prefix}.${key}` : key;
+    if (val === null) {
+      if (Object.prototype.hasOwnProperty.call(target, key)) {
+        delete target[key];
+        diffs.push(`del ${path}`);
+      }
+      priorWrites.delete(path);
+      continue;
+    }
+    if (
+      val &&
+      typeof val === "object" &&
+      !Array.isArray(val) &&
+      target[key] &&
+      typeof target[key] === "object" &&
+      !Array.isArray(target[key])
+    ) {
+      deepMergeProperties(target[key], val, path, filename, ts, priorWrites, collisions, diffs);
+      continue;
+    }
+    if (SET_UNION_ARRAY_KEYS.has(key) && Array.isArray(val)) {
+      const prev = Array.isArray(target[key]) ? target[key] : [];
+      const merged = setUnionList(prev, val);
+      if (merged.length !== prev.length) {
+        target[key] = merged;
+        diffs.push(`union ${path} (+${merged.length - prev.length})`);
+      }
+      continue;
+    }
+    let keepIncoming = true;
+    const prevWrite = priorWrites.get(path);
+    if (prevWrite && prevWrite.filename !== filename && stableJson(prevWrite.val) !== stableJson(val)) {
+      collisions.push({ path, oldVal: prevWrite.val, oldDf: prevWrite.filename, newVal: val, newDf: filename });
+      if (prevWrite.ts && ts < prevWrite.ts) keepIncoming = false;
+    }
+    if (keepIncoming) {
+      const oldV = target[key];
+      target[key] = structuredClone(val);
+      priorWrites.set(path, { val: structuredClone(val), filename, ts });
+      if (stableJson(oldV) !== stableJson(val)) diffs.push(`set ${path}`);
+    }
+  }
+}
+
+function applyUpdateRecord(
+  existing,
+  targetId,
+  payload,
+  protectedKeys,
+  nullableKeys,
+  allowSetUnion,
+  priorWrites,
+  slug,
+  filename,
+  relpath,
+  seq,
+  lineNo,
+  ts,
+  source,
+  conflictsMap,
+  opKind
+) {
+  const rec = existing.record;
+  const collisions = [];
+  const diffs = [];
+  for (const [k, v] of Object.entries(payload || {})) {
+    if (k === "properties" && v && typeof v === "object" && !Array.isArray(v)) {
+      if (!rec.properties || typeof rec.properties !== "object" || Array.isArray(rec.properties)) {
+        rec.properties = {};
+      }
+      deepMergeProperties(rec.properties, v, "properties", filename, ts, priorWrites, collisions, diffs);
+      continue;
+    }
+    if (allowSetUnion && SET_UNION_ARRAY_KEYS.has(k) && Array.isArray(v)) {
+      const curList = Array.isArray(rec[k]) ? rec[k] : [];
+      const merged = setUnionList(curList, v);
+      if (merged.length !== curList.length) {
+        rec[k] = merged;
+        diffs.push(`union ${k} (+${merged.length - curList.length})`);
+      }
+      continue;
+    }
+    if (v === null) {
+      if (nullableKeys.has(k)) {
+        rec[k] = null;
+        diffs.push(`set ${k}=null`);
+      } else if (!protectedKeys.has(k) && Object.prototype.hasOwnProperty.call(rec, k)) {
+        delete rec[k];
+        diffs.push(`del ${k}`);
+      }
+      priorWrites.delete(k);
+      continue;
+    }
+    let keepIncoming = true;
+    const prevWrite = priorWrites.get(k);
+    if (prevWrite && prevWrite.filename !== filename && stableJson(prevWrite.val) !== stableJson(v)) {
+      collisions.push({ path: k, oldVal: prevWrite.val, oldDf: prevWrite.filename, newVal: v, newDf: filename });
+      if (prevWrite.ts && ts < prevWrite.ts) keepIncoming = false;
+    }
+    if (keepIncoming) {
+      const oldV = rec[k];
+      rec[k] = structuredClone(v);
+      priorWrites.set(k, { val: structuredClone(v), filename, ts });
+      if (stableJson(oldV) !== stableJson(v)) diffs.push(`set ${k}`);
+    }
+  }
+  if (ts) rec.updated_at = ts;
+  if (existing.delta_state === "base") existing.delta_state = "updated";
+  let collisionId = null;
+  if (collisions.length > 0) {
+    for (const c of collisions) {
+      collisionId = makeLocalCollisionId(slug, targetId, `${opKind}_${c.path}_${seq}_${lineNo}`);
+      conflictsMap.set(collisionId, {
+        record: {
+          record_type: "conflict",
+          id: collisionId,
+          kind: "delta_collision",
+          refs: [targetId],
+          note: `Uncompacted ${opKind} collision on ${targetId}.${c.path}: ${c.oldDf}=${JSON.stringify(c.oldVal)} vs ${c.newDf}=${JSON.stringify(c.newVal)}; kept latest (${ts})`.slice(0, 240),
+          source: source || filename,
+          status: "open",
+          created_at: ts,
+          resolved_at: null,
+          resolution_note: null,
+          resolved_by: null,
+        },
+        delta_state: "added",
+        origin_file: relpath,
+        origin_line: lineNo,
+      });
+    }
+  }
+  return { outcome: collisions.length > 0 ? "collision" : "applied", collisionId, diffs };
+}
+
+function applyDeltaOps(
+  slug,
+  nodesMap,
+  edgesMap,
+  conflictsMap,
+  deltaOps,
+  filename,
+  relpath,
+  seq,
+  dMeta,
+  symmetricRels,
+  nodeDeltaWrites,
+  edgeDeltaWrites
+) {
+  const outcomes = [];
   for (const rec of deltaOps) {
     const d = rec.data || {};
     const op = String(d.op || "");
     const targetId = String(d.target_id || "");
-    const payload = d.data && typeof d.data === "object" ? d.data : {};
+    const reason = String(d.reason || "");
+    const source = String(d.source || "");
+    const ts = String(d.ts || dMeta?.created_at || "");
+    const payload = d.data && typeof d.data === "object" && !Array.isArray(d.data) ? structuredClone(d.data) : {};
+
+    let outcome = "applied";
+    let collisionId = null;
+    let diffSummary = [];
+
     if (op === "add_node") {
-      const nid = String(payload.id || targetId);
-      if (nid && !nodesMap.has(nid)) {
+      const nodeObj = { record_type: "node", id: targetId, ...payload };
+      const nid = String(nodeObj.id || targetId);
+      if (!nodesMap.has(nid)) {
         nodesMap.set(nid, {
-          record: { record_type: "node", id: nid, ...payload },
+          record: nodeObj,
+          delta_state: "added",
+          origin_file: relpath,
+          origin_line: rec.line_no,
+        });
+        diffSummary = [`added node ${nid}`];
+      } else if (recordsEquivalent(nodesMap.get(nid).record, nodeObj)) {
+        outcome = "noop_duplicate";
+      } else {
+        outcome = "collision";
+        collisionId = makeLocalCollisionId(slug, nid, `add_node_${seq}_${rec.line_no}`);
+        conflictsMap.set(collisionId, {
+          record: {
+            record_type: "conflict",
+            id: collisionId,
+            kind: "delta_collision",
+            refs: [nid],
+            note: `add_node collision on ${nid} in ${filename}:${rec.line_no}; existing node retained`.slice(0, 240),
+            source: source || filename,
+            status: "open",
+            created_at: ts,
+            resolved_at: null,
+            resolution_note: null,
+            resolved_by: null,
+          },
           delta_state: "added",
           origin_file: relpath,
           origin_line: rec.line_no,
         });
       }
-    } else if (op === "update_node" && nodesMap.has(targetId)) {
+    } else if (op === "update_node") {
       const existing = nodesMap.get(targetId);
-      existing.record = { ...existing.record, ...payload };
-      if (existing.delta_state === "base") existing.delta_state = "updated";
+      if (!existing) {
+        outcome = "missing_target";
+      } else {
+        if (!nodeDeltaWrites.has(targetId)) nodeDeltaWrites.set(targetId, new Map());
+        const res = applyUpdateRecord(
+          existing,
+          targetId,
+          payload,
+          new Set(["id", "record_type", "type", "label"]),
+          new Set(["valid_to", "updated_at"]),
+          true,
+          nodeDeltaWrites.get(targetId),
+          slug,
+          filename,
+          relpath,
+          seq,
+          rec.line_no,
+          ts,
+          source,
+          conflictsMap,
+          "update_node"
+        );
+        outcome = res.outcome;
+        collisionId = res.collisionId;
+        diffSummary = res.diffs;
+      }
     } else if (op === "add_edge") {
-      const eid = String(payload.id || targetId);
-      if (eid && !edgesMap.has(eid)) {
+      const edgeObj = { record_type: "edge", id: targetId, ...payload };
+      const swapped = canonicalizeSymmetricEdge(edgeObj, symmetricRels);
+      const eid = String(edgeObj.id || targetId);
+      if (!edgesMap.has(eid)) {
         edgesMap.set(eid, {
-          record: { record_type: "edge", id: eid, ...payload },
+          record: edgeObj,
+          delta_state: "added",
+          origin_file: relpath,
+          origin_line: rec.line_no,
+        });
+        diffSummary = [swapped ? `added edge ${eid} (canonicalized src<dst)` : `added edge ${eid}`];
+      } else if (recordsEquivalent(edgesMap.get(eid).record, edgeObj)) {
+        outcome = "noop_duplicate";
+      } else {
+        outcome = "collision";
+        collisionId = makeLocalCollisionId(slug, eid, `add_edge_${seq}_${rec.line_no}`);
+        conflictsMap.set(collisionId, {
+          record: {
+            record_type: "conflict",
+            id: collisionId,
+            kind: "delta_collision",
+            refs: [eid],
+            note: `add_edge collision on ${eid} in ${filename}:${rec.line_no}; existing edge retained`.slice(0, 240),
+            source: source || filename,
+            status: "open",
+            created_at: ts,
+            resolved_at: null,
+            resolution_note: null,
+            resolved_by: null,
+          },
           delta_state: "added",
           origin_file: relpath,
           origin_line: rec.line_no,
         });
       }
-    } else if ((op === "supersede_edge" || op === "retract_edge") && edgesMap.has(targetId)) {
+    } else if (op === "update_edge") {
       const existing = edgesMap.get(targetId);
-      existing.record = {
-        ...existing.record,
-        status: op === "supersede_edge" ? "superseded" : "retracted",
-      };
-      if (existing.delta_state === "base") existing.delta_state = "status_changed";
+      if (!existing) {
+        outcome = "missing_target";
+      } else {
+        if (!edgeDeltaWrites.has(targetId)) edgeDeltaWrites.set(targetId, new Map());
+        const res = applyUpdateRecord(
+          existing,
+          targetId,
+          payload,
+          new Set(["id", "record_type", "src", "rel", "dst"]),
+          new Set(["valid_to", "updated_at", "superseded_by"]),
+          false,
+          edgeDeltaWrites.get(targetId),
+          slug,
+          filename,
+          relpath,
+          seq,
+          rec.line_no,
+          ts,
+          source,
+          conflictsMap,
+          "update_edge"
+        );
+        outcome = res.outcome;
+        collisionId = res.collisionId;
+        diffSummary = res.diffs;
+      }
+    } else if (op === "supersede_edge") {
+      const existing = edgesMap.get(targetId);
+      if (!existing) {
+        outcome = "missing_target";
+      } else {
+        const supBy = payload.new_edge_id ?? payload.superseded_by ?? null;
+        existing.record.status = "superseded";
+        existing.record.valid_to = typeof payload.valid_to === "string" ? payload.valid_to : dateFromIso(ts);
+        existing.record.superseded_by = supBy;
+        if (ts) existing.record.updated_at = ts;
+        existing.delta_state = "status_changed";
+        diffSummary = [`status=superseded, superseded_by=${supBy || ""}`];
+      }
+    } else if (op === "retract_edge") {
+      const existing = edgesMap.get(targetId);
+      if (!existing) {
+        outcome = "missing_target";
+      } else {
+        existing.record.status = "retracted";
+        existing.record.valid_to = typeof payload.valid_to === "string" ? payload.valid_to : dateFromIso(ts);
+        if (ts) existing.record.updated_at = ts;
+        if (!existing.record.properties || typeof existing.record.properties !== "object") {
+          existing.record.properties = {};
+        }
+        existing.record.properties.retraction_reason = reason;
+        existing.delta_state = "status_changed";
+        diffSummary = ["status=retracted"];
+      }
     } else if (op === "flag_conflict") {
-      const cid = String(payload.id || targetId);
-      if (cid) {
+      const confObj = {
+        record_type: "conflict",
+        id: targetId,
+        status: "open",
+        created_at: ts,
+        source,
+        note: reason,
+        ...payload,
+      };
+      const cid = String(confObj.id || targetId);
+      if (!conflictsMap.has(cid)) {
         conflictsMap.set(cid, {
-          record: { record_type: "conflict", id: cid, status: "open", ...payload },
+          record: confObj,
+          delta_state: "added",
+          origin_file: relpath,
+          origin_line: rec.line_no,
+        });
+        diffSummary = [`flagged conflict ${cid}`];
+      } else if (recordsEquivalent(conflictsMap.get(cid).record, confObj)) {
+        outcome = "noop_duplicate";
+      } else {
+        outcome = "collision";
+        collisionId = makeLocalCollisionId(slug, cid, `flag_conflict_${seq}_${rec.line_no}`);
+        conflictsMap.set(collisionId, {
+          record: {
+            record_type: "conflict",
+            id: collisionId,
+            kind: "delta_collision",
+            refs: [cid],
+            note: `flag_conflict collision on ${cid} in ${filename}:${rec.line_no}; existing conflict retained`.slice(0, 240),
+            source: source || filename,
+            status: "open",
+            created_at: ts,
+            resolved_at: null,
+            resolution_note: null,
+            resolved_by: null,
+          },
           delta_state: "added",
           origin_file: relpath,
           origin_line: rec.line_no,
         });
       }
-    } else if (op === "resolve_conflict" && conflictsMap.has(targetId)) {
+    } else if (op === "resolve_conflict") {
       const existing = conflictsMap.get(targetId);
-      existing.record = {
-        ...existing.record,
-        status: String(payload.status || "resolved"),
-      };
-      if (existing.delta_state === "base") existing.delta_state = "status_changed";
+      if (!existing) {
+        outcome = "missing_target";
+      } else {
+        const newStatus = String(payload.status || "resolved");
+        existing.record.status = newStatus;
+        existing.record.resolved_at = ts;
+        existing.record.resolution_note = reason || payload.resolution_note || null;
+        existing.record.resolved_by = source || payload.resolved_by || null;
+        existing.delta_state = "status_changed";
+        diffSummary = [`conflict status=${newStatus}`];
+      }
+    } else {
+      outcome = "invalid";
     }
+
+    outcomes.push({
+      line: rec.line_no,
+      op,
+      target_id: targetId,
+      outcome,
+      reason,
+      source,
+      ts,
+      data: payload,
+      collision_id: collisionId,
+      diff_summary: diffSummary,
+    });
   }
+  return outcomes;
 }
 
 /**
@@ -410,39 +837,59 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
     }
 
     const foldedNodes = new Map(
-      Array.from(canonicalNodes.entries()).map(([k, v]) => [k, { ...v, record: { ...v.record } }])
+      Array.from(canonicalNodes.entries()).map(([k, v]) => [k, { ...v, record: structuredClone(v.record) }])
     );
     const foldedEdges = new Map(
-      Array.from(canonicalEdges.entries()).map(([k, v]) => [k, { ...v, record: { ...v.record } }])
+      Array.from(canonicalEdges.entries()).map(([k, v]) => [k, { ...v, record: structuredClone(v.record) }])
     );
     const foldedConflicts = new Map(
-      Array.from(canonicalConflicts.entries()).map(([k, v]) => [k, { ...v, record: { ...v.record } }])
+      Array.from(canonicalConflicts.entries()).map(([k, v]) => [k, { ...v, record: structuredClone(v.record) }])
     );
 
-    const parsedDeltas = [];
-    for (let dIdx = 0; dIdx < dList.length; dIdx += 1) {
-      const df = dList[dIdx];
+    const symmetricRels = getSymmetricRels(rawSchema);
+    const nodeDeltaWrites = new Map();
+    const edgeDeltaWrites = new Map();
+
+    // Parse all deltas first so we can sort strictly by (_delta_meta.created_at ASC, filename ASC)
+    const preParsedDeltas = [];
+    for (const df of dList) {
       const dText = await readLocalFileText(df.handle);
       rawFilesByRelpath.set(df.path, dText);
       const { records, errors } = parseJsonlRecords(dText, df.path);
       parseErrorsAll.push(...errors);
       const dMeta = records.find((r) => r.data.record_type === "_delta_meta")?.data || {};
       const ops = records.filter((r) => r.data.record_type === "delta");
-      applyDeltaOps(foldedNodes, foldedEdges, foldedConflicts, ops, df.path);
+      preParsedDeltas.push({ df, dMeta, ops });
+    }
+    preParsedDeltas.sort((a, b) => {
+      const ca = String(a.dMeta?.created_at || "");
+      const cb = String(b.dMeta?.created_at || "");
+      if (ca !== cb) return ca < cb ? -1 : 1;
+      return a.df.filename < b.df.filename ? -1 : a.df.filename > b.df.filename ? 1 : 0;
+    });
+
+    const parsedDeltas = [];
+    for (let dIdx = 0; dIdx < preParsedDeltas.length; dIdx += 1) {
+      const { df, dMeta, ops } = preParsedDeltas[dIdx];
+      const outcomes = applyDeltaOps(
+        slug,
+        foldedNodes,
+        foldedEdges,
+        foldedConflicts,
+        ops,
+        df.filename,
+        df.path,
+        dIdx + 1,
+        dMeta,
+        symmetricRels,
+        nodeDeltaWrites,
+        edgeDeltaWrites
+      );
       parsedDeltas.push({
         delta_seq: dIdx + 1,
         filename: df.filename,
         meta: dMeta,
-        ops: ops.map((o) => ({
-          line: o.line_no,
-          op: o.data.op || "",
-          target_id: o.data.target_id || "",
-          outcome: "applied",
-          reason: o.data.reason || "",
-          source: o.data.source || "",
-          ts: o.data.ts || "",
-          data: o.data.data || {},
-        })),
+        ops: outcomes,
       });
     }
     deltasBySlug.set(slug, parsedDeltas);

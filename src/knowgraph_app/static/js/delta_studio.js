@@ -46,6 +46,16 @@ const OP_TEMPLATES = {
       evidence_tier: "user_assertion",
     },
   },
+  update_edge: {
+    op: "update_edge",
+    target_id: "edge:old_src__uses__old_dst__2026-01-01",
+    reason: "Mark edge disputed while contradictory evidence is open",
+    source: "user:delta-studio",
+    data: {
+      status: "disputed",
+      properties: { conditions: "regime under review" },
+    },
+  },
   supersede_edge: {
     op: "supersede_edge",
     target_id: "edge:old_src__uses__old_dst__2026-01-01",

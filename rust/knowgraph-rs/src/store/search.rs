@@ -30,20 +30,139 @@ pub struct SearchIndex {
     avg_doc_len: f64,
 }
 
-fn tokenize(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            for lc in ch.to_lowercase() {
-                cur.push(lc);
+fn s8_abbrev_expansion(token: &str) -> Option<&'static str> {
+    match token {
+        "bc" => Some("because"),
+        "eg" => Some("example"),
+        "cfg" => Some("config"),
+        "env" => Some("environment"),
+        "db" => Some("database"),
+        "fn" => Some("function"),
+        "param" => Some("parameter"),
+        "repo" => Some("repository"),
+        "msg" => Some("message"),
+        "doc" => Some("document"),
+        "dir" => Some("directory"),
+        "max" => Some("maximum"),
+        "min" => Some("minimum"),
+        "avg" => Some("average"),
+        "vs" => Some("versus"),
+        "btw" => Some("between"),
+        "conc" => Some("concentration"),
+        "regex" => Some("regular"),
+        "async" => Some("asynchronous"),
+        _ => None,
+    }
+}
+
+fn push_pascal_parts(raw: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    let mut start = 0usize;
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let cur = chars[i];
+        let next = chars.get(i + 1).copied();
+        let lower_to_upper = (prev.is_lowercase() || prev.is_ascii_digit()) && cur.is_uppercase();
+        let acronym_end =
+            prev.is_uppercase() && cur.is_uppercase() && next.is_some_and(|n| n.is_lowercase());
+        if lower_to_upper || acronym_end {
+            let seg: String = chars[start..i].iter().collect();
+            let lc = seg.to_lowercase();
+            if !lc.is_empty() {
+                out.push(lc);
             }
-        } else if !cur.is_empty() {
-            tokens.push(std::mem::take(&mut cur));
+            start = i;
         }
     }
+    let seg: String = chars[start..].iter().collect();
+    let lc = seg.to_lowercase();
+    if !lc.is_empty() {
+        out.push(lc);
+    }
+}
+
+fn flush_raw_token(raw: &str, tokens: &mut Vec<String>) {
+    if raw.is_empty() {
+        return;
+    }
+    let lowered = raw.to_lowercase();
+    if lowered == "w/o" {
+        tokens.push("w/o".to_string());
+        tokens.push("without".to_string());
+        return;
+    }
+    if lowered == "w/" {
+        tokens.push("w/".to_string());
+        tokens.push("with".to_string());
+        return;
+    }
+    let mut emitted: Vec<String> = Vec::new();
+    emitted.push(lowered.clone());
+    // Split snake_case segments and PascalCase/camelCase boundaries inside each segment.
+    if raw.contains('_') {
+        for part in raw.split('_').filter(|p| !p.is_empty()) {
+            let part_lc = part.to_lowercase();
+            if part_lc != lowered {
+                emitted.push(part_lc);
+            }
+            let mut sub = Vec::new();
+            push_pascal_parts(part, &mut sub);
+            if sub.len() > 1 {
+                emitted.extend(sub);
+            }
+        }
+    } else {
+        let mut sub = Vec::new();
+        push_pascal_parts(raw, &mut sub);
+        if sub.len() > 1 {
+            emitted.extend(sub);
+        }
+    }
+    for tok in emitted {
+        if let Some(exp) = s8_abbrev_expansion(&tok) {
+            if !tokens.contains(&exp.to_string()) {
+                tokens.push(exp.to_string());
+            }
+        }
+        tokens.push(tok);
+    }
+}
+
+fn tokenize(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        // Handle Section 8 slash abbreviations: "w/o" and "w/"
+        if (ch == 'w' || ch == 'W') && cur.is_empty() && chars.get(i + 1) == Some(&'/') {
+            if chars.get(i + 2).is_some_and(|c| *c == 'o' || *c == 'O')
+                && chars.get(i + 3).is_none_or(|c| !c.is_alphanumeric())
+            {
+                flush_raw_token("w/o", &mut tokens);
+                i += 3;
+                continue;
+            }
+            if chars.get(i + 2).is_none_or(|c| !c.is_alphanumeric()) {
+                flush_raw_token("w/", &mut tokens);
+                i += 2;
+                continue;
+            }
+        }
+        if ch.is_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            flush_raw_token(&cur, &mut tokens);
+            cur.clear();
+        }
+        i += 1;
+    }
     if !cur.is_empty() {
-        tokens.push(cur);
+        flush_raw_token(&cur, &mut tokens);
     }
     tokens
 }
@@ -462,5 +581,29 @@ fn add_doc_postings(
             .entry(term.to_string())
             .or_default()
             .push((doc_idx, tf));
+    }
+}
+
+#[cfg(test)]
+mod s8_tokenizer_tests {
+    use super::tokenize;
+
+    #[test]
+    fn test_s8_pascal_snake_and_abbreviations() {
+        let pascal = tokenize("HighContextContractionApproach");
+        assert!(pascal.contains(&"high".to_string()));
+        assert!(pascal.contains(&"context".to_string()));
+        assert!(pascal.contains(&"contraction".to_string()));
+        assert!(pascal.contains(&"approach".to_string()));
+
+        let snake = tokenize("compound:ahk_cu");
+        assert!(snake.contains(&"ahk".to_string()));
+        assert!(snake.contains(&"cu".to_string()));
+
+        let abbrev = tokenize("w/o EDTA bc pH cfg conc");
+        assert!(abbrev.contains(&"without".to_string()));
+        assert!(abbrev.contains(&"because".to_string()));
+        assert!(abbrev.contains(&"config".to_string()));
+        assert!(abbrev.contains(&"concentration".to_string()));
     }
 }

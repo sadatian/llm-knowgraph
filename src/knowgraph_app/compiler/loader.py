@@ -61,8 +61,13 @@ class ParsedDeltaFile:
         return (created_at, self.filename)
 
 
+def _strip_utf8_bom(raw: bytes) -> bytes:
+    return raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw
+
+
 def parse_json_bytes(raw: bytes, relpath: str) -> tuple[dict[str, Any] | None, ParseErrorItem | None]:
     """Parse a JSON object file (schema.json or index.json)."""
+    raw = _strip_utf8_bom(raw)
     try:
         obj = loads(raw)
         if not isinstance(obj, dict):
@@ -85,7 +90,7 @@ def parse_json_bytes(raw: bytes, relpath: str) -> tuple[dict[str, Any] | None, P
 def parse_graph_jsonl(slug: str, relpath: str, raw: bytes) -> ParsedGraphFile:
     """Stream-parse a canonical graph JSONL file with 1-indexed line tracking."""
     result = ParsedGraphFile(slug=slug, relpath=relpath, size_bytes=len(raw))
-    for line_no, raw_line in enumerate(raw.splitlines(), start=1):
+    for line_no, raw_line in enumerate(_strip_utf8_bom(raw).splitlines(), start=1):
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -131,7 +136,7 @@ def parse_delta_jsonl(slug: str, relpath: str, raw: bytes) -> ParsedDeltaFile:
     """Stream-parse an immutable delta JSONL file with 1-indexed line tracking."""
     filename = relpath.split("/")[-1]
     result = ParsedDeltaFile(slug=slug, filename=filename, relpath=relpath, size_bytes=len(raw))
-    for line_no, raw_line in enumerate(raw.splitlines(), start=1):
+    for line_no, raw_line in enumerate(_strip_utf8_bom(raw).splitlines(), start=1):
         stripped = raw_line.strip()
         if not stripped:
             continue

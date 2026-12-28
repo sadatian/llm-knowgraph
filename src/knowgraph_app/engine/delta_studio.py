@@ -255,8 +255,13 @@ def validate_and_preview_delta(
                 errors.append({"index": idx, "field": "data.rel", "message": f"Unknown edge rel '{rel}'"})
             if rel in symmetric_rels and src and dst and src > dst:
                 if draft.auto_canonicalize_symmetric:
+                    old_src, old_dst = src, dst
                     data["src"], data["dst"] = dst, src
                     src, dst = dst, src
+                    old_prefix = f"edge:{old_src}__{rel}__{old_dst}__"
+                    new_prefix = f"edge:{src}__{rel}__{dst}__"
+                    if target_id.startswith(old_prefix):
+                        target_id = new_prefix + target_id[len(old_prefix) :]
                     warnings.append(
                         {
                             "index": idx,
@@ -300,6 +305,24 @@ def validate_and_preview_delta(
                             "message": "related_to edges require properties.relation_detail",
                         }
                     )
+
+        elif op_name == "update_edge":
+            if not data:
+                errors.append(
+                    {"index": idx, "field": "data", "message": "update_edge requires a non-empty data payload"}
+                )
+            if "confidence" in data and data["confidence"] is not None:
+                _validate_confidence(data["confidence"], idx, errors)
+            if "status" in data and data["status"] is not None and data["status"] not in DEFAULT_ALLOWED_STATUSES:
+                errors.append({"index": idx, "field": "data.status", "message": "Invalid status"})
+            if "polarity" in data and data["polarity"] is not None and data["polarity"] not in DEFAULT_ALLOWED_POLARITY:
+                errors.append({"index": idx, "field": "data.polarity", "message": "Invalid polarity"})
+            if (
+                "evidence_tier" in data
+                and data["evidence_tier"] is not None
+                and data["evidence_tier"] not in DEFAULT_EVIDENCE_TIERS
+            ):
+                errors.append({"index": idx, "field": "data.evidence_tier", "message": "Invalid evidence_tier"})
 
         elif op_name == "supersede_edge":
             new_eid = str(data.get("new_edge_id") or "").strip()

@@ -93,6 +93,7 @@ pub fn scan_inventory(mut files: Vec<FileStat>) -> RepoInventory {
     }
 
     let d_re = delta_filename_re();
+    let known_slugs: HashSet<String> = inv.graph_files.keys().cloned().collect();
     for st in raw_deltas {
         let fname = st.relpath.strip_prefix("deltas/").unwrap_or(&st.relpath);
         if let Some(caps) = d_re.captures(fname) {
@@ -100,7 +101,15 @@ pub fn scan_inventory(mut files: Vec<FileStat>) -> RepoInventory {
             inv.delta_files.entry(slug).or_default().push(st);
         } else {
             inv.malformed_deltas.push(st.clone());
-            if let Some((slug, _)) = fname.split_once("__") {
+            // P2-6: Prefer longest known graph slug prefix before splitting on first "__".
+            let matched_slug = known_slugs
+                .iter()
+                .filter(|s| fname.starts_with(&format!("{s}__")))
+                .max_by_key(|s| s.len())
+                .cloned();
+            if let Some(slug) = matched_slug {
+                inv.delta_files.entry(slug).or_default().push(st);
+            } else if let Some((slug, _)) = fname.split_once("__") {
                 inv.delta_files
                     .entry(slug.to_string())
                     .or_default()

@@ -357,9 +357,16 @@ pub fn validate_and_preview_delta_at(
                 }
                 if symmetric_rels.contains(&rel) && !src.is_empty() && !dst.is_empty() && src > dst {
                     if draft.auto_canonicalize_symmetric {
+                        let old_src = src.clone();
+                        let old_dst = dst.clone();
                         std::mem::swap(&mut src, &mut dst);
                         data.insert("src".to_string(), json!(src));
                         data.insert("dst".to_string(), json!(dst));
+                        let old_prefix = format!("edge:{old_src}__{rel}__{old_dst}__");
+                        let new_prefix = format!("edge:{src}__{rel}__{dst}__");
+                        if let Some(rest) = target_id.strip_prefix(&old_prefix) {
+                            target_id = format!("{new_prefix}{rest}");
+                        }
                         warnings.push(json!({
                             "index": idx,
                             "field": "data.src/dst",
@@ -422,6 +429,31 @@ pub fn validate_and_preview_delta_at(
                             "field": "data.properties.relation_detail",
                             "message": "related_to edges require properties.relation_detail",
                         }));
+                    }
+                }
+            }
+            "update_edge" => {
+                if data.is_empty() {
+                    errors.push(json!({"index": idx, "field": "data", "message": "update_edge requires a non-empty data payload"}));
+                }
+                if let Some(conf) = data.get("confidence") {
+                    if !conf.is_null() {
+                        validate_confidence(Some(conf), idx, &mut errors);
+                    }
+                }
+                if let Some(st) = data.get("status").and_then(|v| v.as_str()) {
+                    if !DEFAULT_ALLOWED_STATUSES.contains(&st) {
+                        errors.push(json!({"index": idx, "field": "data.status", "message": "Invalid status"}));
+                    }
+                }
+                if let Some(pol) = data.get("polarity").and_then(|v| v.as_str()) {
+                    if !DEFAULT_ALLOWED_POLARITY.contains(&pol) {
+                        errors.push(json!({"index": idx, "field": "data.polarity", "message": "Invalid polarity"}));
+                    }
+                }
+                if let Some(tier) = data.get("evidence_tier").and_then(|v| v.as_str()) {
+                    if !DEFAULT_EVIDENCE_TIERS.contains(&tier) {
+                        errors.push(json!({"index": idx, "field": "data.evidence_tier", "message": "Invalid evidence_tier"}));
                     }
                 }
             }
