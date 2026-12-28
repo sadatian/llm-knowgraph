@@ -2,9 +2,11 @@
 
 pub mod api;
 pub mod auth;
+pub mod cli;
 pub mod compiler;
 pub mod config;
 pub mod engine;
+pub mod mcp;
 pub mod metrics;
 pub mod models;
 pub mod storage;

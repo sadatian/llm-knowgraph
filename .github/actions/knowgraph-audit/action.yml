@@ -1,0 +1,108 @@
+name: 'KnowGraph Hygiene Audit'
+description: 'Run knowgraph-rs Section 7 hygiene audit CI gate and optionally upload SARIF 2.1.0 results to GitHub Code Scanning.'
+
+inputs:
+  root:
+    description: 'Path to the knowledge-graphs root directory.'
+    required: false
+    default: 'knowledge-graphs'
+  slug:
+    description: 'Optional graph slug to audit (empty audits all graphs plus repository checks).'
+    required: false
+    default: ''
+  mode:
+    description: 'Audit mode: folded or canonical.'
+    required: false
+    default: 'folded'
+  format:
+    description: 'Output format: sarif, json, or text.'
+    required: false
+    default: 'sarif'
+  fail-on:
+    description: 'Severity threshold that fails the CI gate: error or warning.'
+    required: false
+    default: 'error'
+  upload-sarif:
+    description: 'Upload generated SARIF file via github/codeql-action/upload-sarif@v3 when format is sarif.'
+    required: false
+    default: 'true'
+  sarif-file:
+    description: 'Path where SARIF output is written when format is sarif.'
+    required: false
+    default: 'knowgraph-audit.sarif'
+  binary-path:
+    description: 'Optional prebuilt knowgraph-rs binary path. If empty, builds from source.'
+    required: false
+    default: ''
+
+outputs:
+  exit-code:
+    description: 'Exit code returned by knowgraph-rs audit.'
+    value: ${{ steps.audit.outputs.exit-code }}
+  sarif-file:
+    description: 'Path to the generated SARIF file (empty when format is not sarif).'
+    value: ${{ steps.audit.outputs.sarif-file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Resolve or build knowgraph-rs binary
+      id: build
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ -n "${{ inputs.binary-path }}" ]]; then
+          echo "bin=${{ inputs.binary-path }}" >> "$GITHUB_OUTPUT"
+        else
+          if ! command -v cargo >/dev/null 2>&1; then
+            echo "::error::Rust/cargo toolchain not found. Install Rust or provide binary-path."
+            exit 1
+          fi
+          manifest_dir="${{ github.action_path }}/../../../rust/knowgraph-rs"
+          cargo build --release --no-default-features --manifest-path "${manifest_dir}/Cargo.toml"
+          echo "bin=${manifest_dir}/target/release/knowgraph-rs" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Run knowgraph-rs audit
+      id: audit
+      shell: bash
+      run: |
+        set +e
+        args=(
+          audit
+          --ci
+          --root "${{ inputs.root }}"
+          --mode "${{ inputs.mode }}"
+          --format "${{ inputs.format }}"
+          --fail-on "${{ inputs.fail-on }}"
+        )
+        if [[ -n "${{ inputs.slug }}" ]]; then
+          args+=(--slug "${{ inputs.slug }}")
+        fi
+
+        if [[ "${{ inputs.format }}" == "sarif" ]]; then
+          sarif_path="${{ inputs.sarif-file }}"
+          "${{ steps.build.outputs.bin }}" "${args[@]}" > "${sarif_path}"
+          code=$?
+          echo "sarif-file=${sarif_path}" >> "$GITHUB_OUTPUT"
+        else
+          "${{ steps.build.outputs.bin }}" "${args[@]}"
+          code=$?
+          echo "sarif-file=" >> "$GITHUB_OUTPUT"
+        fi
+
+        echo "exit-code=${code}" >> "$GITHUB_OUTPUT"
+        exit 0
+
+    - name: Upload SARIF report
+      if: always() && inputs.upload-sarif == 'true' && inputs.format == 'sarif' && steps.audit.outputs.sarif-file != ''
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.audit.outputs.sarif-file }}
+
+    - name: Enforce audit exit code
+      if: always() && steps.audit.outputs.exit-code != '0'
+      shell: bash
+      run: |
+        echo "::error::knowgraph-rs audit failed with exit code ${{ steps.audit.outputs.exit-code }}"
+        exit "${{ steps.audit.outputs.exit-code }}"

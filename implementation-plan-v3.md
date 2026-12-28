@@ -1,6 +1,6 @@
 # `llm-knowgraph` — Implementation Plan v3.0 (Hardening, Efficiency & Single-Runtime Consolidation)
 
-- **Status:** `IN_PROGRESS` — **Phases 5, 6, 7 & 8 `[COMPLETED]`** (2026-12-27); **Phase 9** next (`READY_FOR_HANDOFF`)
+- **Status:** `IN_PROGRESS` — **Phases 5, 6, 7, 8 & 9 `[COMPLETED]`** (2026-12-27); **Phase 10** next (`READY_FOR_HANDOFF`)
 - **Supersedes / Continues:** [`implementation-plan-v2.md`](./implementation-plan-v2.md)
 - **Source Inputs:** Synthesized from 3 independent red-team audits (Completeness & Alignment, Redundancy/Compute/Performance, Mile-High Strategic Architecture) + Architectural Decisions `D1–D3`.
 
@@ -620,14 +620,19 @@ Any fresh agent session executing this plan MUST follow this protocol:
 
 ---
 
-# Phase 9 — Ecosystem Wedge: MCP Server & CI Hygiene Action (`P2`)
+# Phase 9 — Ecosystem Wedge: MCP Server & CI Hygiene Action (`P2`) — `[COMPLETED]`
 
 **Goal:** Turn `llm-knowgraph` from a human-only graph viewer into a first-class AI-agent memory & CI verification tool.
 
-## Workstream 9.1 — Read-Only MCP Server (`knowgraph mcp`)
+> **Phase 9 Verification Summary (2026-12-27):**
+> - **Rust:** `cargo test` & `cargo test --no-default-features` → **61 passed, 0 failed** (`30` unit + `4` `audit_ci` + `2` `integration_test` + `3` `mcp` + `1` `metrics` + `3` `phase7_store_perf_test` + `18` `security_isolation_test`); `cargo clippy --no-default-features --all-targets -- -D warnings` → clean; `cargo build --release --no-default-features` → succeeded.
+> - **Release Binary Smoke Checks:** `knowgraph-rs audit --root tests/fixtures/sample_kg --format sarif --fail-on error` → valid SARIF 2.1.0 (`7` rules, `8` results, exit `1`); `--slug alpha_pipeline` → valid SARIF 2.1.0 (`3` results, exit `0`); `knowgraph-rs mcp --root tests/fixtures/sample_kg --transport stdio` → pure JSON-RPC 2.0 on stdout (`3` responses, `6` tools), logs strictly on stderr (`6.10 ms` compile).
+> - **Python / Parity / Lint / JS / YAML:** `KNOWGRAPH_REQUIRE_RUST_PARITY=1` parity test + full pytest → **97 passed, 1 warning**; `ruff check src tests` → clean; `node --check src/knowgraph_app/static/js/*.js` → clean; `.github/actions/knowgraph-audit/action.yml` → `YAML OK` (`ruby -ryaml`).
 
-### Task 9.1.1 — Implement `knowgraph mcp` Subcommand in Rust (`stdio` + Streamable HTTP)
-- **Targets:** `rust/knowgraph-rs/src/mcp/` (new), `rust/knowgraph-rs/src/main.rs`
+## Workstream 9.1 — Read-Only MCP Server (`knowgraph mcp`) — `[COMPLETED]`
+
+### Task 9.1.1 — Implement `knowgraph mcp` Subcommand in Rust (`stdio` + Streamable HTTP) — `[COMPLETED]`
+- **Targets:** `rust/knowgraph-rs/src/mcp/` (`mod.rs`, `tools.rs`, `stdio.rs`, `http.rs`), `rust/knowgraph-rs/src/lib.rs`, `rust/knowgraph-rs/src/main.rs`, `rust/knowgraph-rs/tests/mcp.rs`
 - **Specification:**
   1. Add `knowgraph mcp --root <path>` exposing the compiled, folded, hygiene-audited store as strictly read-only MCP tools:
      - `list_graphs()` — returns slugs, node/edge/conflict counts, and audit summaries.
@@ -639,15 +644,17 @@ Any fresh agent session executing this plan MUST follow this protocol:
   2. Support `stdio` transport (default for Claude Desktop / Cursor / Gemini CLI / Antigravity) and optional Streamable HTTP transport.
 - **Acceptance Criteria:** End-to-end JSON-RPC stdio test invokes all 6 MCP tools against `tests/fixtures/sample_kg` and returns valid MCP tool responses in `< 10 ms`.
 - **Verification:** `(cd rust/knowgraph-rs && cargo test mcp)`
+- **Completion Note:** Implemented strictly read-only MCP server with zero new Cargo dependencies, reusing `CompiledStore`, `SearchIndex`, and `validate_and_preview_delta`. Supports JSON-RPC 2.0 over `stdio` (default; `init_tracing` routed to `stderr` so `stdout` carries pure JSON-RPC frames) and optional Streamable HTTP (`--transport http --host 127.0.0.1 --port 8421`, `POST /mcp` + `GET /healthz`). Verified by `rust/knowgraph-rs/tests/mcp.rs` (`3 passed`, `< 10 ms` per-call latency) and documented in `README.md`.
 
-## Workstream 9.2 — CI Hygiene Gate (`knowgraph audit --ci`)
+## Workstream 9.2 — CI Hygiene Gate (`knowgraph audit --ci`) — `[COMPLETED]`
 
-### Task 9.2.1 — Ship `knowgraph audit --ci` (SARIF / JSON Output) & Reusable GitHub Action
-- **Targets:** `rust/knowgraph-rs/src/cli/audit.rs` (or `main.rs`), `.github/actions/knowgraph-audit/action.yml` (new)
+### Task 9.2.1 — Ship `knowgraph audit --ci` (SARIF / JSON Output) & Reusable GitHub Action — `[COMPLETED]`
+- **Targets:** `rust/knowgraph-rs/src/cli/` (`mod.rs`, `audit.rs`), `rust/knowgraph-rs/src/lib.rs`, `rust/knowgraph-rs/src/main.rs`, `.github/actions/knowgraph-audit/action.yml`, `rust/knowgraph-rs/tests/audit_ci.rs`
 - **Specification:**
   1. Support `--format text|json|sarif` and `--fail-on error|warning` on `knowgraph audit`.
   2. Package a lightweight composite GitHub Action that downloads/runs `knowgraph-rs` against any repository's `knowledge-graphs/` directory and uploads SARIF annotations to GitHub Code Scanning.
 - **Verification:** Run `knowgraph audit --root tests/fixtures/sample_kg --format sarif --fail-on error` and validate SARIF 2.1.0 schema.
+- **Completion Note:** Added `AuditFormat` (`text|json|sarif`), `FailOn` (`error|warning`), deterministic SARIF 2.1.0 formatter (deduplicated rules + `origin_file`/`origin_line` locations), and `--ci` flag in `main.rs` (`fail_on: Option<FailOn>` preserves exit `0` for plain `audit` while enforcing exit `1` on `--strict`, `--ci`, or explicit `--fail-on`). Packaged composite GitHub Action `.github/actions/knowgraph-audit/action.yml` with optional `github/codeql-action/upload-sarif@v3` upload and documented usage in `README.md`. Verified by `rust/knowgraph-rs/tests/audit_ci.rs` (`4 passed`).
 
 ---
 

@@ -1,4 +1,4 @@
-//! CLI entrypoint for knowgraph-rs (`serve`, `audit`, `build`, `validate-delta`).
+//! CLI entrypoint for knowgraph-rs (`serve`, `audit`, `build`, `validate-delta`, `mcp`).
 
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
@@ -9,9 +9,11 @@ use tokio::net::TcpListener;
 use tracing::{error, info};
 
 use knowgraph_rs::api::{build_http_client, create_router, init_app_state};
+use knowgraph_rs::cli::audit::{format_audit_report, should_fail, AuditFormat, FailOn};
 use knowgraph_rs::compiler::loader::parse_delta_jsonl;
 use knowgraph_rs::config::{AppConfig, BackendType};
 use knowgraph_rs::engine::delta_studio::validate_and_preview_delta;
+use knowgraph_rs::mcp::McpArgs;
 use knowgraph_rs::models::{DeltaActor, DeltaDraftRequest};
 use knowgraph_rs::storage::create_storage_backend;
 use knowgraph_rs::store::compiled::StoreHandle;
@@ -55,7 +57,7 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Run Section 7 hygiene audit and print JSON summary
+    /// Run Section 7 hygiene audit and print text, JSON, or SARIF 2.1.0 output
     Audit {
         #[arg(long)]
         root: Option<PathBuf>,
@@ -68,7 +70,26 @@ enum Commands {
         #[arg(long)]
         strict: bool,
         #[arg(long)]
+        ci: bool,
+        #[arg(long, value_enum, default_value_t = AuditFormat::Json)]
+        format: AuditFormat,
+        #[arg(long, value_enum)]
+        fail_on: Option<FailOn>,
+        #[arg(long)]
         force: bool,
+    },
+    /// Run the read-only MCP server (`stdio` or Streamable HTTP transport)
+    Mcp {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(long, default_value = "stdio")]
+        transport: String,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8421)]
+        port: u16,
     },
     /// Validate a local delta JSONL file against a compiled graph without starting HTTP
     ValidateDelta {
@@ -83,7 +104,7 @@ enum Commands {
     },
 }
 
-fn init_tracing(cfg: &AppConfig) {
+fn init_tracing(cfg: &AppConfig, to_stderr: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(cfg.log_level.clone()));
     let log_format = std::env::var("KNOWGRAPH_LOG_FORMAT")
@@ -98,8 +119,22 @@ fn init_tracing(cfg: &AppConfig) {
             }
         });
     if log_format == "json" {
+        if to_stderr {
+            tracing_subscriber::fmt()
+                .json()
+                .with_writer(std::io::stderr)
+                .with_env_filter(filter)
+                .init();
+        } else {
+            tracing_subscriber::fmt()
+                .json()
+                .with_env_filter(filter)
+                .init();
+        }
+    } else if to_stderr {
         tracing_subscriber::fmt()
-            .json()
+            .pretty()
+            .with_writer(std::io::stderr)
             .with_env_filter(filter)
             .init();
     } else {
@@ -121,9 +156,12 @@ fn audit_fail_count(report: &serde_json::Value, has_slug: bool) -> u64 {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cfg = AppConfig::from_env();
-    init_tracing(&cfg);
-
     let cli = Cli::parse();
+
+    // Reserve stdout strictly for machine-readable outputs (MCP JSON-RPC, SARIF, JSON).
+    let to_stderr = !matches!(cli.command, None | Some(Commands::Serve { .. }));
+    init_tracing(&cfg, to_stderr);
+
     match cli.command {
         Some(Commands::Build {
             root,
@@ -183,6 +221,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             mode,
             slug,
             strict,
+            ci,
+            format,
+            fail_on,
             force,
         }) => {
             if let Some(r) = root {
@@ -196,13 +237,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             handle.build(force).await?;
             let store = handle.load().expect("Store built");
             let report = store.get_audit(slug.as_deref(), &mode);
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            if slug.is_some() && report["summary"].is_null() {
+            let has_slug = slug.is_some();
+            println!("{}", format_audit_report(&report, format, has_slug));
+            if has_slug && report["summary"].is_null() {
                 std::process::exit(1);
             }
-            if strict && audit_fail_count(&report, slug.is_some()) > 0 {
+            let enforce = strict || ci || fail_on.is_some();
+            let effective_fail_on = fail_on.unwrap_or(FailOn::Error);
+            if should_fail(&report, has_slug, effective_fail_on, enforce) {
                 std::process::exit(1);
             }
+        }
+        Some(Commands::Mcp {
+            root,
+            backend,
+            transport,
+            host,
+            port,
+        }) => {
+            let args = McpArgs {
+                root: root.unwrap_or(cfg.root),
+                backend: backend
+                    .as_deref()
+                    .map(BackendType::parse)
+                    .unwrap_or(cfg.backend),
+                transport,
+                host,
+                port,
+            };
+            knowgraph_rs::mcp::run(args).await?;
         }
         Some(Commands::ValidateDelta {
             root,

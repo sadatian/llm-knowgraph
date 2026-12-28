@@ -23,6 +23,8 @@ A strictly **read-only**, high-performance Ahead-of-Time (AOT) explorer, hygiene
   - [Docker & Docker Compose](#docker--docker-compose)
 - [Google Drive Setup (`--backend gdrive`)](#google-drive-setup---backend-gdrive)
 - [CLI Reference](#cli-reference)
+- [MCP Server (`knowgraph-rs mcp`)](#mcp-server-knowgraph-rs-mcp)
+- [CI Audit Gate & GitHub Action (`knowgraph-rs audit --ci`)](#ci-audit-gate--github-action-knowgraph-rs-audit---ci)
 - [Configuration (Environment Variables)](#configuration-environment-variables)
 - [REST API Reference (`/api/v1`)](#rest-api-reference-apiv1)
 - [Web Explorer & Keyboard Shortcuts](#web-explorer--keyboard-shortcuts)
@@ -208,13 +210,131 @@ knowgraph validate-delta ./path/to/delta.jsonl
 knowgraph gdrive-auth --gdrive-folder-id "<YOUR_GDRIVE_FOLDER_ID>"
 ```
 
-The canonical Rust runtime (`knowgraph-rs`) supports the same core subcommands and Phase 8 flags:
+The canonical Rust runtime (`knowgraph-rs`) supports the same core subcommands, Phase 8 flags, and Phase 9 MCP / CI audit workflows:
 
 ```bash
 knowgraph-rs build --root ./knowledge-graphs [--force]
 knowgraph-rs serve --root ./knowledge-graphs --host 0.0.0.0 --port 8420
-knowgraph-rs audit --root ./knowledge-graphs [--slug <slug>] [--mode folded|canonical] [--strict]
+knowgraph-rs audit --root ./knowledge-graphs [--slug <slug>] [--mode folded|canonical] [--strict] [--ci] [--format text|json|sarif] [--fail-on error|warning]
 knowgraph-rs validate-delta ./path/to/delta.jsonl [--slug <slug>] [--strict]
+knowgraph-rs mcp --root ./knowledge-graphs [--transport stdio|http] [--host 127.0.0.1] [--port 8421]
+```
+
+---
+
+## MCP Server (`knowgraph-rs mcp`)
+
+`knowgraph-rs mcp` exposes your `knowledge-graphs/` store over the **Model Context Protocol (MCP)** as a strictly **read-only** server (zero mutations, zero write-back).
+
+### Read-Only Tools (6)
+
+| Tool | Description |
+|---|---|
+| `list_graphs` | List discovered graph slugs, metadata, node/edge counts, and index drift status |
+| `search_kg` | Full-text and faceted search across graphs (`q`, `graph`, `record_type`, `node_type`, `status`, etc.) |
+| `get_ego` | Extract a 1–2 hop ego neighborhood around a given node ID |
+| `get_conflicts` | Return active conflict records (optionally filtered by graph slug or status) |
+| `get_audit` | Return pre-computed Section 7 hygiene audit findings (repo-wide or per slug) |
+| `validate_delta` | Validate draft delta JSONL lines and dry-run fold in memory (**strictly dry-run — zero write-back**) |
+
+> **Stdio Framing Note:** In the default `stdio` transport, `stdout` is strictly reserved for JSON-RPC 2.0 protocol frames. All server logs and diagnostics are written exclusively to `stderr`.
+
+### Client Configuration (`stdio` transport)
+
+**Claude Desktop / Cursor / Antigravity:**
+
+```json
+{
+  "mcpServers": {
+    "knowgraph": {
+      "command": "knowgraph-rs",
+      "args": ["mcp", "--root", "/path/to/knowledge-graphs"]
+    }
+  }
+}
+```
+
+**Gemini CLI (`~/.gemini/settings.json`):**
+
+```json
+{
+  "mcpServers": {
+    "knowgraph": {
+      "command": "knowgraph-rs",
+      "args": ["mcp", "--root", "/path/to/knowledge-graphs"],
+      "trust": false
+    }
+  }
+}
+```
+
+### Optional Streamable HTTP Transport
+
+Start the MCP server over HTTP when connecting remote or browser-based clients:
+
+```bash
+knowgraph-rs mcp --root /path/to/knowledge-graphs --transport http --host 127.0.0.1 --port 8421
+```
+
+- **MCP endpoint:** `POST http://127.0.0.1:8421/mcp`
+- **Health check:** `GET http://127.0.0.1:8421/healthz`
+
+---
+
+## CI Audit Gate & GitHub Action (`knowgraph-rs audit --ci`)
+
+Use `knowgraph-rs audit --ci` to enforce Section 7 hygiene checks in local pre-push hooks and CI pipelines.
+
+### Flags
+
+| Flag | Values | Description |
+|---|---|---|
+| `--ci` | *(flag)* | Enable CI mode (non-zero exit code when findings meet or exceed `--fail-on`) |
+| `--format` | `text` \| `json` \| `sarif` | Output format (`sarif` emits SARIF 2.1.0 for GitHub Code Scanning) |
+| `--fail-on` | `error` \| `warning` | Minimum finding severity that triggers a failing exit code |
+
+### Local CLI Examples
+
+```bash
+# Fail the local check on any error-severity finding
+knowgraph-rs audit --root ./knowledge-graphs --ci --format text --fail-on error
+
+# Fail on warnings as well, emitting machine-readable JSON
+knowgraph-rs audit --root ./knowledge-graphs --ci --format json --fail-on warning
+
+# Generate a SARIF 2.1.0 report for code scanning tools
+knowgraph-rs audit --root ./knowledge-graphs --ci --format sarif --fail-on error > knowgraph-audit.sarif
+```
+
+### GitHub Actions Workflow
+
+Add the reusable composite action to `.github/workflows/knowgraph-audit.yml`:
+
+```yaml
+name: Knowledge Graph Audit
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run knowgraph hygiene audit
+        uses: ./.github/actions/knowgraph-audit
+        # Or reference externally: sadatian/llm-knowgraph/.github/actions/knowgraph-audit@main
+        with:
+          root: ./knowledge-graphs
+          format: sarif
+          fail-on: error
+          upload-sarif: "true"
 ```
 
 ---
