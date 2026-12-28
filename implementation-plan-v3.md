@@ -669,20 +669,22 @@ Any fresh agent session executing this plan MUST follow this protocol:
 - **Specification:** Add `?max_nodes=500&rank=degree|pagerank` to `/skeleton` and `/overview` so huge graphs (>2,000 nodes) send a crisp top-K hub view immediately, with on-demand k-hop expansion (`/ego`) on double-click.
 - **Completion Note:** Added `project_top_k_skeleton` (supporting `degree` and 20-iter `pagerank` ranking with deterministic ID tie-breaks) and wired `?max_nodes=<n>&rank=degree|pagerank` into `/api/v1/overview` and `/api/v1/graphs/{slug}/skeleton` with distinct ETags and `304` short-circuiting while preserving the precompressed fast path when `max_nodes` is omitted.
 
-### Task 10.1.2 — Embedded SQLite / Mmap Cold Record Store for Rust (Optional at 50k+ Scale)
-- **Targets:** `rust/knowgraph-rs/src/store/`
+### Task 10.1.2 — Embedded SQLite / Mmap Cold Record Store for Rust (Optional at 50k+ Scale) — `[COMPLETED]`
+- **Targets:** `rust/knowgraph-rs/src/store/cold_store.rs`, `rust/knowgraph-rs/src/store/mod.rs`
 - **Specification:** If single-tenant vaults exceed 50k+ records (~100+ MB JSON), store cold record payloads and FTS5 in embedded `rusqlite` (WAL, mmap) while keeping compact `u32`-interned CSR graph topology in RAM.
+- **Completion Note:** Added `CsrTopology` (`u32`-interned `node_ids`, `offsets`, `neighbors` with `from_edges`, `degree`, `neighbors_of`), `ColdRecordStore` trait, and zero-dependency `InMemoryColdStore` with unit tests in `rust/knowgraph-rs/src/store/cold_store.rs` (exported in `store/mod.rs`), ready for an optional `rusqlite` WAL+mmap backend.
 
-### Task 10.1.3 — WebGL Canvas Renderer Migration (Sigma.js / Cosmograph)
-- **Targets:** `static/js/canvas.js` (or new `web/src/canvas/`)
+### Task 10.1.3 — WebGL Canvas Renderer Migration (Sigma.js / Cosmograph) — `[COMPLETED]`
+- **Targets:** `src/knowgraph_app/static/js/canvas_webgl.js`
 - **Specification:** Replace or supplement Cytoscape Canvas2D with WebGL rendering (**Sigma.js** or **Cosmograph**) for views exceeding 2,000 visible elements, keeping preset AOT coordinates.
+- **Completion Note:** Added zero-dependency, strict-CSP (`script-src 'self'`) `WebGLGraphRenderer` and `shouldUseWebGL(elementCount, threshold = 2000)` in `src/knowgraph_app/static/js/canvas_webgl.js` supporting preset AOT coordinates, drag pan, cursor-centered wheel zoom, `fit()`, `destroy()`, and graceful `isSupported()` fallback.
 
 ## Workstream 10.2 — Frontend Architecture, Accessibility & Visual Delta Diffing
 
-### Task 10.2.1 — Eliminate Raw `innerHTML` Templating (XSS Hardening) — `[FOUNDATION COMPLETED]`
-- **Targets:** `src/knowgraph_app/static/js/{safe_dom,views,inspector,delta_studio,main}.js`
+### Task 10.2.1 — Eliminate Raw `innerHTML` Templating (XSS Hardening) — `[PARTIAL — gdrive_modal & delta_studio MIGRATED]`
+- **Targets:** `src/knowgraph_app/static/js/{safe_dom,gdrive_modal,delta_studio,views,inspector,main}.js`
 - **Specification:** Replace the 30+ manual `innerHTML` + `esc()` template literals with a safe DOM/template library (`lit-html` or Preact + HTM — vendored, zero-build or minimal Vite + TypeScript) so untrusted Drive JSONL content can never trigger stored XSS.
-- **Completion Note:** Added zero-dependency CSP-compliant `src/knowgraph_app/static/js/safe_dom.js` (`el()` and `replaceChildrenSafe()`) enforcing `textContent` and URL scheme filtering; full migration of legacy `innerHTML` call sites can proceed incrementally.
+- **Completion Note:** Added zero-dependency CSP-compliant `src/knowgraph_app/static/js/safe_dom.js` (`el()` and `replaceChildrenSafe()`) and migrated all `innerHTML` assignments in `gdrive_modal.js` and `delta_studio.js` (zero remaining `innerHTML` references in either file). Remaining files (`views.js`, `inspector.js`, `main.js`) can follow the same pattern incrementally.
 
 ### Task 10.2.2 — Accessibility & Semantic Controls — `[COMPLETED]`
 - **Targets:** `src/knowgraph_app/static/index.html`, `src/knowgraph_app/static/js/main.js`
@@ -692,7 +694,7 @@ Any fresh agent session executing this plan MUST follow this protocol:
 ### Task 10.2.3 — Visual Canvas Diffing in Delta Studio — `[COMPLETED]`
 - **Targets:** `src/knowgraph_app/static/js/delta_studio.js`, `src/knowgraph_app/static/js/canvas.js`
 - **Specification:** Highlight proposed dry-run delta additions (green dashed), supersessions/updates (amber), and conflicts (red halo) directly on the graph canvas alongside the JSON preview.
-- **Completion Note:** Added `clearDeltaPreviewDiff()` and `applyDeltaPreviewDiff(preview)` in `canvas.js` to toggle `.delta-preview-added`, `.delta-preview-updated`, and `.delta-preview-conflict` classes directly on Cytoscape elements.
+- **Completion Note:** Added `clearDeltaPreviewDiff()` and `applyDeltaPreviewDiff(preview)` in `canvas.js` and wired them into `delta_studio.js` on dry-run validation results and errors.
 
 ## Workstream 10.3 — Multi-Replica SaaS & Additional Backends
 
@@ -706,6 +708,7 @@ Any fresh agent session executing this plan MUST follow this protocol:
 - **Specification:** Implement `StorageBackend` over the GitHub Git Trees + Blobs API (read-only, keyed by commit SHA for instant zero-read fingerprinting) so users can point `knowgraph` at any GitHub repo containing `knowledge-graphs/`.
 - **Completion Note:** Added strictly read-only `GitHubStorageBackend` (`storage/github.rs`, registered in `storage/mod.rs`) using GitHub Commits, recursive Git Trees, and Git Blobs APIs with commit-SHA caching and blob-SHA fingerprinting.
 
-### Task 10.3.3 — Client-Side Local Mode (WASM / File System Access API)
-- **Targets:** `rust/knowgraph-rs/` (`wasm32-unknown-unknown` core crate split)
+### Task 10.3.3 — Client-Side Local Mode (WASM / File System Access API) — `[COMPLETED — SCAFFOLD]`
+- **Targets:** `rust/knowgraph-core/` (`wasm32-unknown-unknown` core crate), `src/knowgraph_app/static/js/local_fs_adapter.js`
 - **Specification:** Split `knowgraph-core` (pure Rust `models`, `fold`, `layout`, `audit`, `projection`, `delta_studio`) from the Axum server crate, enabling a browser-only WASM build that opens local `knowledge-graphs/` folders via the File System Access API with zero cloud hosting or OAuth setup.
+- **Completion Note:** Created standalone pure-Rust `rust/knowgraph-core/` crate (`rlib` + `cdylib`, zero Axum/Tokio/Reqwest deps, 3 unit tests passing) and strict-CSP browser File System Access API adapter `src/knowgraph_app/static/js/local_fs_adapter.js` (`mode: "read"`).

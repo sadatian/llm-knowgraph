@@ -1,15 +1,7 @@
 // Google Drive OAuth Login & Interactive Directory Picker (<dialog> modal)
 
 import { api, clearClientCache, setCsrfToken } from "./api.js";
-
-function esc(s) {
-  return String(s ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
+import { el, replaceChildrenSafe } from "./safe_dom.js";
 
 const pickerState = {
   status: null,
@@ -43,11 +35,19 @@ export function updateGDriveButton(status) {
   if (status.authenticated && status.active_mode === "gdrive" && status.selected_folder) {
     btn.classList.add("gdrive-connected");
     btn.title = `Signed in as ${status.user?.email || "Google user"} · Viewing Drive folder: ${status.selected_folder.name}`;
-    btn.innerHTML = `<span class="gdrive-dot"></span><span>Drive: ${esc(status.selected_folder.name)}</span>`;
+    replaceChildrenSafe(
+      btn,
+      el("span", { class: "gdrive-dot" }),
+      el("span", null, `Drive: ${status.selected_folder.name}`)
+    );
   } else if (status.authenticated) {
     btn.classList.add("gdrive-connected");
     btn.title = `Signed in as ${status.user?.email || "Google user"} (click to pick a Drive folder)`;
-    btn.innerHTML = `<span class="gdrive-dot"></span><span>Drive (${esc(status.user?.email || "Signed in")})</span>`;
+    replaceChildrenSafe(
+      btn,
+      el("span", { class: "gdrive-dot" }),
+      el("span", null, `Drive (${status.user?.email || "Signed in"})`)
+    );
   } else {
     btn.classList.remove("gdrive-connected");
     btn.title = "Sign in to Google Drive & pick a knowledge-graphs directory";
@@ -59,31 +59,42 @@ function renderBreadcrumbs() {
   const host = document.getElementById("gdrive-breadcrumbs");
   if (!host) return;
   if (pickerState.mode === "shared") {
-    host.innerHTML = `<span class="crumb-current">Shared with me</span>`;
+    replaceChildrenSafe(host, el("span", { class: "crumb-current" }, "Shared with me"));
     return;
   }
   if (pickerState.mode === "search") {
-    host.innerHTML = `<span class="crumb-current">Search: "${esc(pickerState.searchQuery)}"</span>`;
+    replaceChildrenSafe(
+      host,
+      el("span", { class: "crumb-current" }, `Search: "${pickerState.searchQuery}"`)
+    );
     return;
   }
-  host.innerHTML = pickerState.breadcrumbs
-    .map((b, idx) => {
-      const isLast = idx === pickerState.breadcrumbs.length - 1;
-      if (isLast) {
-        return `<span class="crumb-current">${esc(b.name)}</span>`;
-      }
-      return `<button type="button" class="crumb-btn" data-crumb-idx="${idx}">${esc(b.name)}</button><span class="crumb-sep">/</span>`;
-    })
-    .join("");
-
-  host.querySelectorAll(".crumb-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const idx = Number(btn.dataset.crumbIdx);
-      pickerState.breadcrumbs = pickerState.breadcrumbs.slice(0, idx + 1);
-      pickerState.mode = "browse";
-      loadFolders();
-    });
+  const nodes = [];
+  pickerState.breadcrumbs.forEach((b, idx) => {
+    const isLast = idx === pickerState.breadcrumbs.length - 1;
+    if (isLast) {
+      nodes.push(el("span", { class: "crumb-current" }, b.name));
+    } else {
+      nodes.push(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "crumb-btn",
+            dataset: { crumbIdx: idx },
+            onClick: () => {
+              pickerState.breadcrumbs = pickerState.breadcrumbs.slice(0, idx + 1);
+              pickerState.mode = "browse";
+              loadFolders();
+            },
+          },
+          b.name
+        ),
+        el("span", { class: "crumb-sep" }, "/")
+      );
+    }
   });
+  replaceChildrenSafe(host, nodes);
 
   const useCurBtn = document.getElementById("gdrive-use-current-btn");
   if (useCurBtn) {
@@ -98,82 +109,112 @@ function renderFolderList() {
   if (!host) return;
 
   if (pickerState.loading) {
-    host.innerHTML = `<div class="empty-state">Loading Google Drive directories...</div>`;
+    replaceChildrenSafe(
+      host,
+      el("div", { class: "empty-state" }, "Loading Google Drive directories...")
+    );
     return;
   }
 
   if (!pickerState.folders.length) {
-    host.innerHTML = `<div class="empty-state">No folders found in this location.</div>`;
+    replaceChildrenSafe(
+      host,
+      el("div", { class: "empty-state" }, "No folders found in this location.")
+    );
     return;
   }
 
   const activeId = pickerState.status?.selected_folder?.id || null;
-  host.innerHTML = pickerState.folders
-    .map((f) => {
-      const isSelected = activeId && f.id === activeId;
-      const modified = f.modified_time ? f.modified_time.slice(0, 10) : "";
-      return `
-        <div class="gdrive-folder-row ${isSelected ? "selected" : ""}" data-folder-id="${esc(f.id)}" data-folder-name="${esc(f.name)}">
-          <div class="gdrive-folder-meta">
-            <div class="gdrive-folder-name">
-              <span class="folder-icon" aria-hidden="true">📁</span>
-              <span>${esc(f.name)}</span>
-              ${f.shared ? `<span class="pill pill-info">shared</span>` : ""}
-              ${isSelected ? `<span class="pill pill-ok">active</span>` : ""}
-            </div>
-            <div class="muted-note">${esc(f.id)}${modified ? ` · modified ${esc(modified)}` : ""}</div>
-          </div>
-          <div class="btn-row">
-            <button type="button" class="btn btn-xs gdrive-open-btn" data-folder-id="${esc(f.id)}" data-folder-name="${esc(f.name)}">Open</button>
-            <button type="button" class="btn btn-xs gdrive-inspect-btn" data-folder-id="${esc(f.id)}">Check</button>
-            <button type="button" class="btn btn-xs btn-primary gdrive-select-btn" data-folder-id="${esc(f.id)}" data-folder-name="${esc(f.name)}">Select</button>
-          </div>
-        </div>
-      `;
-    })
-    .join("");
+  const rows = pickerState.folders.map((f) => {
+    const isSelected = Boolean(activeId && f.id === activeId);
+    const modified = f.modified_time ? f.modified_time.slice(0, 10) : "";
 
-  host.querySelectorAll(".gdrive-open-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.dataset.folderId;
-      const name = btn.dataset.folderName;
-      pickerState.mode = "browse";
-      if (pickerState.breadcrumbs[pickerState.breadcrumbs.length - 1]?.id !== id) {
-        pickerState.breadcrumbs.push({ id, name });
-      }
-      loadFolders();
-    });
+    const inspectBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "btn btn-xs gdrive-inspect-btn",
+        dataset: { folderId: f.id },
+        onClick: async () => {
+          inspectBtn.textContent = "...";
+          try {
+            const info = await api.gdriveInspectFolder(f.id);
+            const markers = [];
+            if (info.has_schema) markers.push("schema.json");
+            if (info.has_index) markers.push("index.json");
+            if (info.has_graphs) markers.push("graphs/");
+            if (info.has_deltas) markers.push("deltas/");
+            if (info.looks_like_kg) {
+              setBanner(`"${info.name}" looks like a valid knowledge-graphs directory (${markers.join(", ")}).`, "ok");
+            } else {
+              setBanner(`"${info.name}" does not contain schema.json or graphs/ at its root.`, "warn");
+            }
+          } catch (err) {
+            setBanner(`Could not inspect folder: ${err.message}`, "error");
+          } finally {
+            inspectBtn.textContent = "Check";
+          }
+        },
+      },
+      "Check"
+    );
+
+    return el(
+      "div",
+      {
+        class: `gdrive-folder-row${isSelected ? " selected" : ""}`,
+        dataset: { folderId: f.id, folderName: f.name },
+      },
+      el(
+        "div",
+        { class: "gdrive-folder-meta" },
+        el(
+          "div",
+          { class: "gdrive-folder-name" },
+          el("span", { class: "folder-icon", "aria-hidden": "true" }, "📁"),
+          el("span", null, f.name),
+          f.shared ? el("span", { class: "pill pill-info" }, "shared") : null,
+          isSelected ? el("span", { class: "pill pill-ok" }, "active") : null
+        ),
+        el("div", { class: "muted-note" }, `${f.id}${modified ? ` · modified ${modified}` : ""}`)
+      ),
+      el(
+        "div",
+        { class: "btn-row" },
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn btn-xs gdrive-open-btn",
+            dataset: { folderId: f.id, folderName: f.name },
+            onClick: () => {
+              pickerState.mode = "browse";
+              if (pickerState.breadcrumbs[pickerState.breadcrumbs.length - 1]?.id !== f.id) {
+                pickerState.breadcrumbs.push({ id: f.id, name: f.name });
+              }
+              loadFolders();
+            },
+          },
+          "Open"
+        ),
+        inspectBtn,
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn btn-xs btn-primary gdrive-select-btn",
+            dataset: { folderId: f.id, folderName: f.name },
+            onClick: () => {
+              selectFolder(f.id, f.name);
+            },
+          },
+          "Select"
+        )
+      )
+    );
   });
 
-  host.querySelectorAll(".gdrive-inspect-btn").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.dataset.folderId;
-      btn.textContent = "...";
-      try {
-        const info = await api.gdriveInspectFolder(id);
-        const markers = [];
-        if (info.has_schema) markers.push("schema.json");
-        if (info.has_index) markers.push("index.json");
-        if (info.has_graphs) markers.push("graphs/");
-        if (info.has_deltas) markers.push("deltas/");
-        if (info.looks_like_kg) {
-          setBanner(`"${info.name}" looks like a valid knowledge-graphs directory (${markers.join(", ")}).`, "ok");
-        } else {
-          setBanner(`"${info.name}" does not contain schema.json or graphs/ at its root.`, "warn");
-        }
-      } catch (err) {
-        setBanner(`Could not inspect folder: ${err.message}`, "error");
-      } finally {
-        btn.textContent = "Check";
-      }
-    });
-  });
-
-  host.querySelectorAll(".gdrive-select-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      selectFolder(btn.dataset.folderId, btn.dataset.folderName);
-    });
-  });
+  replaceChildrenSafe(host, rows);
 }
 
 async function loadFolders() {

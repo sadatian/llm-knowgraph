@@ -1,15 +1,9 @@
 // Read-Only Delta Draft Studio UI: build, validate, dry-run fold, and download schema v1.1.1 delta JSONL
 
 import { api } from "./api.js";
+import { applyDeltaPreviewDiff, clearDeltaPreviewDiff } from "./canvas.js";
+import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { appState } from "./state.js";
-
-function esc(s) {
-  return String(s ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
 
 const OP_TEMPLATES = {
   add_node: {
@@ -103,89 +97,146 @@ export function renderDeltaStudioView(container) {
   const hubs = appState.meta?.hubs || [];
   const defaultSlug = appState.activeSlug || hubs[0]?.id || "";
 
-  container.innerHTML = `
-    <div class="view-toolbar">
-      <strong>Read-Only Delta Draft Studio (Schema v1.1.1)</strong>
-      <span class="pill pill-ok">ZERO WRITES TO knowledge-graphs/</span>
-    </div>
-
-    <div class="studio-grid">
-      <div class="meta-card">
-        <div class="section-title">1. Delta Header (_delta_meta)</div>
-        <label class="muted-note">Target Graph</label>
-        <select id="ds-target-graph" class="select-input">
-          ${hubs.map((h) => `<option value="${esc(h.id)}" ${h.id === defaultSlug ? "selected" : ""}>${esc(h.id)}</option>`).join("")}
-        </select>
-
-        <div class="btn-row">
-          <div style="flex:1;">
-            <label class="muted-note">Actor</label>
-            <select id="ds-actor" class="select-input">
-              <option value="user" selected>user</option>
-              <option value="gemini">gemini</option>
-              <option value="script">script</option>
-            </select>
-          </div>
-          <div style="flex:2;">
-            <label class="muted-note">Source Chat / Reference</label>
-            <input id="ds-source-chat" class="text-input" value="knowgraph-app:delta-studio" />
-          </div>
-        </div>
-
-        <label class="muted-note">Summary (LLM-STE &lt;= 180 chars)</label>
-        <input id="ds-summary" class="text-input" value="Validated delta draft composed in knowgraph-app Delta Studio" />
-
-        <label class="check-row">
-          <input type="checkbox" id="ds-auto-canon" checked />
-          <span>Auto-canonicalize symmetric edges (src &lt; dst)</span>
-        </label>
-
-        <div class="section-title" id="ds-ops-heading" style="margin-top:6px;">2. Operations (${studioOps.length})</div>
-        <div class="btn-row">
-          <select id="ds-add-op-kind" class="select-input-sm">
-            ${Object.keys(OP_TEMPLATES).map((k) => `<option value="${k}">${k}</option>`).join("")}
-          </select>
-          <button class="btn btn-xs" id="ds-add-op-btn">+ Add Op</button>
-        </div>
-        <div id="ds-ops-list" style="display:flex; flex-direction:column; gap:8px; max-height:420px; overflow-y:auto;"></div>
-
-        <div class="btn-row" style="margin-top:8px;">
-          <button class="btn btn-primary" id="ds-validate-btn">Validate &amp; Dry-Run Fold</button>
-        </div>
-      </div>
-
-      <div class="meta-card">
-        <div class="section-title">3. Validation, Dry-Run Impact &amp; Export</div>
-        <div id="ds-output">
-          <div class="empty-state">Click <strong>Validate &amp; Dry-Run Fold</strong> to check schema v1.1.1 compliance, preview exact graph impact without mutating storage, and generate a downloadable .jsonl delta file.</div>
-        </div>
-      </div>
-    </div>
-  `;
+  replaceChildrenSafe(
+    container,
+    el(
+      "div",
+      { class: "view-toolbar" },
+      el("strong", null, "Read-Only Delta Draft Studio (Schema v1.1.1)"),
+      el("span", { class: "pill pill-ok" }, "ZERO WRITES TO knowledge-graphs/")
+    ),
+    el(
+      "div",
+      { class: "studio-grid" },
+      el(
+        "div",
+        { class: "meta-card" },
+        el("div", { class: "section-title" }, "1. Delta Header (_delta_meta)"),
+        el("label", { class: "muted-note" }, "Target Graph"),
+        el(
+          "select",
+          { id: "ds-target-graph", class: "select-input" },
+          hubs.map((h) => el("option", { value: h.id, selected: h.id === defaultSlug }, h.id))
+        ),
+        el(
+          "div",
+          { class: "btn-row" },
+          el(
+            "div",
+            { style: "flex:1;" },
+            el("label", { class: "muted-note" }, "Actor"),
+            el(
+              "select",
+              { id: "ds-actor", class: "select-input" },
+              el("option", { value: "user", selected: true }, "user"),
+              el("option", { value: "gemini" }, "gemini"),
+              el("option", { value: "script" }, "script")
+            )
+          ),
+          el(
+            "div",
+            { style: "flex:2;" },
+            el("label", { class: "muted-note" }, "Source Chat / Reference"),
+            el("input", {
+              id: "ds-source-chat",
+              class: "text-input",
+              value: "knowgraph-app:delta-studio",
+            })
+          )
+        ),
+        el("label", { class: "muted-note" }, "Summary (LLM-STE <= 180 chars)"),
+        el("input", {
+          id: "ds-summary",
+          class: "text-input",
+          value: "Validated delta draft composed in knowgraph-app Delta Studio",
+        }),
+        el(
+          "label",
+          { class: "check-row" },
+          el("input", { type: "checkbox", id: "ds-auto-canon", checked: true }),
+          el("span", null, "Auto-canonicalize symmetric edges (src < dst)")
+        ),
+        el(
+          "div",
+          { class: "section-title", id: "ds-ops-heading", style: "margin-top:6px;" },
+          `2. Operations (${studioOps.length})`
+        ),
+        el(
+          "div",
+          { class: "btn-row" },
+          el(
+            "select",
+            { id: "ds-add-op-kind", class: "select-input-sm" },
+            Object.keys(OP_TEMPLATES).map((k) => el("option", { value: k }, k))
+          ),
+          el("button", { class: "btn btn-xs", id: "ds-add-op-btn" }, "+ Add Op")
+        ),
+        el("div", {
+          id: "ds-ops-list",
+          style: "display:flex; flex-direction:column; gap:8px; max-height:420px; overflow-y:auto;",
+        }),
+        el(
+          "div",
+          { class: "btn-row", style: "margin-top:8px;" },
+          el("button", { class: "btn btn-primary", id: "ds-validate-btn" }, "Validate & Dry-Run Fold")
+        )
+      ),
+      el(
+        "div",
+        { class: "meta-card" },
+        el("div", { class: "section-title" }, "3. Validation, Dry-Run Impact & Export"),
+        el(
+          "div",
+          { id: "ds-output" },
+          el(
+            "div",
+            { class: "empty-state" },
+            "Click ",
+            el("strong", null, "Validate & Dry-Run Fold"),
+            " to check schema v1.1.1 compliance, preview exact graph impact without mutating storage, and generate a downloadable .jsonl delta file."
+          )
+        )
+      )
+    )
+  );
 
   const renderOpsList = () => {
     const heading = document.getElementById("ds-ops-heading");
     if (heading) heading.textContent = `2. Operations (${studioOps.length})`;
     const host = document.getElementById("ds-ops-list");
-    host.innerHTML = studioOps
-      .map(
-        (op, idx) => `<div style="background:#0b1120; border:1px solid #2c3a4f; border-radius:6px; padding:7px;">
-          <div class="btn-row" style="justify-content:space-between; margin-bottom:4px;">
-            <span class="pill pill-info">#${idx + 1} ${esc(op.op)}</span>
-            <button class="btn btn-xs ds-del-op" data-idx="${idx}">Remove</button>
-          </div>
-          <textarea class="textarea-input ds-op-json" data-idx="${idx}">${esc(JSON.stringify(op, null, 2))}</textarea>
-        </div>`
+    if (!host) return;
+    const opCards = studioOps.map((op, idx) =>
+      el(
+        "div",
+        {
+          style: "background:#0b1120; border:1px solid #2c3a4f; border-radius:6px; padding:7px;",
+        },
+        el(
+          "div",
+          { class: "btn-row", style: "justify-content:space-between; margin-bottom:4px;" },
+          el("span", { class: "pill pill-info" }, `#${idx + 1} ${op.op}`),
+          el(
+            "button",
+            {
+              class: "btn btn-xs ds-del-op",
+              dataset: { idx },
+              onClick: () => {
+                syncTextareasIntoStudioOps();
+                studioOps.splice(idx, 1);
+                renderOpsList();
+              },
+            },
+            "Remove"
+          )
+        ),
+        el(
+          "textarea",
+          { class: "textarea-input ds-op-json", dataset: { idx } },
+          JSON.stringify(op, null, 2)
+        )
       )
-      .join("");
-
-    host.querySelectorAll(".ds-del-op").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        syncTextareasIntoStudioOps();
-        studioOps.splice(Number(btn.dataset.idx), 1);
-        renderOpsList();
-      });
-    });
+    );
+    replaceChildrenSafe(host, opCards);
   };
 
   renderOpsList();
@@ -207,7 +258,11 @@ export function renderDeltaStudioView(container) {
         parsedOps.push(obj);
       });
     } catch (err) {
-      out.innerHTML = `<div class="pill pill-fail">JSON parse error in op editor: ${esc(err.message)}</div>`;
+      clearDeltaPreviewDiff();
+      replaceChildrenSafe(
+        out,
+        el("div", { class: "pill pill-fail" }, `JSON parse error in op editor: ${err.message}`)
+      );
       return;
     }
 
@@ -224,49 +279,120 @@ export function renderDeltaStudioView(container) {
       const res = await api.validateDeltaDraft(payload);
       lastCompiled = res;
       const dry = res.dry_run;
-      const dryHtml = dry
-        ? `<div class="btn-row" style="margin:6px 0;">
-             <span class="pill">Nodes: ${dry.before.nodes} → ${dry.after.nodes}</span>
-             <span class="pill">Edges: ${dry.before.edges} → ${dry.after.edges}</span>
-             <span class="pill">Conflicts: ${dry.before.conflicts} → ${dry.after.conflicts}</span>
-           </div>
-           ${(dry.op_outcomes || [])
-             .map(
-               (o) => `<div class="muted-note">Line ${o.line}: <strong>${esc(o.op)}</strong> ${esc(o.target_id)} → <span class="pill pill-${o.outcome === "applied" ? "ok" : o.outcome === "collision" ? "fail" : "warn"}">${esc(o.outcome)}</span> ${esc((o.diff_summary || []).join(", "))}</div>`
-             )
-             .join("")}`
-        : "";
+      const preview = res.preview || dry;
+      const hasPreviewIds =
+        preview &&
+        ((Array.isArray(preview.added_ids) && preview.added_ids.length > 0) ||
+          (Array.isArray(preview.updated_ids) && preview.updated_ids.length > 0) ||
+          (Array.isArray(preview.conflict_ids) && preview.conflict_ids.length > 0));
+      if (hasPreviewIds) {
+        applyDeltaPreviewDiff(preview);
+      } else {
+        clearDeltaPreviewDiff();
+      }
 
-      out.innerHTML = `
-        <div class="btn-row">
-          <span class="pill pill-${res.valid ? "ok" : "fail"}">${res.valid ? "VALID v1.1.1 DELTA" : `INVALID (${res.errors.length} error(s))`}</span>
-          <span class="pill pill-warn">${res.warnings.length} warning(s)</span>
-        </div>
-        <div class="muted-note" style="margin:6px 0;">Target filename: <span class="record-id">${esc(res.suggested_relpath)}</span></div>
-        ${res.errors.map((e) => `<div class="pill pill-fail" style="display:block; margin:3px 0;">[ERR op#${e.index + 1} ${esc(e.field)}] ${esc(e.message)}</div>`).join("")}
-        ${res.warnings.map((w) => `<div class="pill pill-warn" style="display:block; margin:3px 0;">[WARN op#${w.index + 1} ${esc(w.field)}] ${esc(w.message)}</div>`).join("")}
-        ${dryHtml}
-        <div class="btn-row" style="margin:8px 0;">
-          <button class="btn btn-primary btn-xs" id="ds-download-btn">Download ${esc(res.suggested_filename)}</button>
-          <button class="btn btn-xs" id="ds-copy-btn">Copy JSONL</button>
-        </div>
-        <pre class="code-block">${esc(res.compiled_jsonl)}</pre>
-      `;
+      const dryNodes = dry
+        ? [
+            el(
+              "div",
+              { class: "btn-row", style: "margin:6px 0;" },
+              el("span", { class: "pill" }, `Nodes: ${dry.before.nodes} → ${dry.after.nodes}`),
+              el("span", { class: "pill" }, `Edges: ${dry.before.edges} → ${dry.after.edges}`),
+              el(
+                "span",
+                { class: "pill" },
+                `Conflicts: ${dry.before.conflicts} → ${dry.after.conflicts}`
+              )
+            ),
+            ...(dry.op_outcomes || []).map((o) => {
+              const outcomeKind =
+                o.outcome === "applied" ? "ok" : o.outcome === "collision" ? "fail" : "warn";
+              const diffText = (o.diff_summary || []).join(", ");
+              return el(
+                "div",
+                { class: "muted-note" },
+                `Line ${o.line}: `,
+                el("strong", null, o.op),
+                ` ${o.target_id} → `,
+                el("span", { class: `pill pill-${outcomeKind}` }, o.outcome),
+                diffText ? ` ${diffText}` : ""
+              );
+            }),
+          ]
+        : [];
 
-      document.getElementById("ds-copy-btn")?.addEventListener("click", () => {
-        navigator.clipboard?.writeText(lastCompiled.compiled_jsonl).catch(() => {});
-      });
-      document.getElementById("ds-download-btn")?.addEventListener("click", () => {
-        const blob = new Blob([lastCompiled.compiled_jsonl], { type: "application/jsonl" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = lastCompiled.suggested_filename;
-        a.click();
-        URL.revokeObjectURL(url);
-      });
+      const copyBtn = el(
+        "button",
+        {
+          class: "btn btn-xs",
+          id: "ds-copy-btn",
+          onClick: () => {
+            navigator.clipboard?.writeText(lastCompiled.compiled_jsonl).catch(() => {});
+          },
+        },
+        "Copy JSONL"
+      );
+
+      const downloadBtn = el(
+        "button",
+        {
+          class: "btn btn-primary btn-xs",
+          id: "ds-download-btn",
+          onClick: () => {
+            const blob = new Blob([lastCompiled.compiled_jsonl], { type: "application/jsonl" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = lastCompiled.suggested_filename;
+            a.click();
+            URL.revokeObjectURL(url);
+          },
+        },
+        `Download ${res.suggested_filename}`
+      );
+
+      replaceChildrenSafe(
+        out,
+        el(
+          "div",
+          { class: "btn-row" },
+          el(
+            "span",
+            { class: `pill pill-${res.valid ? "ok" : "fail"}` },
+            res.valid ? "VALID v1.1.1 DELTA" : `INVALID (${res.errors.length} error(s))`
+          ),
+          el("span", { class: "pill pill-warn" }, `${res.warnings.length} warning(s)`)
+        ),
+        el(
+          "div",
+          { class: "muted-note", style: "margin:6px 0;" },
+          "Target filename: ",
+          el("span", { class: "record-id" }, res.suggested_relpath)
+        ),
+        ...res.errors.map((e) =>
+          el(
+            "div",
+            { class: "pill pill-fail", style: "display:block; margin:3px 0;" },
+            `[ERR op#${e.index + 1} ${e.field}] ${e.message}`
+          )
+        ),
+        ...res.warnings.map((w) =>
+          el(
+            "div",
+            { class: "pill pill-warn", style: "display:block; margin:3px 0;" },
+            `[WARN op#${w.index + 1} ${w.field}] ${w.message}`
+          )
+        ),
+        ...dryNodes,
+        el("div", { class: "btn-row", style: "margin:8px 0;" }, downloadBtn, copyBtn),
+        el("pre", { class: "code-block" }, res.compiled_jsonl)
+      );
     } catch (err) {
-      out.innerHTML = `<div class="pill pill-fail">Validation failed: ${esc(err.message)}</div>`;
+      clearDeltaPreviewDiff();
+      replaceChildrenSafe(
+        out,
+        el("div", { class: "pill pill-fail" }, `Validation failed: ${err.message}`)
+      );
     }
   });
 }

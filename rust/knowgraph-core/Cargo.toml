@@ -1,0 +1,11 @@
+[package]
+name = "knowgraph-core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust, WASM-ready core crate for KnowGraph client-side local mode."
+license = "MIT"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
