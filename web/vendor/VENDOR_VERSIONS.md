@@ -15,9 +15,12 @@ All third-party browser libraries are vendored locally under `web/vendor/` to el
 | `cytoscape-fcose.js` | `cytoscape-fcose` | `2.2.0` | MIT | 57239 | https://unpkg.com/cytoscape-fcose@2.2.0/cytoscape-fcose.js | `sha384-uk5Wbjq1+KqUdHO30w7N7GrEGdzBhaJeW9o/ANF6v9+yx3M/cBmoX51C000JNCUf` |
 | `dagre.min.js` | `dagre` | `0.8.5` | MIT | 283803 | https://unpkg.com/dagre@0.8.5/dist/dagre.min.js | `sha384-2IH3T69EIKYC4c+RXZifZRvaH5SRUdacJW7j6HtE5rQbvLhKKdawxq6vpIzJ7j9M` |
 | `cytoscape-dagre.js` | `cytoscape-dagre` | `2.5.0` | MIT | 12665 | https://unpkg.com/cytoscape-dagre@2.5.0/cytoscape-dagre.js | `sha384-u69h9ebXeSjlg6q/rb1zKTRAGu/h8deCl0409xpS/QJctMKnc4M9Fzkm01VOQdeF` |
+| `knowgraph_core.js` | `knowgraph-core` (`wasm-bindgen 0.2.131`) | `4.0.0` | MIT | 14831 | local build (`rust/knowgraph-core`, `--features wasm`) | `sha384-h/kSBgBWHVLOhiPs8jp6ebsJfrm8ME0x/71iLz4j74+/orEjacxQc0QHBJKY4BtU` |
+| `knowgraph_core_bg.wasm` | `knowgraph-core` (`wasm-bindgen 0.2.131`) | `4.0.0` | MIT | 914686 | local build (`rust/knowgraph-core`, `--features wasm`) | `sha384-ILE8WGSuqK/SDQnOxVyu/+jsTHI/iNtWuEFL1BxEuwXyc+DBzLDXKSAfh7p4BLqa` |
 
 ## Auto-Registration Verification
 
 - `cytoscape-fcose.js` (line 1497): auto-registers `fcose` on global `window.cytoscape` when `typeof cytoscape !== 'undefined'`.
 - `cytoscape-dagre.js` (line 113): auto-registers `dagre` on global `window.cytoscape` when `typeof cytoscape !== 'undefined'`.
 - Both also export globals (`window.cytoscapeFcose`, `window.cytoscapeDagre`) for explicit registration fallback via `window.cytoscape.use(...)`.
+- `knowgraph_core.js` + `knowgraph_core_bg.wasm`: lazy-loaded via `import.meta.url` inside `web/js/local_fs_adapter.js` (zero CDN; requires `script-src 'self' 'wasm-unsafe-eval'`).

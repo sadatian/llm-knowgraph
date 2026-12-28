@@ -1,39 +1,35 @@
 /**
  * Strict-CSP ES module wrapping the browser File System Access API
  * for strictly read-only access to a local `knowledge-graphs/` directory
- * and client-side Local Mode graph projection (zero server / zero OAuth).
+ * and WASM-powered client-side Local Mode backed by `knowgraph-core`.
  */
 
-const DEFAULT_NODE_STYLES = {
-  method: { shape: "round-rectangle", color: "#38bdf8", border: "#0284c7", badge: "M" },
-  tool: { shape: "hexagon", color: "#a78bfa", border: "#7c3aed", badge: "T" },
-  concept: { shape: "ellipse", color: "#34d399", border: "#059669", badge: "C" },
-  dataset: { shape: "barrel", color: "#fbbf24", border: "#d97706", badge: "D" },
-  compound: { shape: "diamond", color: "#f472b6", border: "#db2777", badge: "X" },
-  claim: { shape: "tag", color: "#fb923c", border: "#ea580c", badge: "!" },
-  source: { shape: "rectangle", color: "#94a3b8", border: "#475569", badge: "S" },
-  event: { shape: "star", color: "#facc15", border: "#ca8a04", badge: "E" },
-  person: { shape: "ellipse", color: "#60a5fa", border: "#2563eb", badge: "P" },
-  org: { shape: "octagon", color: "#2dd4bf", border: "#0d9488", badge: "O" },
-  location: { shape: "triangle", color: "#c084fc", border: "#9333ea", badge: "L" },
-};
+import initWasm, {
+  wasm_compile_workspace,
+  wasm_audit_workspace,
+  wasm_replay_graph,
+  wasm_validate_delta,
+  wasm_diff_archive,
+} from "../vendor/knowgraph_core.js";
 
-const DEFAULT_EDGE_STYLES = {
-  uses: { color: "#60a5fa", style: "solid", dir: "directed" },
-  supports: { color: "#34d399", style: "solid", dir: "directed" },
-  contradicts: { color: "#f87171", style: "dashed", dir: "symmetric" },
-  failed_because: { color: "#ef4444", style: "dashed", dir: "directed" },
-  supersedes: { color: "#fbbf24", style: "solid", dir: "directed" },
-  isomorphic_to: { color: "#c084fc", style: "dotted", dir: "symmetric" },
-  related_to: { color: "#94a3b8", style: "dotted", dir: "symmetric" },
-  part_of: { color: "#38bdf8", style: "solid", dir: "directed" },
-  produced_by: { color: "#a78bfa", style: "solid", dir: "directed" },
-  interacts_with: { color: "#f472b6", style: "solid", dir: "symmetric" },
-  alternative_to: { color: "#fb923c", style: "dashed", dir: "symmetric" },
-  same_as_candidate: { color: "#facc15", style: "dotted", dir: "symmetric" },
-  causes: { color: "#f97316", style: "solid", dir: "directed" },
-  applies_to: { color: "#2dd4bf", style: "solid", dir: "directed" },
-};
+let wasmInitPromise = null;
+
+/**
+ * Lazily initializes the vendored `knowgraph-core` WASM module once per page load.
+ * Uses a relative module URL (zero CDN, strict CSP compliant).
+ * @returns {Promise<object>}
+ */
+export async function ensureWasmLoaded() {
+  if (!wasmInitPromise) {
+    wasmInitPromise = initWasm({
+      module_or_path: new URL("../vendor/knowgraph_core_bg.wasm", import.meta.url),
+    }).catch((err) => {
+      wasmInitPromise = null;
+      throw err;
+    });
+  }
+  return wasmInitPromise;
+}
 
 /**
  * Returns true if the current environment supports `window.showDirectoryPicker`.
@@ -157,1088 +153,592 @@ export async function readKnowledgeGraphFile(rootHandle, relativePath) {
   return readLocalFileText(fileHandle);
 }
 
-function parseJsonlRecords(text, relpath) {
-  const records = [];
-  const errors = [];
-  const cleaned = String(text || "").replace(/^\uFEFF/, "");
-  const lines = cleaned.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
-    if (!trimmed) continue;
-    try {
-      const obj = JSON.parse(trimmed);
-      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-        records.push({ line_no: i + 1, data: obj });
-      } else {
-        errors.push({ file: relpath, line_no: i + 1, error: "Expected JSON object" });
-      }
-    } catch (err) {
-      errors.push({ file: relpath, line_no: i + 1, error: String(err.message || err) });
-    }
-  }
-  return { records, errors };
-}
-
-function buildVisualSchema(rawSchema) {
-  const raw = rawSchema && typeof rawSchema === "object" ? rawSchema : {};
-  const nodeStyles = { ...DEFAULT_NODE_STYLES };
-  const fallbackColors = ["#22d3ee", "#818cf8", "#4ade80", "#fb7185", "#fcd34d"];
-  let idx = 0;
-  for (const key of Object.keys(raw.node_types || {})) {
-    if (!nodeStyles[key]) {
-      const c = fallbackColors[idx % fallbackColors.length];
-      nodeStyles[key] = {
-        shape: "round-rectangle",
-        color: c,
-        border: c,
-        badge: key.slice(0, 1).toUpperCase(),
-      };
-      idx += 1;
-    }
-  }
-  const edgeStyles = { ...DEFAULT_EDGE_STYLES };
-  for (const key of Object.keys(raw.edge_types || {})) {
-    if (!edgeStyles[key]) {
-      edgeStyles[key] = { color: "#94a3b8", style: "solid", dir: "directed" };
-    }
-  }
+function nowUtcTimestamps() {
+  const iso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
   return {
-    schema_version: raw.schema_version || "1.1.1",
-    raw,
-    visual: {
-      node_styles: nodeStyles,
-      edge_styles: edgeStyles,
-    },
+    iso_now: iso,
+    file_ts: iso.replace(/[-:]/g, ""),
+    today_date: iso.slice(0, 10),
   };
 }
 
-function computeCircularPositions(ids, radiusBase = 220) {
-  const sorted = [...ids].sort();
-  const n = sorted.length;
-  const pos = new Map();
-  if (n === 0) return pos;
-  if (n === 1) {
-    pos.set(sorted[0], { x: 0, y: 0 });
-    return pos;
+function projectTopKSkeleton(skeleton, maxNodesRaw, rankRaw = "degree") {
+  if (!skeleton || typeof skeleton !== "object") return skeleton;
+  const parsed = Number(maxNodesRaw);
+  if (!Number.isFinite(parsed) || parsed < 1) return skeleton;
+  const maxNodes = Math.floor(parsed);
+  const rank = rankRaw === "pagerank" ? "pagerank" : "degree";
+  const nodes = Array.isArray(skeleton.nodes) ? skeleton.nodes : [];
+  const edges = Array.isArray(skeleton.edges) ? skeleton.edges : [];
+  const totalNodes = nodes.length;
+  const totalEdges = edges.length;
+
+  if (totalNodes <= maxNodes) {
+    return {
+      ...skeleton,
+      truncated: false,
+      total_nodes: totalNodes,
+      total_edges: totalEdges,
+      rank,
+    };
   }
-  const r = Math.max(radiusBase, 55 * Math.sqrt(n));
-  sorted.forEach((id, i) => {
-    const angle = (2 * Math.PI * i) / n;
-    pos.set(id, {
-      x: Math.round(Math.cos(angle) * r),
-      y: Math.round(Math.sin(angle) * r),
-    });
-  });
-  return pos;
-}
 
-const SET_UNION_ARRAY_KEYS = new Set(["aliases", "tags", "xrefs"]);
-const DEFAULT_SYMMETRIC_RELS = new Set([
-  "contradicts",
-  "isomorphic_to",
-  "related_to",
-  "interacts_with",
-  "alternative_to",
-  "same_as_candidate",
-]);
-
-function getSymmetricRels(rawSchema) {
-  const ed = rawSchema?.edge_directionality;
-  if (!ed || typeof ed !== "object") return DEFAULT_SYMMETRIC_RELS;
-  const out = new Set();
-  for (const [rel, spec] of Object.entries(ed)) {
-    if (spec && typeof spec === "object" && spec.dir === "symmetric") {
-      out.add(rel);
-    }
+  const idToIdx = new Map();
+  const nodeIds = new Array(totalNodes);
+  for (let i = 0; i < totalNodes; i += 1) {
+    const id = String(nodes[i]?.id || "");
+    idToIdx.set(id, i);
+    nodeIds[i] = id;
   }
-  return out.size > 0 ? out : DEFAULT_SYMMETRIC_RELS;
-}
 
-function stableJson(value) {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  const keys = Object.keys(value).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(value[k])}`).join(",")}}`;
-}
+  const degree = new Array(totalNodes).fill(0);
+  const adj = rank === "pagerank" ? Array.from({ length: totalNodes }, () => []) : null;
 
-function recordsEquivalent(a, b) {
-  const strip = (obj) => {
-    const out = {};
-    for (const [k, v] of Object.entries(obj || {})) {
-      if (k !== "updated_at" && k !== "recorded_at") out[k] = v;
-    }
-    return out;
-  };
-  return stableJson(strip(a)) === stableJson(strip(b));
-}
-
-function setUnionList(existing, incoming) {
-  const out = Array.isArray(existing) ? existing.slice() : [];
-  const seen = new Set(out.map(stableJson));
-  for (const item of incoming) {
-    const key = stableJson(item);
-    if (!seen.has(key)) {
-      out.push(item);
-      seen.add(key);
-    }
-  }
-  return out;
-}
-
-function dateFromIso(ts) {
-  if (typeof ts === "string" && ts.length >= 10 && ts[4] === "-" && ts[7] === "-") {
-    return ts.slice(0, 10);
-  }
-  return String(ts || "");
-}
-
-function canonicalizeSymmetricEdge(edge, symmetricRels) {
-  const rel = edge?.rel;
-  const src = edge?.src;
-  const dst = edge?.dst;
-  if (symmetricRels.has(rel) && typeof src === "string" && typeof dst === "string" && src > dst) {
-    edge.src = dst;
-    edge.dst = src;
-    if (typeof edge.id === "string") {
-      const oldPrefix = `edge:${src}__${rel}__${dst}__`;
-      const newPrefix = `edge:${dst}__${rel}__${src}__`;
-      if (edge.id.startsWith(oldPrefix)) {
-        edge.id = newPrefix + edge.id.slice(oldPrefix.length);
+  for (const e of edges) {
+    const u = idToIdx.get(String(e?.src || ""));
+    const v = idToIdx.get(String(e?.dst || ""));
+    if (u !== undefined && v !== undefined) {
+      degree[u] += 1;
+      degree[v] += 1;
+      if (adj) {
+        adj[u].push(v);
+        if (u !== v) adj[v].push(u);
       }
     }
-    return true;
+  }
+
+  let scores;
+  if (rank === "pagerank" && totalNodes > 0) {
+    const d = 0.85;
+    let pr = new Array(totalNodes).fill(1 / totalNodes);
+    let next = new Array(totalNodes).fill(0);
+    for (let iter = 0; iter < 20; iter += 1) {
+      const base = (1 - d) / totalNodes;
+      let danglingSum = 0;
+      for (let i = 0; i < totalNodes; i += 1) {
+        next[i] = base;
+        if (adj[i].length === 0) danglingSum += pr[i];
+      }
+      const danglingContrib = (d * danglingSum) / totalNodes;
+      for (let i = 0; i < totalNodes; i += 1) {
+        next[i] += danglingContrib;
+        const deg = adj[i].length;
+        if (deg > 0) {
+          const share = (d * pr[i]) / deg;
+          for (const nbr of adj[i]) next[nbr] += share;
+        }
+      }
+      const tmp = pr;
+      pr = next;
+      next = tmp;
+    }
+    scores = pr;
+  } else {
+    scores = degree;
+  }
+
+  const order = Array.from({ length: totalNodes }, (_, i) => i);
+  order.sort((a, b) => {
+    if (scores[b] !== scores[a]) return scores[b] - scores[a];
+    return nodeIds[a] < nodeIds[b] ? -1 : nodeIds[a] > nodeIds[b] ? 1 : 0;
+  });
+  order.length = maxNodes;
+
+  const keptSet = new Set(order.map((i) => nodeIds[i]));
+  const keptNodes = order.map((i) => nodes[i]);
+  const keptEdges = edges.filter(
+    (e) => keptSet.has(String(e?.src || "")) && keptSet.has(String(e?.dst || ""))
+  );
+
+  return {
+    ...skeleton,
+    nodes: keptNodes,
+    edges: keptEdges,
+    truncated: true,
+    max_nodes: maxNodes,
+    rank,
+    total_nodes: totalNodes,
+    total_edges: totalEdges,
+  };
+}
+
+function recordContainsLower(value, qLower) {
+  if (value === null || value === undefined) return false;
+  if (typeof value === "string") return value.toLowerCase().includes(qLower);
+  if (typeof value === "number") return String(value).includes(qLower);
+  if (typeof value === "boolean") return (value ? "true" : "false").includes(qLower);
+  if (Array.isArray(value)) return value.some((item) => recordContainsLower(item, qLower));
+  if (typeof value === "object") {
+    for (const [k, v] of Object.entries(value)) {
+      if (k.toLowerCase().includes(qLower) || recordContainsLower(v, qLower)) return true;
+    }
   }
   return false;
 }
 
-function makeLocalCollisionId(slug, targetId, suffix) {
-  const safe = String(targetId || "item")
-    .toLowerCase()
-    .replace(/[^a-z0-9_]/g, "_")
-    .slice(0, 36);
-  const sfx = String(suffix || "").replace(/[^a-z0-9_]/g, "_").slice(0, 24);
-  return `conflict:delta_collision_${safe}_${sfx}`;
+function tokenizeSearchText(text) {
+  const tokens = [];
+  const raw = String(text || "");
+  const parts = raw.toLowerCase().split(/[^a-z0-9_]+/).filter(Boolean);
+  for (const part of parts) {
+    tokens.push(part);
+    if (part.includes("_")) {
+      for (const seg of part.split("_").filter(Boolean)) {
+        if (seg !== part) tokens.push(seg);
+      }
+    }
+  }
+  return tokens;
 }
 
-function deepMergeProperties(target, patch, prefix, filename, ts, priorWrites, collisions, diffs) {
-  for (const [key, val] of Object.entries(patch || {})) {
-    const path = prefix ? `${prefix}.${key}` : key;
-    if (val === null) {
-      if (Object.prototype.hasOwnProperty.call(target, key)) {
-        delete target[key];
-        diffs.push(`del ${path}`);
-      }
-      priorWrites.delete(path);
-      continue;
+function makeSearchSnippet(summary, queryTokens) {
+  if (!summary) return "";
+  const words = String(summary).split(/\s+/).filter(Boolean);
+  if (words.length === 0) return "";
+  let firstHit = -1;
+  const highlighted = words.map((w, idx) => {
+    const lw = w.toLowerCase();
+    const matched = queryTokens.some((qt) => lw.startsWith(qt));
+    if (matched) {
+      if (firstHit < 0) firstHit = idx;
+      return `[${w}]`;
     }
-    if (
-      val &&
-      typeof val === "object" &&
-      !Array.isArray(val) &&
-      target[key] &&
-      typeof target[key] === "object" &&
-      !Array.isArray(target[key])
-    ) {
-      deepMergeProperties(target[key], val, path, filename, ts, priorWrites, collisions, diffs);
-      continue;
-    }
-    if (SET_UNION_ARRAY_KEYS.has(key) && Array.isArray(val)) {
-      const prev = Array.isArray(target[key]) ? target[key] : [];
-      const merged = setUnionList(prev, val);
-      if (merged.length !== prev.length) {
-        target[key] = merged;
-        diffs.push(`union ${path} (+${merged.length - prev.length})`);
-      }
-      continue;
-    }
-    let keepIncoming = true;
-    const prevWrite = priorWrites.get(path);
-    if (prevWrite && prevWrite.filename !== filename && stableJson(prevWrite.val) !== stableJson(val)) {
-      collisions.push({ path, oldVal: prevWrite.val, oldDf: prevWrite.filename, newVal: val, newDf: filename });
-      if (prevWrite.ts && ts < prevWrite.ts) keepIncoming = false;
-    }
-    if (keepIncoming) {
-      const oldV = target[key];
-      target[key] = structuredClone(val);
-      priorWrites.set(path, { val: structuredClone(val), filename, ts });
-      if (stableJson(oldV) !== stableJson(val)) diffs.push(`set ${path}`);
+    return w;
+  });
+  const center = firstHit >= 0 ? firstHit : 0;
+  const start = Math.max(0, center - 6);
+  const end = Math.min(highlighted.length, start + 18);
+  let out = highlighted.slice(start, end).join(" ");
+  if (start > 0) out = `...${out}`;
+  if (end < highlighted.length) out += "...";
+  return out;
+}
+
+function flattenRecordText(val, out) {
+  if (val === null || val === undefined || typeof val === "boolean") return;
+  if (typeof val === "number") {
+    out.push(String(val));
+    return;
+  }
+  if (typeof val === "string") {
+    out.push(val);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) flattenRecordText(item, out);
+    return;
+  }
+  if (typeof val === "object") {
+    for (const [k, v] of Object.entries(val)) {
+      out.push(k);
+      flattenRecordText(v, out);
     }
   }
 }
 
-function applyUpdateRecord(
-  existing,
-  targetId,
-  payload,
-  protectedKeys,
-  nullableKeys,
-  allowSetUnion,
-  priorWrites,
-  slug,
-  filename,
-  relpath,
-  seq,
-  lineNo,
-  ts,
-  source,
-  conflictsMap,
-  opKind
-) {
-  const rec = existing.record;
-  const collisions = [];
-  const diffs = [];
-  for (const [k, v] of Object.entries(payload || {})) {
-    if (k === "properties" && v && typeof v === "object" && !Array.isArray(v)) {
-      if (!rec.properties || typeof rec.properties !== "object" || Array.isArray(rec.properties)) {
-        rec.properties = {};
-      }
-      deepMergeProperties(rec.properties, v, "properties", filename, ts, priorWrites, collisions, diffs);
-      continue;
-    }
-    if (allowSetUnion && SET_UNION_ARRAY_KEYS.has(k) && Array.isArray(v)) {
-      const curList = Array.isArray(rec[k]) ? rec[k] : [];
-      const merged = setUnionList(curList, v);
-      if (merged.length !== curList.length) {
-        rec[k] = merged;
-        diffs.push(`union ${k} (+${merged.length - curList.length})`);
-      }
-      continue;
-    }
-    if (v === null) {
-      if (nullableKeys.has(k)) {
-        rec[k] = null;
-        diffs.push(`set ${k}=null`);
-      } else if (!protectedKeys.has(k) && Object.prototype.hasOwnProperty.call(rec, k)) {
-        delete rec[k];
-        diffs.push(`del ${k}`);
-      }
-      priorWrites.delete(k);
-      continue;
-    }
-    let keepIncoming = true;
-    const prevWrite = priorWrites.get(k);
-    if (prevWrite && prevWrite.filename !== filename && stableJson(prevWrite.val) !== stableJson(v)) {
-      collisions.push({ path: k, oldVal: prevWrite.val, oldDf: prevWrite.filename, newVal: v, newDf: filename });
-      if (prevWrite.ts && ts < prevWrite.ts) keepIncoming = false;
-    }
-    if (keepIncoming) {
-      const oldV = rec[k];
-      rec[k] = structuredClone(v);
-      priorWrites.set(k, { val: structuredClone(v), filename, ts });
-      if (stableJson(oldV) !== stableJson(v)) diffs.push(`set ${k}`);
+function buildAdjacencyFromEdges(edges) {
+  const adj = new Map();
+  for (const e of edges || []) {
+    const s = String(e?.src || "");
+    const t = String(e?.dst || "");
+    if (!adj.has(s)) adj.set(s, []);
+    if (!adj.has(t)) adj.set(t, []);
+    adj.get(s).push({ other: t, edgeId: String(e?.id || "") });
+    if (t !== s) {
+      adj.get(t).push({ other: s, edgeId: String(e?.id || "") });
     }
   }
-  if (ts) rec.updated_at = ts;
-  if (existing.delta_state === "base") existing.delta_state = "updated";
-  let collisionId = null;
-  if (collisions.length > 0) {
-    for (const c of collisions) {
-      collisionId = makeLocalCollisionId(slug, targetId, `${opKind}_${c.path}_${seq}_${lineNo}`);
-      conflictsMap.set(collisionId, {
-        record: {
-          record_type: "conflict",
-          id: collisionId,
-          kind: "delta_collision",
-          refs: [targetId],
-          note: `Uncompacted ${opKind} collision on ${targetId}.${c.path}: ${c.oldDf}=${JSON.stringify(c.oldVal)} vs ${c.newDf}=${JSON.stringify(c.newVal)}; kept latest (${ts})`.slice(0, 240),
-          source: source || filename,
-          status: "open",
-          created_at: ts,
-          resolved_at: null,
-          resolution_note: null,
-          resolved_by: null,
-        },
-        delta_state: "added",
-        origin_file: relpath,
-        origin_line: lineNo,
-      });
-    }
-  }
-  return { outcome: collisions.length > 0 ? "collision" : "applied", collisionId, diffs };
+  return adj;
 }
 
-function applyDeltaOps(
-  slug,
-  nodesMap,
-  edgesMap,
-  conflictsMap,
-  deltaOps,
-  filename,
-  relpath,
-  seq,
-  dMeta,
-  symmetricRels,
-  nodeDeltaWrites,
-  edgeDeltaWrites
-) {
-  const outcomes = [];
-  for (const rec of deltaOps) {
-    const d = rec.data || {};
-    const op = String(d.op || "");
-    const targetId = String(d.target_id || "");
-    const reason = String(d.reason || "");
-    const source = String(d.source || "");
-    const ts = String(d.ts || dMeta?.created_at || "");
-    const payload = d.data && typeof d.data === "object" && !Array.isArray(d.data) ? structuredClone(d.data) : {};
-
-    let outcome = "applied";
-    let collisionId = null;
-    let diffSummary = [];
-
-    if (op === "add_node") {
-      const nodeObj = { record_type: "node", id: targetId, ...payload };
-      const nid = String(nodeObj.id || targetId);
-      if (!nodesMap.has(nid)) {
-        nodesMap.set(nid, {
-          record: nodeObj,
-          delta_state: "added",
-          origin_file: relpath,
-          origin_line: rec.line_no,
-        });
-        diffSummary = [`added node ${nid}`];
-      } else if (recordsEquivalent(nodesMap.get(nid).record, nodeObj)) {
-        outcome = "noop_duplicate";
-      } else {
-        outcome = "collision";
-        collisionId = makeLocalCollisionId(slug, nid, `add_node_${seq}_${rec.line_no}`);
-        conflictsMap.set(collisionId, {
-          record: {
-            record_type: "conflict",
-            id: collisionId,
-            kind: "delta_collision",
-            refs: [nid],
-            note: `add_node collision on ${nid} in ${filename}:${rec.line_no}; existing node retained`.slice(0, 240),
-            source: source || filename,
-            status: "open",
-            created_at: ts,
-            resolved_at: null,
-            resolution_note: null,
-            resolved_by: null,
-          },
-          delta_state: "added",
-          origin_file: relpath,
-          origin_line: rec.line_no,
-        });
-      }
-    } else if (op === "update_node") {
-      const existing = nodesMap.get(targetId);
-      if (!existing) {
-        outcome = "missing_target";
-      } else {
-        if (!nodeDeltaWrites.has(targetId)) nodeDeltaWrites.set(targetId, new Map());
-        const res = applyUpdateRecord(
-          existing,
-          targetId,
-          payload,
-          new Set(["id", "record_type", "type", "label"]),
-          new Set(["valid_to", "updated_at"]),
-          true,
-          nodeDeltaWrites.get(targetId),
-          slug,
-          filename,
-          relpath,
-          seq,
-          rec.line_no,
-          ts,
-          source,
-          conflictsMap,
-          "update_node"
-        );
-        outcome = res.outcome;
-        collisionId = res.collisionId;
-        diffSummary = res.diffs;
-      }
-    } else if (op === "add_edge") {
-      const edgeObj = { record_type: "edge", id: targetId, ...payload };
-      const swapped = canonicalizeSymmetricEdge(edgeObj, symmetricRels);
-      const eid = String(edgeObj.id || targetId);
-      if (!edgesMap.has(eid)) {
-        edgesMap.set(eid, {
-          record: edgeObj,
-          delta_state: "added",
-          origin_file: relpath,
-          origin_line: rec.line_no,
-        });
-        diffSummary = [swapped ? `added edge ${eid} (canonicalized src<dst)` : `added edge ${eid}`];
-      } else if (recordsEquivalent(edgesMap.get(eid).record, edgeObj)) {
-        outcome = "noop_duplicate";
-      } else {
-        outcome = "collision";
-        collisionId = makeLocalCollisionId(slug, eid, `add_edge_${seq}_${rec.line_no}`);
-        conflictsMap.set(collisionId, {
-          record: {
-            record_type: "conflict",
-            id: collisionId,
-            kind: "delta_collision",
-            refs: [eid],
-            note: `add_edge collision on ${eid} in ${filename}:${rec.line_no}; existing edge retained`.slice(0, 240),
-            source: source || filename,
-            status: "open",
-            created_at: ts,
-            resolved_at: null,
-            resolution_note: null,
-            resolved_by: null,
-          },
-          delta_state: "added",
-          origin_file: relpath,
-          origin_line: rec.line_no,
-        });
-      }
-    } else if (op === "update_edge") {
-      const existing = edgesMap.get(targetId);
-      if (!existing) {
-        outcome = "missing_target";
-      } else {
-        if (!edgeDeltaWrites.has(targetId)) edgeDeltaWrites.set(targetId, new Map());
-        const res = applyUpdateRecord(
-          existing,
-          targetId,
-          payload,
-          new Set(["id", "record_type", "src", "rel", "dst"]),
-          new Set(["valid_to", "updated_at", "superseded_by"]),
-          false,
-          edgeDeltaWrites.get(targetId),
-          slug,
-          filename,
-          relpath,
-          seq,
-          rec.line_no,
-          ts,
-          source,
-          conflictsMap,
-          "update_edge"
-        );
-        outcome = res.outcome;
-        collisionId = res.collisionId;
-        diffSummary = res.diffs;
-      }
-    } else if (op === "supersede_edge") {
-      const existing = edgesMap.get(targetId);
-      if (!existing) {
-        outcome = "missing_target";
-      } else {
-        const supBy = payload.new_edge_id ?? payload.superseded_by ?? null;
-        existing.record.status = "superseded";
-        existing.record.valid_to = typeof payload.valid_to === "string" ? payload.valid_to : dateFromIso(ts);
-        existing.record.superseded_by = supBy;
-        if (ts) existing.record.updated_at = ts;
-        existing.delta_state = "status_changed";
-        diffSummary = [`status=superseded, superseded_by=${supBy || ""}`];
-      }
-    } else if (op === "retract_edge") {
-      const existing = edgesMap.get(targetId);
-      if (!existing) {
-        outcome = "missing_target";
-      } else {
-        existing.record.status = "retracted";
-        existing.record.valid_to = typeof payload.valid_to === "string" ? payload.valid_to : dateFromIso(ts);
-        if (ts) existing.record.updated_at = ts;
-        if (!existing.record.properties || typeof existing.record.properties !== "object") {
-          existing.record.properties = {};
-        }
-        existing.record.properties.retraction_reason = reason;
-        existing.delta_state = "status_changed";
-        diffSummary = ["status=retracted"];
-      }
-    } else if (op === "flag_conflict") {
-      const confObj = {
-        record_type: "conflict",
-        id: targetId,
-        status: "open",
-        created_at: ts,
-        source,
-        note: reason,
-        ...payload,
+function normalizeInputFiles(filesArray) {
+  if (!Array.isArray(filesArray)) {
+    throw new TypeError("filesArray must be an array of { relpath, content, size_bytes? }.");
+  }
+  return filesArray
+    .map((f) => {
+      const content = typeof f?.content === "string" ? f.content : String(f?.content ?? "");
+      const relpath = String(f?.relpath || f?.path || "").trim();
+      const entry = {
+        relpath,
+        content,
+        size_bytes:
+          typeof f?.size_bytes === "number" && Number.isFinite(f.size_bytes)
+            ? f.size_bytes
+            : new TextEncoder().encode(content).byteLength,
       };
-      const cid = String(confObj.id || targetId);
-      if (!conflictsMap.has(cid)) {
-        conflictsMap.set(cid, {
-          record: confObj,
-          delta_state: "added",
-          origin_file: relpath,
-          origin_line: rec.line_no,
-        });
-        diffSummary = [`flagged conflict ${cid}`];
-      } else if (recordsEquivalent(conflictsMap.get(cid).record, confObj)) {
-        outcome = "noop_duplicate";
-      } else {
-        outcome = "collision";
-        collisionId = makeLocalCollisionId(slug, cid, `flag_conflict_${seq}_${rec.line_no}`);
-        conflictsMap.set(collisionId, {
-          record: {
-            record_type: "conflict",
-            id: collisionId,
-            kind: "delta_collision",
-            refs: [cid],
-            note: `flag_conflict collision on ${cid} in ${filename}:${rec.line_no}; existing conflict retained`.slice(0, 240),
-            source: source || filename,
-            status: "open",
-            created_at: ts,
-            resolved_at: null,
-            resolution_note: null,
-            resolved_by: null,
-          },
-          delta_state: "added",
-          origin_file: relpath,
-          origin_line: rec.line_no,
-        });
+      if (f?.mime_type) entry.mime_type = String(f.mime_type);
+      if (typeof f?.mtime_ns === "number" && Number.isFinite(f.mtime_ns)) {
+        entry.mtime_ns = f.mtime_ns;
       }
-    } else if (op === "resolve_conflict") {
-      const existing = conflictsMap.get(targetId);
-      if (!existing) {
-        outcome = "missing_target";
-      } else {
-        const newStatus = String(payload.status || "resolved");
-        existing.record.status = newStatus;
-        existing.record.resolved_at = ts;
-        existing.record.resolution_note = reason || payload.resolution_note || null;
-        existing.record.resolved_by = source || payload.resolved_by || null;
-        existing.delta_state = "status_changed";
-        diffSummary = [`conflict status=${newStatus}`];
-      }
-    } else {
-      outcome = "invalid";
-    }
-
-    outcomes.push({
-      line: rec.line_no,
-      op,
-      target_id: targetId,
-      outcome,
-      reason,
-      source,
-      ts,
-      data: payload,
-      collision_id: collisionId,
-      diff_summary: diffSummary,
-    });
-  }
-  return outcomes;
+      return entry;
+    })
+    .filter((f) => f.relpath.length > 0)
+    .sort((a, b) => (a.relpath < b.relpath ? -1 : a.relpath > b.relpath ? 1 : 0));
 }
 
-/**
- * Loads a local `knowledge-graphs/` directory strictly read-only into an in-memory
- * client-side workspace compatible with KnowGraph UI views (Meta, Overview, Subgraph,
- * Inspector, Table, Deltas, Audit, Schema, Archive, and Search).
- *
- * @param {FileSystemDirectoryHandle} rootHandle
- * @returns {Promise<object>}
- */
-export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
-  const startedAt = performance.now();
-  const targetHandle = await resolveKnowledgeGraphsHandle(rootHandle);
-  const files = await listLocalFiles(targetHandle);
-  files.sort((a, b) => a.path.localeCompare(b.path));
+function compareSortValues(a, b) {
+  const aNull = a === null || a === undefined;
+  const bNull = b === null || b === undefined;
+  if (aNull && bNull) return 0;
+  if (aNull) return -1;
+  if (bNull) return 1;
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  const sa = String(a);
+  const sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
 
-  let rawSchema = null;
-  const graphEntries = new Map();
-  const deltaEntries = new Map();
-  const archiveFiles = [];
-
-  for (const entry of files) {
-    if (entry.path === "schema.json") {
-      try {
-        rawSchema = JSON.parse(await readLocalFileText(entry.handle));
-      } catch {
-        rawSchema = null;
-      }
-    } else if (entry.path.startsWith("graphs/") && entry.path.endsWith(".jsonl")) {
-      const slug = entry.path.slice("graphs/".length, -".jsonl".length);
-      if (slug && !slug.includes("/")) {
-        graphEntries.set(slug, entry);
-      }
-    } else if (entry.path.startsWith("deltas/") && entry.path.endsWith(".jsonl")) {
-      const fname = entry.path.slice("deltas/".length);
-      const slug = fname.split("__")[0];
-      if (slug) {
-        if (!deltaEntries.has(slug)) deltaEntries.set(slug, []);
-        deltaEntries.get(slug).push({ ...entry, filename: fname });
-      }
-    } else if (entry.path.startsWith("archive/")) {
-      archiveFiles.push({
-        filename: entry.name,
-        relpath: entry.path,
-        size_bytes: 0,
-      });
-    }
-  }
-
-  const schema = buildVisualSchema(rawSchema);
-  const allSlugs = Array.from(new Set([...graphEntries.keys(), ...deltaEntries.keys()])).sort();
-  const hubPos = computeCircularPositions(allSlugs, 240);
-
-  const hubs = [];
-  const overviewClusters = [];
-  const overviewNodes = [];
-  const overviewEdges = [];
-  const skeletonsBySlug = new Map();
-  const recordsBySlug = new Map();
-  const deltasBySlug = new Map();
+function buildWorkspaceProvider(compiled, normalizedFiles, folderName, rootHandle, elapsedMs) {
+  const slugsMap = compiled.slugs || {};
+  const allSlugs = Object.keys(slugsMap).sort();
   const rawFilesByRelpath = new Map();
-  const parseErrorsAll = [];
-
-  let totalNodes = 0;
-  let totalEdges = 0;
-  let totalConflicts = 0;
-  let totalDeltas = 0;
-
-  const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, allSlugs.length))));
-  const clusterSpacingX = 1400;
-  const clusterSpacingY = 1050;
-
-  for (let slugIdx = 0; slugIdx < allSlugs.length; slugIdx += 1) {
-    const slug = allSlugs[slugIdx];
-    const gEntry = graphEntries.get(slug);
-    const dList = (deltaEntries.get(slug) || []).sort((a, b) => a.filename.localeCompare(b.filename));
-
-    let metaData = {
-      record_type: "_meta",
-      graph_id: slug,
-      title: slug.replace(/_/g, " "),
-      summary: "",
-      domain: "",
-    };
-    const canonicalNodes = new Map();
-    const canonicalEdges = new Map();
-    const canonicalConflicts = new Map();
-
-    if (gEntry) {
-      const text = await readLocalFileText(gEntry.handle);
-      rawFilesByRelpath.set(gEntry.path, text);
-      const { records, errors } = parseJsonlRecords(text, gEntry.path);
-      parseErrorsAll.push(...errors);
-      for (const rec of records) {
-        const rtype = rec.data.record_type;
-        if (rtype === "_meta") {
-          metaData = rec.data;
-        } else if (rtype === "node" && rec.data.id) {
-          canonicalNodes.set(String(rec.data.id), {
-            record: rec.data,
-            delta_state: "base",
-            origin_file: gEntry.path,
-            origin_line: rec.line_no,
-          });
-        } else if (rtype === "edge" && rec.data.id) {
-          canonicalEdges.set(String(rec.data.id), {
-            record: rec.data,
-            delta_state: "base",
-            origin_file: gEntry.path,
-            origin_line: rec.line_no,
-          });
-        } else if (rtype === "conflict" && rec.data.id) {
-          canonicalConflicts.set(String(rec.data.id), {
-            record: rec.data,
-            delta_state: "base",
-            origin_file: gEntry.path,
-            origin_line: rec.line_no,
-          });
-        }
-      }
+  for (const f of normalizedFiles) {
+    rawFilesByRelpath.set(f.relpath.replace(/^\/+/, "").replace(/^\.\//, ""), f.content);
+  }
+  for (const [slug, sdata] of Object.entries(slugsMap)) {
+    if (sdata.raw_graph_jsonl && !rawFilesByRelpath.has(`graphs/${slug}.jsonl`)) {
+      rawFilesByRelpath.set(`graphs/${slug}.jsonl`, sdata.raw_graph_jsonl);
     }
-
-    const foldedNodes = new Map(
-      Array.from(canonicalNodes.entries()).map(([k, v]) => [k, { ...v, record: structuredClone(v.record) }])
-    );
-    const foldedEdges = new Map(
-      Array.from(canonicalEdges.entries()).map(([k, v]) => [k, { ...v, record: structuredClone(v.record) }])
-    );
-    const foldedConflicts = new Map(
-      Array.from(canonicalConflicts.entries()).map(([k, v]) => [k, { ...v, record: structuredClone(v.record) }])
-    );
-
-    const symmetricRels = getSymmetricRels(rawSchema);
-    const nodeDeltaWrites = new Map();
-    const edgeDeltaWrites = new Map();
-
-    // Parse all deltas first so we can sort strictly by (_delta_meta.created_at ASC, filename ASC)
-    const preParsedDeltas = [];
-    for (const df of dList) {
-      const dText = await readLocalFileText(df.handle);
-      rawFilesByRelpath.set(df.path, dText);
-      const { records, errors } = parseJsonlRecords(dText, df.path);
-      parseErrorsAll.push(...errors);
-      const dMeta = records.find((r) => r.data.record_type === "_delta_meta")?.data || {};
-      const ops = records.filter((r) => r.data.record_type === "delta");
-      preParsedDeltas.push({ df, dMeta, ops });
-    }
-    preParsedDeltas.sort((a, b) => {
-      const ca = String(a.dMeta?.created_at || "");
-      const cb = String(b.dMeta?.created_at || "");
-      if (ca !== cb) return ca < cb ? -1 : 1;
-      return a.df.filename < b.df.filename ? -1 : a.df.filename > b.df.filename ? 1 : 0;
-    });
-
-    const parsedDeltas = [];
-    for (let dIdx = 0; dIdx < preParsedDeltas.length; dIdx += 1) {
-      const { df, dMeta, ops } = preParsedDeltas[dIdx];
-      const outcomes = applyDeltaOps(
-        slug,
-        foldedNodes,
-        foldedEdges,
-        foldedConflicts,
-        ops,
-        df.filename,
-        df.path,
-        dIdx + 1,
-        dMeta,
-        symmetricRels,
-        nodeDeltaWrites,
-        edgeDeltaWrites
-      );
-      parsedDeltas.push({
-        delta_seq: dIdx + 1,
-        filename: df.filename,
-        meta: dMeta,
-        ops: outcomes,
-      });
-    }
-    deltasBySlug.set(slug, parsedDeltas);
-
-    const buildModeData = (modeName, nMap, eMap, cMap) => {
-      const degrees = new Map();
-      for (const nid of nMap.keys()) degrees.set(nid, 0);
-      for (const eEntry of eMap.values()) {
-        const s = String(eEntry.record.src || "");
-        const t = String(eEntry.record.dst || "");
-        if (degrees.has(s)) degrees.set(s, degrees.get(s) + 1);
-        if (degrees.has(t)) degrees.set(t, degrees.get(t) + 1);
+    for (const d of sdata.raw_deltas || []) {
+      if (d?.relpath && !rawFilesByRelpath.has(d.relpath)) {
+        rawFilesByRelpath.set(d.relpath, d.content || "");
       }
-
-      const positions = computeCircularPositions(Array.from(nMap.keys()), 180);
-      const nodes = [];
-      for (const [nid, entry] of nMap.entries()) {
-        const p = positions.get(nid) || { x: 0, y: 0 };
-        nodes.push({
-          id: nid,
-          type: String(entry.record.type || (nid.includes(":") ? nid.split(":")[0] : "concept")),
-          label: String(entry.record.label || nid),
-          status: String(entry.record.status || "active"),
-          delta_state: entry.delta_state,
-          conflict_flag: false,
-          degree: degrees.get(nid) || 0,
-          x: p.x,
-          y: p.y,
-        });
-      }
-      const edges = [];
-      for (const [eid, entry] of eMap.entries()) {
-        edges.push({
-          id: eid,
-          src: String(entry.record.src || ""),
-          dst: String(entry.record.dst || ""),
-          rel: String(entry.record.rel || "related_to"),
-          dir: schema.visual.edge_styles[entry.record.rel]?.dir || "directed",
-          polarity: String(entry.record.polarity || "asserted"),
-          status: String(entry.record.status || "active"),
-          delta_state: entry.delta_state,
-          conflict_flag: false,
-        });
-      }
-
-      const recordDetailMap = new Map();
-      for (const [nid, entry] of nMap.entries()) {
-        const incident = [];
-        for (const e of edges) {
-          if (e.src === nid) {
-            incident.push({ ...e, direction: "out", other_id: e.dst });
-          } else if (e.dst === nid) {
-            incident.push({ ...e, direction: "in", other_id: e.src });
-          }
-        }
-        recordDetailMap.set(nid, {
-          graph_id: slug,
-          mode: modeName,
-          record_id: nid,
-          record_type: "node",
-          delta_state: entry.delta_state,
-          origin_file: entry.origin_file,
-          origin_line: entry.origin_line,
-          record: entry.record,
-          lineage: [],
-          incident_edges: incident,
-          conflicts: [],
-        });
-      }
-      for (const [eid, entry] of eMap.entries()) {
-        recordDetailMap.set(eid, {
-          graph_id: slug,
-          mode: modeName,
-          record_id: eid,
-          record_type: "edge",
-          delta_state: entry.delta_state,
-          origin_file: entry.origin_file,
-          origin_line: entry.origin_line,
-          record: entry.record,
-          lineage: [],
-          incident_edges: [],
-          conflicts: [],
-        });
-      }
-      for (const [cid, entry] of cMap.entries()) {
-        recordDetailMap.set(cid, {
-          graph_id: slug,
-          mode: modeName,
-          record_id: cid,
-          record_type: "conflict",
-          delta_state: entry.delta_state,
-          origin_file: entry.origin_file,
-          origin_line: entry.origin_line,
-          record: entry.record,
-          lineage: [],
-          incident_edges: [],
-          conflicts: [],
-        });
-      }
-
-      const skeleton = {
-        graph_id: slug,
-        mode: modeName,
-        layout: "force",
-        meta: {
-          ...metaData,
-          node_count: nodes.length,
-          edge_count: edges.length,
-          conflict_count: cMap.size,
-          delta_count: parsedDeltas.length,
-        },
-        nodes,
-        edges,
-      };
-      return { skeleton, recordDetailMap };
-    };
-
-    const canonicalBuilt = buildModeData("canonical", canonicalNodes, canonicalEdges, canonicalConflicts);
-    const foldedBuilt = buildModeData("folded", foldedNodes, foldedEdges, foldedConflicts);
-
-    skeletonsBySlug.set(slug, {
-      canonical: canonicalBuilt.skeleton,
-      folded: foldedBuilt.skeleton,
-    });
-    recordsBySlug.set(slug, {
-      canonical: canonicalBuilt.recordDetailMap,
-      folded: foldedBuilt.recordDetailMap,
-    });
-
-    totalNodes += foldedNodes.size;
-    totalEdges += foldedEdges.size;
-    totalConflicts += foldedConflicts.size;
-    totalDeltas += parsedDeltas.length;
-
-    hubs.push({
-      id: slug,
-      title: String(metaData.title || slug),
-      domain: String(metaData.domain || ""),
-      summary: String(metaData.summary || ""),
-      audit_status: parseErrorsAll.length > 0 ? "warn" : "pass",
-      pos: hubPos.get(slug) || { x: 0, y: 0 },
-      canonical_counts: {
-        nodes: canonicalNodes.size,
-        edges: canonicalEdges.size,
-        conflicts: canonicalConflicts.size,
-        deltas: 0,
-      },
-      folded_counts: {
-        nodes: foldedNodes.size,
-        edges: foldedEdges.size,
-        conflicts: foldedConflicts.size,
-        deltas: parsedDeltas.length,
-      },
-      meta: metaData,
-    });
-
-    const ox = (slugIdx % cols) * clusterSpacingX;
-    const oy = Math.floor(slugIdx / cols) * clusterSpacingY;
-    const clusterId = `cluster:${slug}`;
-    overviewClusters.push({
-      id: clusterId,
-      graph_id: slug,
-      label: String(metaData.title || slug),
-      node_count: foldedBuilt.skeleton.nodes.length,
-      edge_count: foldedBuilt.skeleton.edges.length,
-    });
-    for (const n of foldedBuilt.skeleton.nodes) {
-      overviewNodes.push({
-        ...n,
-        id: `${slug}::${n.id}`,
-        record_id: n.id,
-        graph_id: slug,
-        parent: clusterId,
-        x: n.x + ox,
-        y: n.y + oy,
-      });
-    }
-    for (const e of foldedBuilt.skeleton.edges) {
-      overviewEdges.push({
-        ...e,
-        id: `${slug}::${e.id}`,
-        record_id: e.id,
-        graph_id: slug,
-        src: `${slug}::${e.src}`,
-        dst: `${slug}::${e.dst}`,
-      });
     }
   }
 
-  const elapsedMs = Math.round((performance.now() - startedAt) * 10) / 10;
-  const meta = {
-    hubs,
-    edges: [],
-    kpis: {
-      graph_count: allSlugs.length,
-      total_nodes: totalNodes,
-      total_edges: totalEdges,
-      total_conflicts: totalConflicts,
-      total_deltas: totalDeltas,
-    },
-    index_drift: { has_drift: false, items: [] },
+  const rawSchemaObj = compiled.schema?.raw || null;
+  const coreVersion = compiled.version || "4.0.0";
+  const schemaVersion = compiled.schema_version || compiled.schema?.schema_version || "1.2.0";
+  const parseErrors = [];
+  for (const f of compiled.audit?.folded?.findings || []) {
+    if (f?.code === "parse_error") parseErrors.push(f);
+  }
+
+  // Pre-build compact folded search documents for fast client-side Ctrl+K search.
+  const searchDocs = [];
+  let totalDocLen = 0;
+  for (const slug of allSlugs) {
+    const recMap = slugsMap[slug]?.records?.folded || {};
+    for (const rec of Object.values(recMap)) {
+      if (rec.record_type === "_meta") continue;
+      const bodyParts = [rec.record_id || "", rec.label || ""];
+      flattenRecordText(rec.record, bodyParts);
+      const tokens = tokenizeSearchText(bodyParts.join(" "));
+      const tf = new Map();
+      for (const t of tokens) tf.set(t, (tf.get(t) || 0) + 1);
+      totalDocLen += tokens.length;
+      const summary = String(rec.record?.summary || rec.record?.note || "");
+      searchDocs.push({
+        graph_id: slug,
+        record_id: rec.record_id,
+        record_type: rec.record_type,
+        node_type: rec.node_type ?? null,
+        edge_rel: rec.edge_rel ?? null,
+        label: rec.label || rec.record_id,
+        status: rec.status ?? null,
+        polarity: rec.polarity ?? null,
+        evidence_tier: rec.evidence_tier ?? null,
+        confidence: rec.confidence ?? null,
+        delta_state: rec.delta_state || "base",
+        summary,
+        docLen: Math.max(1, tokens.length),
+        tf,
+      });
+    }
+  }
+  const avgDocLen = searchDocs.length > 0 ? totalDocLen / searchDocs.length : 1;
+
+  const getSlugOrThrow = (slug) => {
+    const entry = slugsMap[slug];
+    if (!entry) throw new Error(`Graph '${slug}' not found in local folder.`);
+    return entry;
   };
-  const overview = {
-    graph_count: allSlugs.length,
-    clusters: overviewClusters,
-    nodes: overviewNodes,
-    edges: overviewEdges,
-  };
+
+  const archivePayload = compiled.archive || { total: 0, items: [], grouped: {} };
 
   return {
     localMode: true,
-    folderName: targetHandle.name || "knowledge-graphs",
+    wasm: true,
+    folderName,
     rootHandle,
     elapsedMs,
     slugCount: allSlugs.length,
-    parseErrors: parseErrorsAll,
+    globalHash: compiled.global_hash || "",
+    parseErrors,
     health: () => ({
       status: "ok",
       ready: true,
-      version: "4.0.0-local",
+      version: `${coreVersion}-wasm`,
+      compiler_version: coreVersion,
+      schema_version: schemaVersion,
       cache_hit: false,
       last_build_ms: elapsedMs,
       slug_count: allSlugs.length,
+      slugs: allSlugs,
       dirty_slugs: [],
+      global_hash: compiled.global_hash || "",
       reload_requires_token: false,
+      read_only: true,
       local_mode: true,
+      wasm: true,
+      backend: { backend: "browser_wasm", read_only: true, folder: folderName },
     }),
-    schema: () => schema,
-    meta: () => meta,
-    overview: () => overview,
-    skeleton: (slug, mode = "folded", layout = "force") => {
-      const entry = skeletonsBySlug.get(slug);
-      if (!entry) throw new Error(`Graph '${slug}' not found in local folder.`);
-      const base = mode === "canonical" ? entry.canonical : entry.folded;
-      return { ...base, layout: layout || "force" };
+    schema: () => compiled.schema,
+    meta: () => compiled.meta,
+    overview: (opts = {}) => {
+      const ov = compiled.overview;
+      if (opts && opts.max_nodes !== undefined && opts.max_nodes !== null && opts.max_nodes !== "") {
+        return projectTopKSkeleton(ov, opts.max_nodes, opts.rank || "degree");
+      }
+      return ov;
+    },
+    skeleton: (slug, mode = "folded", layout = "force", opts = {}) => {
+      let resolvedMode = mode;
+      let resolvedLayout = layout;
+      let resolvedOpts = opts;
+      if (mode && typeof mode === "object") {
+        resolvedOpts = mode;
+        resolvedMode = resolvedOpts.mode || "folded";
+        resolvedLayout = resolvedOpts.layout || "force";
+      }
+      const entry = getSlugOrThrow(slug);
+      const safeMode = resolvedMode === "canonical" ? "canonical" : "folded";
+      const safeLayout =
+        resolvedLayout === "hierarchical" || resolvedLayout === "concentric"
+          ? resolvedLayout
+          : "force";
+      const skel = entry.skeletons?.[safeMode]?.[safeLayout] || entry.skeletons?.[safeMode]?.force;
+      if (
+        resolvedOpts &&
+        resolvedOpts.max_nodes !== undefined &&
+        resolvedOpts.max_nodes !== null &&
+        resolvedOpts.max_nodes !== ""
+      ) {
+        return projectTopKSkeleton(skel, resolvedOpts.max_nodes, resolvedOpts.rank || "degree");
+      }
+      return skel;
     },
     record: (slug, recordId, mode = "folded") => {
-      const entry = recordsBySlug.get(slug);
-      const map = entry ? (mode === "canonical" ? entry.canonical : entry.folded) : null;
-      const rec = map?.get(recordId);
+      const entry = getSlugOrThrow(slug);
+      const safeMode = mode === "canonical" ? "canonical" : "folded";
+      const rec = entry.records?.[safeMode]?.[recordId];
       if (!rec) throw new Error(`Record '${recordId}' not found in '${slug}'.`);
       return rec;
     },
     records: (slug, params = {}) => {
-      const mode = params.mode === "canonical" ? "canonical" : "folded";
-      const entry = recordsBySlug.get(slug);
-      const map = entry ? entry[mode] : new Map();
-      let items = Array.from(map.values()).map((r) => ({
-        record_id: r.record_id,
-        record_type: r.record_type,
-        type: r.record.type || r.record.rel || r.record.kind || "",
-        label: r.record.label || r.record.id || r.record_id,
-        status: r.record.status || "",
-        confidence: r.record.confidence ?? null,
-        delta_state: r.delta_state,
-        origin_file: r.origin_file,
-        origin_line: r.origin_line,
-        record: params.include_record ? r.record : undefined,
-      }));
-      if (params.record_type) {
-        items = items.filter((i) => i.record_type === params.record_type);
+      const safeMode = params.mode === "canonical" ? "canonical" : "folded";
+      const safeOffset = Math.max(0, Math.floor(Number(params.offset) || 0));
+      const safeLimit = Math.min(500, Math.max(1, Math.floor(Number(params.limit) || 100)));
+      const entry = slugsMap[slug];
+      if (!entry) {
+        return {
+          graph_id: slug,
+          mode: safeMode,
+          total: 0,
+          offset: safeOffset,
+          limit: safeLimit,
+          items: [],
+        };
       }
-      if (params.q) {
-        const q = String(params.q).toLowerCase();
-        items = items.filter(
-          (i) =>
-            String(i.record_id).toLowerCase().includes(q) ||
-            String(i.label).toLowerCase().includes(q)
-        );
-      }
-      const total = items.length;
-      const offset = Math.max(0, Number(params.offset) || 0);
-      const limit = Math.max(1, Number(params.limit) || 100);
+
+      const recMap = entry.records?.[safeMode] || {};
+      const qRaw = params.q !== undefined && params.q !== null ? String(params.q).trim() : "";
+      const qLower = qRaw ? qRaw.toLowerCase() : "";
+      const minConf =
+        params.min_confidence !== undefined &&
+        params.min_confidence !== null &&
+        params.min_confidence !== ""
+          ? Number(params.min_confidence)
+          : null;
+
+      let filtered = Object.values(recMap).filter((r) => {
+        if (params.record_type && r.record_type !== params.record_type) return false;
+        if (params.node_type && r.node_type !== params.node_type) return false;
+        if (params.edge_rel && r.edge_rel !== params.edge_rel) return false;
+        if (params.status && r.status !== params.status) return false;
+        if (params.polarity && r.polarity !== params.polarity) return false;
+        if (params.evidence_tier && r.evidence_tier !== params.evidence_tier) return false;
+        if (params.delta_state && r.delta_state !== params.delta_state) return false;
+        if (minConf !== null && Number.isFinite(minConf)) {
+          if (typeof r.confidence !== "number" || r.confidence < minConf) return false;
+        }
+        if (qLower) {
+          const inId = String(r.record_id || "").toLowerCase().includes(qLower);
+          const inLabel = !inId && String(r.label || "").toLowerCase().includes(qLower);
+          const inJson = !inId && !inLabel && recordContainsLower(r.record, qLower);
+          if (!inId && !inLabel && !inJson) return false;
+        }
+        return true;
+      });
+
+      const sortBy = String(params.sort_by || "record_id");
+      const desc = String(params.sort_dir || "asc").toLowerCase() === "desc";
+      filtered.sort((a, b) => {
+        const ord = compareSortValues(a[sortBy] ?? a.record_id, b[sortBy] ?? b.record_id);
+        const primary = desc ? -ord : ord;
+        if (primary !== 0) return primary;
+        return compareSortValues(a.record_id, b.record_id);
+      });
+
+      const total = filtered.length;
+      const includeRecord =
+        params.include_record === undefined || params.include_record === null
+          ? true
+          : Boolean(params.include_record);
+      const items = filtered.slice(safeOffset, safeOffset + safeLimit).map((r) => {
+        const item = {
+          record_id: r.record_id,
+          record_type: r.record_type,
+          node_type: r.node_type ?? null,
+          edge_rel: r.edge_rel ?? null,
+          label: r.label,
+          status: r.status ?? null,
+          polarity: r.polarity ?? null,
+          evidence_tier: r.evidence_tier ?? null,
+          confidence: r.confidence ?? null,
+          delta_state: r.delta_state,
+          origin_file: r.origin_file,
+          origin_line: r.origin_line,
+        };
+        if (includeRecord) item.record = r.record;
+        return item;
+      });
+
       return {
         graph_id: slug,
-        mode,
+        mode: safeMode,
         total,
-        offset,
-        limit,
-        items: items.slice(offset, offset + limit),
+        offset: safeOffset,
+        limit: safeLimit,
+        items,
       };
     },
     deltas: (slug) => ({
       graph_id: slug,
-      deltas: deltasBySlug.get(slug) || [],
+      deltas: slugsMap[slug]?.deltas || [],
     }),
-    audit: (slug = null, mode = "folded") => ({
-      mode,
-      summaries: hubs
-        .filter((h) => !slug || h.id === slug)
-        .map((h) => ({
-          graph_id: h.id,
-          mode,
-          status: parseErrorsAll.length > 0 ? "warn" : "pass",
-          fail_count: 0,
-          warn_count: parseErrorsAll.length,
-          info_count: 0,
-          total_findings: parseErrorsAll.length,
-          node_count: h.folded_counts.nodes,
-          edge_count: h.folded_counts.edges,
-          conflict_count: h.folded_counts.conflicts,
-          delta_count: h.folded_counts.deltas,
-        })),
-      findings: parseErrorsAll.map((e) => ({
-        code: "jsonl_parse_error",
-        severity: "warn",
-        graph_id: "__local__",
-        origin_file: e.file,
-        origin_line: e.line_no,
-        message: e.error,
-      })),
-    }),
+    audit: (slug = null, mode = "folded") => {
+      const safeMode = mode === "canonical" ? "canonical" : "folded";
+      const report = compiled.audit?.[safeMode] || {
+        mode: safeMode,
+        overall_status: "pass",
+        fail_count: 0,
+        warn_count: 0,
+        info_count: 0,
+        graphs: [],
+        findings: [],
+      };
+      if (!slug) return report;
+      const summary = (report.graphs || []).find((g) => g.graph_id === slug) || null;
+      if (!summary) return { summary: null, findings: [] };
+      const findings = (report.findings || []).filter((f) => f.graph_id === slug);
+      return { summary, findings };
+    },
+    auditWorkspace: () => {
+      const filesJson = JSON.stringify(normalizedFiles);
+      return JSON.parse(wasm_audit_workspace(filesJson));
+    },
     search: (params = {}) => {
-      const q = String(params.q || "").trim().toLowerCase();
-      const typeFilter = params.record_type || "";
-      const statusFilter = params.status || "";
-      const results = [];
-      for (const [slug, modes] of recordsBySlug.entries()) {
-        for (const rec of modes.folded.values()) {
-          if (typeFilter && rec.record_type !== typeFilter) continue;
-          if (statusFilter && String(rec.record.status || "") !== statusFilter) continue;
-          const hay = `${rec.record_id} ${rec.record.label || ""} ${rec.record.summary || ""}`.toLowerCase();
-          if (!q || hay.includes(q)) {
-            results.push({
-              graph_id: slug,
-              record_id: rec.record_id,
-              record_type: rec.record_type,
-              label: rec.record.label || rec.record_id,
-              status: rec.record.status || "",
-              snippet: rec.record.summary || rec.record.note || "",
-            });
-          }
-          if (results.length >= 60) break;
+      const qRaw = String(params.q || "");
+      const safeLimit = Math.min(200, Math.max(1, Math.floor(Number(params.limit) || 40)));
+      const minConf =
+        params.min_confidence !== undefined &&
+        params.min_confidence !== null &&
+        params.min_confidence !== ""
+          ? Number(params.min_confidence)
+          : null;
+
+      const matchesFacets = (d) => {
+        if (params.graph && d.graph_id !== params.graph) return false;
+        if (params.record_type && d.record_type !== params.record_type) return false;
+        if (params.node_type && d.node_type !== params.node_type) return false;
+        if (params.status && d.status !== params.status) return false;
+        if (params.polarity && d.polarity !== params.polarity) return false;
+        if (params.evidence_tier && d.evidence_tier !== params.evidence_tier) return false;
+        if (minConf !== null && Number.isFinite(minConf)) {
+          if (typeof d.confidence !== "number" || d.confidence < minConf) return false;
         }
-        if (results.length >= 60) break;
+        return true;
+      };
+
+      const qTokens = tokenizeSearchText(qRaw);
+      if (qTokens.length === 0) {
+        const hits = searchDocs
+          .filter(matchesFacets)
+          .slice(0, safeLimit)
+          .map((d) => ({
+            graph_id: d.graph_id,
+            record_id: d.record_id,
+            record_type: d.record_type,
+            node_type: d.node_type,
+            edge_rel: d.edge_rel,
+            label: d.label,
+            status: d.status,
+            polarity: d.polarity,
+            evidence_tier: d.evidence_tier,
+            confidence: d.confidence,
+            delta_state: d.delta_state,
+            summary_snippet: d.summary,
+          }));
+        return { q: qRaw, count: hits.length, hits };
       }
-      return { query: params.q || "", total: results.length, items: results };
+
+      const nDocs = Math.max(1, searchDocs.length);
+      const k1 = 1.2;
+      const b = 0.75;
+      const facetDocs = searchDocs.filter(matchesFacets);
+      const scored = [];
+
+      for (const doc of facetDocs) {
+        let totalScore = 0;
+        let allMatched = true;
+        for (const qt of qTokens) {
+          let tf = 0;
+          for (const [term, count] of doc.tf.entries()) {
+            if (term.startsWith(qt)) tf += count;
+          }
+          if (tf === 0) {
+            allMatched = false;
+            break;
+          }
+          totalScore += ((tf * (k1 + 1)) / (tf + k1 * (1 - b + (b * doc.docLen) / avgDocLen)));
+        }
+        if (allMatched) {
+          // Negate to mirror SQLite FTS5 / knowgraph-rs BM25 rank convention (lower = better).
+          const boost = Math.log(1 + nDocs / (1 + 1));
+          scored.push({ doc, rank: -(totalScore * boost) });
+        }
+      }
+
+      scored.sort((a, bItem) => {
+        if (a.rank !== bItem.rank) return a.rank - bItem.rank;
+        return compareSortValues(a.doc.record_id, bItem.doc.record_id);
+      });
+
+      const hits = scored.slice(0, safeLimit).map(({ doc, rank }) => ({
+        graph_id: doc.graph_id,
+        record_id: doc.record_id,
+        record_type: doc.record_type,
+        node_type: doc.node_type,
+        edge_rel: doc.edge_rel,
+        label: doc.label,
+        status: doc.status,
+        polarity: doc.polarity,
+        evidence_tier: doc.evidence_tier,
+        confidence: doc.confidence,
+        delta_state: doc.delta_state,
+        summary_snippet: makeSearchSnippet(doc.summary, qTokens),
+        rank,
+      }));
+      return { q: qRaw, count: hits.length, hits };
     },
     ego: (slug, nodeId, hops = 1, mode = "folded") => {
-      const skel = skeletonsBySlug.get(slug)?.[mode === "canonical" ? "canonical" : "folded"];
-      if (!skel) return { center: nodeId, hops, node_ids: [], edge_ids: [], distances: {} };
-      const adj = new Map();
-      for (const e of skel.edges) {
-        if (!adj.has(e.src)) adj.set(e.src, []);
-        if (!adj.has(e.dst)) adj.set(e.dst, []);
-        adj.get(e.src).push({ other: e.dst, edgeId: e.id });
-        adj.get(e.dst).push({ other: e.src, edgeId: e.id });
-      }
-      const maxHops = hops >= 2 ? 2 : 1;
+      const safeMode = mode === "canonical" ? "canonical" : "folded";
+      const skel = slugsMap[slug]?.skeletons?.[safeMode]?.force;
+      const maxHops = Number(hops) >= 2 ? 2 : 1;
+      if (!skel) return { center: nodeId, hops: maxHops, node_ids: [], edge_ids: [], distances: {} };
+      const adj = buildAdjacencyFromEdges(skel.edges);
       const dist = new Map([[nodeId, 0]]);
       const queue = [[nodeId, 0]];
       while (queue.length > 0) {
@@ -1252,9 +752,9 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
         }
       }
       const nodeIds = Array.from(dist.keys()).sort();
-      const edgeIds = skel.edges
-        .filter((e) => dist.has(e.src) && dist.has(e.dst))
-        .map((e) => e.id)
+      const edgeIds = (skel.edges || [])
+        .filter((e) => dist.has(String(e.src)) && dist.has(String(e.dst)))
+        .map((e) => String(e.id))
         .sort();
       return {
         center: nodeId,
@@ -1266,15 +766,10 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
     },
     shortestPath: (slug, src, dst, mode = "folded") => {
       if (src === dst) return { found: true, length: 0, node_ids: [src], edge_ids: [] };
-      const skel = skeletonsBySlug.get(slug)?.[mode === "canonical" ? "canonical" : "folded"];
-      if (!skel) return { found: false, length: 0, node_ids: [], edge_ids: [] };
-      const adj = new Map();
-      for (const e of skel.edges) {
-        if (!adj.has(e.src)) adj.set(e.src, []);
-        if (!adj.has(e.dst)) adj.set(e.dst, []);
-        adj.get(e.src).push({ other: e.dst, edgeId: e.id });
-        adj.get(e.dst).push({ other: e.src, edgeId: e.id });
-      }
+      const safeMode = mode === "canonical" ? "canonical" : "folded";
+      const skel = slugsMap[slug]?.skeletons?.[safeMode]?.force;
+      if (!skel) return { found: false, length: -1, node_ids: [], edge_ids: [] };
+      const adj = buildAdjacencyFromEdges(skel.edges);
       const parent = new Map();
       const visited = new Set([src]);
       const queue = [src];
@@ -1293,7 +788,7 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
           }
         }
       }
-      if (!found) return { found: false, length: 0, node_ids: [], edge_ids: [] };
+      if (!found) return { found: false, length: -1, node_ids: [], edge_ids: [] };
       const nodeIds = [];
       const edgeIds = [];
       let cur = dst;
@@ -1308,15 +803,91 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
       edgeIds.reverse();
       return { found: true, length: edgeIds.length, node_ids: nodeIds, edge_ids: edgeIds };
     },
-    archiveList: () => ({ files: archiveFiles }),
+    archiveList: () => ({
+      total: archivePayload.total ?? (archivePayload.items || []).length,
+      items: archivePayload.items || [],
+      grouped: archivePayload.grouped || {},
+      files: archivePayload.items || [],
+    }),
+    archiveFile: (filename, diffWithLive = true) => {
+      const safeName = String(filename || "").trim();
+      if (!safeName || safeName.includes("/") || safeName.includes("\\") || safeName.includes("..")) {
+        throw new Error("Invalid archive filename");
+      }
+      const archContent = rawFilesByRelpath.get(`archive/${safeName}`);
+      if (archContent === undefined) {
+        throw new Error(`Archive file not found in local folder: archive/${safeName}`);
+      }
+      const stem = safeName.includes("__archived_") ? safeName.split("__archived_")[0] : "";
+      const liveEntry = stem && !stem.includes("__") ? slugsMap[stem] : null;
+      let currentJson = "";
+      if (liveEntry && diffWithLive) {
+        const foldedRecords = Object.values(liveEntry.records?.folded || {});
+        const liveNodes = foldedRecords
+          .filter((r) => r.record_type === "node")
+          .map((r) => r.record_id);
+        const liveEdges = foldedRecords
+          .filter((r) => r.record_type === "edge")
+          .map((r) => r.record_id);
+        currentJson = JSON.stringify({
+          slug: stem,
+          live_nodes: liveNodes,
+          live_edges: liveEdges,
+        });
+      }
+      const archiveReq = JSON.stringify({
+        filename: safeName,
+        content: archContent,
+        diff_with_live: Boolean(diffWithLive),
+      });
+      return JSON.parse(wasm_diff_archive(currentJson, archiveReq));
+    },
+    replay: (slug, upToDelta = 0) => {
+      const entry = getSlugOrThrow(slug);
+      const pinnedCoords = {};
+      for (const node of entry.skeletons?.folded?.force?.nodes || []) {
+        pinnedCoords[node.id] = [Number(node.x) || 0, Number(node.y) || 0];
+      }
+      const graphReq = JSON.stringify({
+        slug,
+        relpath: `graphs/${slug}.jsonl`,
+        graph_jsonl: entry.raw_graph_jsonl || "",
+        schema: rawSchemaObj,
+        pinned_coords: pinnedCoords,
+      });
+      const deltasReq = JSON.stringify(entry.raw_deltas || []);
+      const clampedUpTo = Math.max(0, Math.floor(Number(upToDelta) || 0));
+      return JSON.parse(wasm_replay_graph(graphReq, deltasReq, clampedUpTo));
+    },
+    validateDeltaDraft: (draft) => {
+      const targetGraph = String(draft?.target_graph || "").trim();
+      const entry = targetGraph ? slugsMap[targetGraph] : null;
+      const graphReq = JSON.stringify({
+        slug: targetGraph || "graph",
+        relpath: `graphs/${targetGraph || "graph"}.jsonl`,
+        graph_jsonl: entry?.raw_graph_jsonl || "",
+        schema: rawSchemaObj,
+        timestamps: nowUtcTimestamps(),
+      });
+      const deltasReq = JSON.stringify(entry?.raw_deltas || []);
+      return JSON.parse(wasm_validate_delta(graphReq, deltasReq, JSON.stringify(draft || {})));
+    },
     raw: (slug, file = "graph", lineStart = 1, lineEnd = 80) => {
+      const rawFile = String(file || "graph").trim();
+      if (rawFile.includes("..") || rawFile.includes("\\") || rawFile.startsWith("/")) {
+        throw new Error("Invalid raw file path");
+      }
       let relpath;
-      if (file === "graph" || file === `graphs/${slug}.jsonl`) {
+      if (rawFile === "graph" || rawFile === `graphs/${slug}.jsonl`) {
         relpath = `graphs/${slug}.jsonl`;
-      } else if (file.startsWith(`deltas/${slug}__`) && file.endsWith(".jsonl")) {
-        relpath = file;
-      } else if (!file.includes("/") && file.startsWith(`${slug}__`) && file.endsWith(".jsonl")) {
-        relpath = `deltas/${file}`;
+      } else if (rawFile === "schema.json" || rawFile === "index.json") {
+        relpath = rawFile;
+      } else if (rawFile.startsWith(`deltas/${slug}__`) && rawFile.endsWith(".jsonl")) {
+        const dname = rawFile.slice("deltas/".length);
+        if (dname.includes("/")) throw new Error("Invalid delta file for requested graph slug");
+        relpath = rawFile;
+      } else if (!rawFile.includes("/") && rawFile.startsWith(`${slug}__`) && rawFile.endsWith(".jsonl")) {
+        relpath = `deltas/${rawFile}`;
       } else {
         throw new Error("Requested raw file is not associated with this graph slug");
       }
@@ -1329,8 +900,11 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
         allLines.pop();
       }
       const total = allLines.length;
-      const start = Math.max(1, Number(lineStart) || 1);
-      const end = lineEnd === null || lineEnd === undefined ? total : Math.min(total, Number(lineEnd));
+      const start = Math.max(1, Math.floor(Number(lineStart) || 1));
+      const end =
+        lineEnd === null || lineEnd === undefined
+          ? total
+          : Math.min(total, Math.max(start, Math.floor(Number(lineEnd))));
       const lines = [];
       for (let ln = start; ln <= end; ln += 1) {
         lines.push({ line: ln, text: allLines[ln - 1] ?? "" });
@@ -1339,12 +913,14 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
         relpath,
         total_lines: total,
         line_start: start,
-        line_end: Math.max(start, end),
+        line_end: end,
         lines,
       };
     },
     reload: async () => {
-      const refreshed = await loadLocalKnowledgeGraphsWorkspace(rootHandle);
+      const refreshed = rootHandle
+        ? await loadLocalKnowledgeGraphsWorkspace(rootHandle)
+        : await compileLocalFilesWithWasm(normalizedFiles, folderName, null);
       return {
         status: "ok",
         cache_hit: false,
@@ -1353,9 +929,77 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
         deleted_slugs: [],
         total_slugs: refreshed.slugCount,
         elapsed_ms: refreshed.elapsedMs,
+        global_hash: refreshed.globalHash,
         local_mode: true,
+        wasm: true,
         workspace: refreshed,
       };
     },
   };
+}
+
+/**
+ * Compiles an in-memory array of `{ relpath, content, size_bytes? }` files using the
+ * vendored `knowgraph-core` WASM compiler into a Local Mode provider matching `knowgraph-rs`.
+ *
+ * @param {Array<{ relpath: string, content: string, size_bytes?: number, mime_type?: string, mtime_ns?: number }>} filesArray
+ * @param {string} [folderName="knowledge-graphs"]
+ * @param {FileSystemDirectoryHandle|null} [rootHandle=null]
+ * @returns {Promise<object>}
+ */
+export async function compileLocalFilesWithWasm(
+  filesArray,
+  folderName = "knowledge-graphs",
+  rootHandle = null
+) {
+  const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+  await ensureWasmLoaded();
+  const normalizedFiles = normalizeInputFiles(filesArray);
+  const compiled = JSON.parse(wasm_compile_workspace(JSON.stringify(normalizedFiles)));
+  const finishedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const elapsedMs = Math.round((finishedAt - startedAt) * 10) / 10;
+  return buildWorkspaceProvider(compiled, normalizedFiles, folderName, rootHandle, elapsedMs);
+}
+
+/**
+ * Loads a local `knowledge-graphs/` directory strictly read-only into an in-memory
+ * WASM-compiled workspace compatible with all KnowGraph UI views.
+ *
+ * @param {FileSystemDirectoryHandle} rootHandle
+ * @returns {Promise<object>}
+ */
+export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
+  const targetHandle = await resolveKnowledgeGraphsHandle(rootHandle);
+  const entries = await listLocalFiles(targetHandle);
+  entries.sort((a, b) => a.path.localeCompare(b.path));
+
+  const filesArray = [];
+  for (const entry of entries) {
+    const file = await entry.handle.getFile();
+    let content = "";
+    const lower = entry.path.toLowerCase();
+    const isTextCandidate =
+      lower.endsWith(".json") ||
+      lower.endsWith(".jsonl") ||
+      lower.endsWith(".ndjson") ||
+      lower.endsWith(".txt") ||
+      lower.endsWith(".md") ||
+      entry.path.startsWith("archive/");
+    if (isTextCandidate) {
+      content = await file.text();
+    }
+    filesArray.push({
+      relpath: entry.path,
+      content,
+      size_bytes: typeof file.size === "number" ? file.size : undefined,
+      mime_type: file.type || undefined,
+      mtime_ns: typeof file.lastModified === "number" ? file.lastModified * 1_000_000 : undefined,
+    });
+  }
+
+  return compileLocalFilesWithWasm(
+    filesArray,
+    targetHandle.name || "knowledge-graphs",
+    rootHandle
+  );
 }

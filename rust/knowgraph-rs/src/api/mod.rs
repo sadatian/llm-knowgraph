@@ -39,7 +39,7 @@ use crate::VERSION;
 pub const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 const RATE_LIMIT_MAX_BUCKETS: usize = 4096;
 const RATE_LIMIT_STALE_DURATION: Duration = Duration::from_secs(600);
-pub const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+pub const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 /// Thread-safe bounded in-memory token-bucket rate limiter.
 pub struct TokenBucketLimiter {
@@ -837,7 +837,8 @@ mod tests {
 
     #[test]
     fn csp_enforces_script_src_self_without_unpkg() {
-        assert!(CSP_HEADER_VALUE.contains("script-src 'self';"));
+        assert!(CSP_HEADER_VALUE.contains("script-src 'self' 'wasm-unsafe-eval';"));
+        assert!(!CSP_HEADER_VALUE.contains("'unsafe-eval'"));
         assert!(!CSP_HEADER_VALUE.contains("unpkg.com"));
     }
 
@@ -921,7 +922,8 @@ mod tests {
             .unwrap()
             .to_str()
             .unwrap();
-        assert!(csp.contains("script-src 'self';"));
+        assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval';"));
+        assert!(!csp.contains("'unsafe-eval'"));
         assert!(!csp.contains("unpkg.com"));
 
         // Exempt routes are not blocked with 401

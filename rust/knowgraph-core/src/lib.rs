@@ -6,6 +6,8 @@
 pub mod compiler;
 pub mod delta_studio;
 pub mod models;
+#[cfg(feature = "wasm")]
+pub mod wasm;
 
 /// Crate name exposed to host environments.
 pub const CORE_NAME: &str = "knowgraph-core";

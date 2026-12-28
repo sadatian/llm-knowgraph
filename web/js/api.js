@@ -165,6 +165,9 @@ export const api = {
   },
   replay: (slug, upToDelta) => {
     if (localModeProvider) {
+      if (typeof localModeProvider.replay === "function") {
+        return Promise.resolve(localModeProvider.replay(slug, upToDelta));
+      }
       return Promise.reject(
         new Error("Delta replay requires knowgraph-rs server (WASM support planned in v4)")
       );
@@ -206,6 +209,9 @@ export const api = {
     localModeProvider ? Promise.resolve(localModeProvider.archiveList()) : apiGet("/api/v1/archive"),
   archiveFile: (filename, diffWithLive = true) => {
     if (localModeProvider) {
+      if (typeof localModeProvider.archiveFile === "function") {
+        return Promise.resolve(localModeProvider.archiveFile(filename, diffWithLive));
+      }
       return Promise.reject(
         new Error("Archive diff requires knowgraph-rs server (WASM support planned in v4)")
       );
@@ -227,6 +233,9 @@ export const api = {
   },
   validateDeltaDraft: (draft) => {
     if (localModeProvider) {
+      if (typeof localModeProvider.validateDeltaDraft === "function") {
+        return Promise.resolve(localModeProvider.validateDeltaDraft(draft));
+      }
       return Promise.resolve({
         valid: false,
         suggested_filename: "",

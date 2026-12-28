@@ -55,7 +55,7 @@ A strictly **read-only**, high-performance Ahead-of-Time (AOT) explorer, hygiene
   3. **Level 1 Domain Subgraph (`#/graph/<slug>`):** Instant preset layout with `Folded Live` vs. `Canonical Base` toggle, delta-diff highlighting, LOD semantic zoom, 1–2 hop ego extraction, shortest-path search, and on-demand dynamic `fCoSE` / `dagre` layouts.
 - **Deterministic Section 6 Delta Fold & Time-Travel Scrubber:** In-memory materialization of all 8 schema `v1.2.0` delta operations (`add_node`, `update_node`, `add_edge`, `update_edge`, `supersede_edge`, `retract_edge`, `flag_conflict`, `resolve_conflict`) with `src < dst` symmetric canonicalization (including `edge.id` rewrite), deep-merged `properties`, set-unioned array fields, `ts`-ordered `delta_collision` detection, and interactive `0..N` replay.
 - **Hygiene Audit, Schema Explorer & Archive Diffs:** Pre-computed Section 7 hygiene checks (canonical, folded, and repo-wide) + SARIF 2.1.0 CI gate (`knowgraph-rs audit --ci`), interactive schema/visual-legend browser, and stem-grouped `archive/` browser with on-demand structural diffs against live graphs.
-- **Browser Local Mode (`Local Folder (Preview — Pure-JS)`):** Open a local `knowledge-graphs/` directory directly in Chromium via the File System Access API (`mode: "read"`) with zero server requests.
+- **Browser Local Mode (`Open Local Folder (WASM)`):** Open a local `knowledge-graphs/` directory directly in Chromium via the File System Access API (`mode: "read"`) powered by vendored `knowgraph-core` WebAssembly (`replay`, `audit`, `validateDeltaDraft`, and archive diff) with zero server requests.
 
 ### Read-Only Delta Draft Studio
 - Compose any of the 8 schema `v1.2.0` delta operations in the browser or validate local `.jsonl` files via CLI (`knowgraph-rs validate-delta <file> [--strict]`).
@@ -506,7 +506,7 @@ cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
 cd .. && KNOWGRAPH_ROOT=./tests/fixtures/sample_kg docker compose up --build
 ```
 
-> **Browser-Only Read-Only Local Mode (`Local Folder (Preview — Pure-JS)`):** In Chromium-based browsers, click **Local Folder (Preview — Pure-JS)** in the top bar to open a local `knowledge-graphs/` directory directly via the File System Access API (`mode: "read"`) with zero server calls or OAuth setup.
+> **Browser-Only Read-Only Local Mode (`Open Local Folder (WASM)`):** In Chromium-based browsers, click **Open Local Folder (WASM)** in the top bar to open a local `knowledge-graphs/` directory directly via the File System Access API (`mode: "read"`), compiled in-browser by vendored `knowgraph-core` WebAssembly with zero server calls or OAuth setup.
 
 ### 2. Rust deployment (`knowgraph-rs`)
 
