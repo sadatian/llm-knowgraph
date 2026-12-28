@@ -141,7 +141,14 @@ jobs:
         with:
           enable-cache: true
       - name: Python dependency audit (pip-audit)
-        run: uv run --extra dev --extra gdrive --with pip-audit pip-audit
+        # Temporary waiver for unpatched orjson 3.13.0 advisories (no upstream fix published)
+        # pending expedited complete Python removal in docs/implementation-plan-v4.md (WS-4.1).
+        run: >-
+          uv run --extra dev --extra gdrive --with pip-audit pip-audit
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
       - name: Rust dependency audit (cargo-audit)
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
         with:

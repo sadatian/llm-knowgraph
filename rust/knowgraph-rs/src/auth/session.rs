@@ -630,256 +630,6 @@ impl SessionManager {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn has_active_sessions_for_user_prunes_expired_sessions() {
-        let client = reqwest::Client::new();
-        let oauth = GDriveOAuthClient::new(None, client);
-        let sm = SessionManager::new(Some("test-secret"), 300, oauth);
-
-        let (sess, _cookie) = sm.create_session(
-            "zombie-user".to_string(),
-            "z@example.com".to_string(),
-            "Zombie".to_string(),
-            None,
-            "tok".to_string(),
-            None,
-            3600,
-        );
-        assert!(sm.has_active_sessions_for_user("zombie-user"));
-
-        // Force session to be expired beyond ttl_seconds
-        {
-            let mut inner = sess.inner.lock().await;
-            inner.last_seen_at = now_secs().saturating_sub(sm.ttl_seconds + 10);
-        }
-
-        assert!(!sm.has_active_sessions_for_user("zombie-user"));
-        assert!(sm.sessions.read().is_empty());
-    }
-
-    #[tokio::test]
-    async fn expired_last_session_triggers_on_user_expired_callback() {
-        let client = reqwest::Client::new();
-        let oauth = GDriveOAuthClient::new(None, client);
-        let sm = SessionManager::new(Some("test-secret"), 300, oauth);
-        let purged = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
-        let purged_clone = Arc::clone(&purged);
-        sm.set_on_user_expired(Arc::new(move |sub| {
-            purged_clone.lock().push(sub.to_string());
-        }));
-
-        let (sess_a, _cookie_a) = sm.create_session(
-            "user-multi".to_string(),
-            "m@example.com".to_string(),
-            "Multi".to_string(),
-            None,
-            "tok1".to_string(),
-            None,
-            3600,
-        );
-        let (sess_b, _cookie_b) = sm.create_session(
-            "user-multi".to_string(),
-            "m@example.com".to_string(),
-            "Multi".to_string(),
-            None,
-            "tok2".to_string(),
-            None,
-            3600,
-        );
-
-        // Expire only session A: user still has session B, so callback must NOT fire
-        {
-            let mut inner = sess_a.inner.lock().await;
-            inner.last_seen_at = now_secs().saturating_sub(sm.ttl_seconds + 10);
-        }
-        assert!(sm.has_active_sessions_for_user("user-multi"));
-        assert!(purged.lock().is_empty());
-
-        // Expire session B: now user has no active sessions, callback MUST fire
-        {
-            let mut inner = sess_b.inner.lock().await;
-            inner.last_seen_at = now_secs().saturating_sub(sm.ttl_seconds + 10);
-        }
-        assert!(!sm.has_active_sessions_for_user("user-multi"));
-        assert_eq!(purged.lock().as_slice(), &["user-multi".to_string()]);
-    }
-
-    #[test]
-    fn session_envelope_roundtrip_tamper_and_aad_swap_rejection() {
-        let master = [0x42u8; 32];
-        let k_enc = derive_subkey(&master, b"knowgraph:session-enc:v1");
-        let k_mac = derive_subkey(&master, b"knowgraph:session-mac:v1");
-        let k_cookie = derive_subkey(&master, b"knowgraph:cookie-mac:v1");
-        assert_ne!(k_enc, k_mac);
-        assert_ne!(k_enc, k_cookie);
-        assert_ne!(k_mac, k_cookie);
-
-        let payload = br#"{"session_id":"sid-1","access_token":"secret-oauth-tok"}"#;
-        let sealed = seal_session_json(&k_enc, &k_mac, "kg:sid:A", payload).expect("seal succeeds");
-        assert!(!sealed.contains("secret-oauth-tok"));
-
-        let opened = open_session_json(&k_enc, &k_mac, "kg:sid:A", &sealed).expect("open succeeds");
-        assert_eq!(opened, payload);
-
-        // Moving a valid ciphertext blob from kg:sid:A to kg:sid:B MUST fail AAD authentication
-        assert!(open_session_json(&k_enc, &k_mac, "kg:sid:B", &sealed).is_none());
-
-        // Wrong MAC key fails authentication; wrong encryption key does not recover plaintext
-        let bad_key = [0x99u8; 32];
-        assert!(open_session_json(&k_enc, &bad_key, "kg:sid:A", &sealed).is_none());
-        let wrong_plain = open_session_json(&bad_key, &k_mac, "kg:sid:A", &sealed);
-        assert_ne!(wrong_plain.as_deref(), Some(payload.as_slice()));
-
-        // Tampered ciphertext fails MAC check
-        let mut tampered = sealed.clone();
-        let last = if tampered.ends_with('a') { 'b' } else { 'a' };
-        tampered.pop();
-        tampered.push(last);
-        assert!(open_session_json(&k_enc, &k_mac, "kg:sid:A", &tampered).is_none());
-    }
-
-    struct InMemorySessionStore {
-        records: RwLock<HashMap<String, SessionRecord>>,
-        oauth_states: RwLock<HashMap<String, PendingOAuthState>>,
-    }
-
-    impl InMemorySessionStore {
-        fn new() -> Self {
-            Self {
-                records: RwLock::new(HashMap::new()),
-                oauth_states: RwLock::new(HashMap::new()),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl SessionStore for InMemorySessionStore {
-        async fn put(
-            &self,
-            sid: &str,
-            record: &SessionRecord,
-            _ttl_seconds: u64,
-        ) -> Result<(), String> {
-            self.records.write().insert(sid.to_string(), record.clone());
-            Ok(())
-        }
-
-        async fn get(&self, sid: &str) -> Result<Option<SessionRecord>, String> {
-            Ok(self.records.read().get(sid).cloned())
-        }
-
-        async fn delete(&self, sid: &str) -> Result<(), String> {
-            self.records.write().remove(sid);
-            Ok(())
-        }
-
-        async fn put_oauth_state(
-            &self,
-            state: &str,
-            pending: &PendingOAuthState,
-            _ttl_seconds: u64,
-        ) -> Result<(), String> {
-            self.oauth_states
-                .write()
-                .insert(state.to_string(), pending.clone());
-            Ok(())
-        }
-
-        async fn take_oauth_state(&self, state: &str) -> Result<Option<PendingOAuthState>, String> {
-            Ok(self.oauth_states.write().remove(state))
-        }
-    }
-
-    #[tokio::test]
-    async fn multi_replica_session_handoff_and_deletion_via_external_store() {
-        let shared_store = Arc::new(InMemorySessionStore::new());
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(150))
-            .build()
-            .unwrap();
-        let oauth_a = GDriveOAuthClient::new(None, client.clone());
-        let oauth_b = GDriveOAuthClient::new(None, client);
-
-        let sm_a = SessionManager::new(Some("shared-cluster-secret"), 600, oauth_a)
-            .with_external_store(shared_store.clone())
-            .with_local_cache_ttl(Duration::ZERO);
-        let sm_b = SessionManager::new(Some("shared-cluster-secret"), 600, oauth_b)
-            .with_external_store(shared_store.clone())
-            .with_local_cache_ttl(Duration::ZERO);
-
-        // OAuth PKCE transaction created on Replica A must be consumable on Replica B
-        let (oauth_state, _challenge, tx_cookie) = sm_a.create_oauth_transaction().await;
-        let consumed = sm_b
-            .consume_oauth_transaction(&oauth_state, Some(&tx_cookie))
-            .await
-            .expect("replica B should consume PKCE state created on replica A");
-        assert_eq!(consumed.state, oauth_state);
-        // Second consumption on Replica A must fail (single-use across cluster)
-        assert!(sm_a
-            .consume_oauth_transaction(&oauth_state, Some(&tx_cookie))
-            .await
-            .is_err());
-
-        let (sess_a, cookie) = sm_a.create_session(
-            "user-42".to_string(),
-            "u42@example.com".to_string(),
-            "Replica User".to_string(),
-            Some("https://example.com/pic.png".to_string()),
-            "access-tok-1".to_string(),
-            Some("refresh-tok-1".to_string()),
-            3600,
-        );
-        // Allow create_session's background persist task to complete
-        tokio::task::yield_now().await;
-        assert!(shared_store
-            .get(&sess_a.session_id)
-            .await
-            .unwrap()
-            .is_some());
-
-        sm_a.set_selected_folder(
-            &sess_a,
-            Some("folder-123".to_string()),
-            Some("My Graphs".to_string()),
-        )
-        .await;
-
-        // Replica B has empty local RAM, must restore from shared external store
-        assert!(sm_b.sessions.read().is_empty());
-        let restored_b = sm_b
-            .get_session(Some(&cookie))
-            .await
-            .expect("replica B should restore session from external store");
-        assert_eq!(restored_b.session_id, sess_a.session_id);
-        assert_eq!(restored_b.user_sub, "user-42");
-        assert_eq!(restored_b.email, "u42@example.com");
-        assert_eq!(restored_b.csrf_token, sess_a.csrf_token);
-        {
-            let inner = restored_b.inner.lock().await;
-            assert_eq!(inner.access_token, "access-tok-1");
-            assert_eq!(inner.refresh_token.as_deref(), Some("refresh-tok-1"));
-            assert_eq!(inner.selected_folder_id.as_deref(), Some("folder-123"));
-            assert_eq!(inner.selected_folder_name.as_deref(), Some("My Graphs"));
-            assert_eq!(inner.active_mode, "gdrive");
-        }
-
-        // Deleting on replica B removes from local RAM AND external store AND invalidates replica A
-        let deleted = sm_b.delete_session(Some(&cookie)).await;
-        assert!(deleted.is_some());
-        assert!(shared_store
-            .get(&sess_a.session_id)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(sm_b.get_session(Some(&cookie)).await.is_none());
-        assert!(sm_a.get_session(Some(&cookie)).await.is_none());
-    }
-}
-
 /// Serializable snapshot of a user session stored encrypted-at-rest in external SessionStore backends.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionRecord {
@@ -1183,4 +933,255 @@ impl SessionStore for UpstashRedisSessionStore {
         Ok(Some(pending))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn has_active_sessions_for_user_prunes_expired_sessions() {
+        let client = reqwest::Client::new();
+        let oauth = GDriveOAuthClient::new(None, client);
+        let sm = SessionManager::new(Some("test-secret"), 300, oauth);
+
+        let (sess, _cookie) = sm.create_session(
+            "zombie-user".to_string(),
+            "z@example.com".to_string(),
+            "Zombie".to_string(),
+            None,
+            "tok".to_string(),
+            None,
+            3600,
+        );
+        assert!(sm.has_active_sessions_for_user("zombie-user"));
+
+        // Force session to be expired beyond ttl_seconds
+        {
+            let mut inner = sess.inner.lock().await;
+            inner.last_seen_at = now_secs().saturating_sub(sm.ttl_seconds + 10);
+        }
+
+        assert!(!sm.has_active_sessions_for_user("zombie-user"));
+        assert!(sm.sessions.read().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_last_session_triggers_on_user_expired_callback() {
+        let client = reqwest::Client::new();
+        let oauth = GDriveOAuthClient::new(None, client);
+        let sm = SessionManager::new(Some("test-secret"), 300, oauth);
+        let purged = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let purged_clone = Arc::clone(&purged);
+        sm.set_on_user_expired(Arc::new(move |sub| {
+            purged_clone.lock().push(sub.to_string());
+        }));
+
+        let (sess_a, _cookie_a) = sm.create_session(
+            "user-multi".to_string(),
+            "m@example.com".to_string(),
+            "Multi".to_string(),
+            None,
+            "tok1".to_string(),
+            None,
+            3600,
+        );
+        let (sess_b, _cookie_b) = sm.create_session(
+            "user-multi".to_string(),
+            "m@example.com".to_string(),
+            "Multi".to_string(),
+            None,
+            "tok2".to_string(),
+            None,
+            3600,
+        );
+
+        // Expire only session A: user still has session B, so callback must NOT fire
+        {
+            let mut inner = sess_a.inner.lock().await;
+            inner.last_seen_at = now_secs().saturating_sub(sm.ttl_seconds + 10);
+        }
+        assert!(sm.has_active_sessions_for_user("user-multi"));
+        assert!(purged.lock().is_empty());
+
+        // Expire session B: now user has no active sessions, callback MUST fire
+        {
+            let mut inner = sess_b.inner.lock().await;
+            inner.last_seen_at = now_secs().saturating_sub(sm.ttl_seconds + 10);
+        }
+        assert!(!sm.has_active_sessions_for_user("user-multi"));
+        assert_eq!(purged.lock().as_slice(), &["user-multi".to_string()]);
+    }
+
+    #[test]
+    fn session_envelope_roundtrip_tamper_and_aad_swap_rejection() {
+        let master = [0x42u8; 32];
+        let k_enc = derive_subkey(&master, b"knowgraph:session-enc:v1");
+        let k_mac = derive_subkey(&master, b"knowgraph:session-mac:v1");
+        let k_cookie = derive_subkey(&master, b"knowgraph:cookie-mac:v1");
+        assert_ne!(k_enc, k_mac);
+        assert_ne!(k_enc, k_cookie);
+        assert_ne!(k_mac, k_cookie);
+
+        let payload = br#"{"session_id":"sid-1","access_token":"secret-oauth-tok"}"#;
+        let sealed = seal_session_json(&k_enc, &k_mac, "kg:sid:A", payload).expect("seal succeeds");
+        assert!(!sealed.contains("secret-oauth-tok"));
+
+        let opened = open_session_json(&k_enc, &k_mac, "kg:sid:A", &sealed).expect("open succeeds");
+        assert_eq!(opened, payload);
+
+        // Moving a valid ciphertext blob from kg:sid:A to kg:sid:B MUST fail AAD authentication
+        assert!(open_session_json(&k_enc, &k_mac, "kg:sid:B", &sealed).is_none());
+
+        // Wrong MAC key fails authentication; wrong encryption key does not recover plaintext
+        let bad_key = [0x99u8; 32];
+        assert!(open_session_json(&k_enc, &bad_key, "kg:sid:A", &sealed).is_none());
+        let wrong_plain = open_session_json(&bad_key, &k_mac, "kg:sid:A", &sealed);
+        assert_ne!(wrong_plain.as_deref(), Some(payload.as_slice()));
+
+        // Tampered ciphertext fails MAC check
+        let mut tampered = sealed.clone();
+        let last = if tampered.ends_with('a') { 'b' } else { 'a' };
+        tampered.pop();
+        tampered.push(last);
+        assert!(open_session_json(&k_enc, &k_mac, "kg:sid:A", &tampered).is_none());
+    }
+
+    struct InMemorySessionStore {
+        records: RwLock<HashMap<String, SessionRecord>>,
+        oauth_states: RwLock<HashMap<String, PendingOAuthState>>,
+    }
+
+    impl InMemorySessionStore {
+        fn new() -> Self {
+            Self {
+                records: RwLock::new(HashMap::new()),
+                oauth_states: RwLock::new(HashMap::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SessionStore for InMemorySessionStore {
+        async fn put(
+            &self,
+            sid: &str,
+            record: &SessionRecord,
+            _ttl_seconds: u64,
+        ) -> Result<(), String> {
+            self.records.write().insert(sid.to_string(), record.clone());
+            Ok(())
+        }
+
+        async fn get(&self, sid: &str) -> Result<Option<SessionRecord>, String> {
+            Ok(self.records.read().get(sid).cloned())
+        }
+
+        async fn delete(&self, sid: &str) -> Result<(), String> {
+            self.records.write().remove(sid);
+            Ok(())
+        }
+
+        async fn put_oauth_state(
+            &self,
+            state: &str,
+            pending: &PendingOAuthState,
+            _ttl_seconds: u64,
+        ) -> Result<(), String> {
+            self.oauth_states
+                .write()
+                .insert(state.to_string(), pending.clone());
+            Ok(())
+        }
+
+        async fn take_oauth_state(&self, state: &str) -> Result<Option<PendingOAuthState>, String> {
+            Ok(self.oauth_states.write().remove(state))
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_replica_session_handoff_and_deletion_via_external_store() {
+        let shared_store = Arc::new(InMemorySessionStore::new());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(150))
+            .build()
+            .unwrap();
+        let oauth_a = GDriveOAuthClient::new(None, client.clone());
+        let oauth_b = GDriveOAuthClient::new(None, client);
+
+        let sm_a = SessionManager::new(Some("shared-cluster-secret"), 600, oauth_a)
+            .with_external_store(shared_store.clone())
+            .with_local_cache_ttl(Duration::ZERO);
+        let sm_b = SessionManager::new(Some("shared-cluster-secret"), 600, oauth_b)
+            .with_external_store(shared_store.clone())
+            .with_local_cache_ttl(Duration::ZERO);
+
+        // OAuth PKCE transaction created on Replica A must be consumable on Replica B
+        let (oauth_state, _challenge, tx_cookie) = sm_a.create_oauth_transaction().await;
+        let consumed = sm_b
+            .consume_oauth_transaction(&oauth_state, Some(&tx_cookie))
+            .await
+            .expect("replica B should consume PKCE state created on replica A");
+        assert_eq!(consumed.state, oauth_state);
+        // Second consumption on Replica A must fail (single-use across cluster)
+        assert!(sm_a
+            .consume_oauth_transaction(&oauth_state, Some(&tx_cookie))
+            .await
+            .is_err());
+
+        let (sess_a, cookie) = sm_a.create_session(
+            "user-42".to_string(),
+            "u42@example.com".to_string(),
+            "Replica User".to_string(),
+            Some("https://example.com/pic.png".to_string()),
+            "access-tok-1".to_string(),
+            Some("refresh-tok-1".to_string()),
+            3600,
+        );
+        // Allow create_session's background persist task to complete
+        tokio::task::yield_now().await;
+        assert!(shared_store
+            .get(&sess_a.session_id)
+            .await
+            .unwrap()
+            .is_some());
+
+        sm_a.set_selected_folder(
+            &sess_a,
+            Some("folder-123".to_string()),
+            Some("My Graphs".to_string()),
+        )
+        .await;
+
+        // Replica B has empty local RAM, must restore from shared external store
+        assert!(sm_b.sessions.read().is_empty());
+        let restored_b = sm_b
+            .get_session(Some(&cookie))
+            .await
+            .expect("replica B should restore session from external store");
+        assert_eq!(restored_b.session_id, sess_a.session_id);
+        assert_eq!(restored_b.user_sub, "user-42");
+        assert_eq!(restored_b.email, "u42@example.com");
+        assert_eq!(restored_b.csrf_token, sess_a.csrf_token);
+        {
+            let inner = restored_b.inner.lock().await;
+            assert_eq!(inner.access_token, "access-tok-1");
+            assert_eq!(inner.refresh_token.as_deref(), Some("refresh-tok-1"));
+            assert_eq!(inner.selected_folder_id.as_deref(), Some("folder-123"));
+            assert_eq!(inner.selected_folder_name.as_deref(), Some("My Graphs"));
+            assert_eq!(inner.active_mode, "gdrive");
+        }
+
+        // Deleting on replica B removes from local RAM AND external store AND invalidates replica A
+        let deleted = sm_b.delete_session(Some(&cookie)).await;
+        assert!(deleted.is_some());
+        assert!(shared_store
+            .get(&sess_a.session_id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(sm_b.get_session(Some(&cookie)).await.is_none());
+        assert!(sm_a.get_session(Some(&cookie)).await.is_none());
+    }
+}
+
 
