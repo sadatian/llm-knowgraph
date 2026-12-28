@@ -7,7 +7,7 @@ use crate::compiler::fingerprint::RepoInventory;
 use crate::compiler::fold::{symmetric_rels_from_schema, GraphState};
 use crate::compiler::loader::ParseErrorItem;
 use crate::models::{
-    default_edge_types, has_cross_record_alias, validate_record_model,
+    default_edge_types, has_cross_record_alias, validate_record_model, xref_re,
     DEFAULT_ALLOWED_CONFLICT_KINDS, DEFAULT_ALLOWED_CONFLICT_STATUSES, DEFAULT_ALLOWED_MIMES,
     DEFAULT_ALLOWED_POLARITY, DEFAULT_ALLOWED_STATUSES, DEFAULT_CHAR_CAP_CONFLICT_NOTE,
     DEFAULT_CHAR_CAP_DELTA_REASON, DEFAULT_CHAR_CAP_META_SUMMARY, DEFAULT_CHAR_CAP_NODE_SUMMARY,
@@ -333,6 +333,41 @@ pub fn audit_graph_state(
             None,
         ));
     }
+    if let Some(Value::Array(oqs)) = state.meta.data.get("open_questions") {
+        for (i, item) in oqs.iter().enumerate() {
+            if let Some(oq) = item.as_str() {
+                if oq.chars().count() > cap_prop {
+                    findings.push(finding(
+                        "char_cap_exceeded",
+                        "warn",
+                        slug,
+                        format!(
+                            "_meta.open_questions[{i}] exceeds {cap_prop} chars ({})",
+                            oq.chars().count()
+                        ),
+                        Some("_meta"),
+                        Some("_meta"),
+                        Some(&state.meta.origin_file),
+                        Some(state.meta.origin_line),
+                        None,
+                    ));
+                }
+                if has_cross_record_alias(oq) {
+                    findings.push(finding(
+                        "cross_record_alias",
+                        "fail",
+                        slug,
+                        format!("_meta.open_questions[{i}] contains forbidden cross-record '::' alias"),
+                        Some("_meta"),
+                        Some("_meta"),
+                        Some(&state.meta.origin_file),
+                        Some(state.meta.origin_line),
+                        None,
+                    ));
+                }
+            }
+        }
+    }
 
     let mut incident_counts: HashMap<&str, usize> =
         state.nodes.keys().map(|k| (k.as_str(), 0)).collect();
@@ -480,6 +515,26 @@ pub fn audit_graph_state(
                         Some(nrec.origin_line),
                         None,
                     ));
+                }
+            }
+            if let Some(Value::Array(xrefs)) = props.get("xrefs") {
+                let re = xref_re();
+                for (i, item) in xrefs.iter().enumerate() {
+                    if let Some(xr) = item.as_str() {
+                        if !re.is_match(xr) {
+                            findings.push(finding(
+                                "invalid_xref_format",
+                                "warn",
+                                slug,
+                                format!("Node {nid} properties.xrefs[{i}] invalid format '{xr}' (expected xref:<graph_id>:<node_id>)"),
+                                Some(nid),
+                                Some("node"),
+                                Some(&nrec.origin_file),
+                                Some(nrec.origin_line),
+                                None,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -887,8 +942,46 @@ pub fn audit_graph_state(
         }
     }
 
-    // 6. Delta reason char caps, :: alias & backlog
+    // 6. Delta meta summary, reason char caps, :: alias & backlog
     for pdelta in &state.processed_deltas {
+        let dmeta_summary = pdelta
+            .meta
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if dmeta_summary.chars().count() > cap_node {
+            findings.push(finding(
+                "char_cap_exceeded",
+                "warn",
+                slug,
+                format!(
+                    "_delta_meta.summary in {} exceeds {cap_node} chars ({})",
+                    pdelta.filename,
+                    dmeta_summary.chars().count()
+                ),
+                Some("_delta_meta"),
+                Some("_delta_meta"),
+                Some(&pdelta.relpath),
+                Some(1),
+                None,
+            ));
+        }
+        if has_cross_record_alias(dmeta_summary) {
+            findings.push(finding(
+                "cross_record_alias",
+                "fail",
+                slug,
+                format!(
+                    "_delta_meta.summary in {} contains forbidden '::' alias",
+                    pdelta.filename
+                ),
+                Some("_delta_meta"),
+                Some("_delta_meta"),
+                Some(&pdelta.relpath),
+                Some(1),
+                None,
+            ));
+        }
         for op_log in &pdelta.ops {
             if op_log.reason.chars().count() > cap_delta {
                 findings.push(finding(
@@ -1147,3 +1240,90 @@ pub fn audit_repository(
     });
     (summary, findings)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::fold::{build_canonical_state, fold_graph_with_deltas};
+    use crate::compiler::loader::{parse_delta_jsonl, parse_graph_jsonl};
+
+    #[test]
+    fn test_audit_skill_md_alignment_checks() {
+        let long_oq = "x".repeat(245);
+        let graph_text = format!(
+            "{}\n{}\n",
+            json!({
+                "record_type": "_meta",
+                "schema_version": "1.1.1",
+                "graph_id": "skill_align",
+                "title": "Skill Alignment Test",
+                "domain": "testing",
+                "summary": "Compact summary",
+                "node_count": 1,
+                "edge_count": 0,
+                "conflict_count": 0,
+                "open_questions": ["Check ::forbidden_alias in open question", long_oq],
+                "created_at": "2026-12-28T00:00:00Z",
+                "updated_at": "2026-12-28T00:00:00Z"
+            }),
+            json!({
+                "record_type": "node",
+                "id": "concept:alpha",
+                "type": "concept",
+                "label": "Alpha",
+                "summary": "Valid compact node summary",
+                "aliases": [],
+                "properties": {
+                    "xrefs": ["xref:other_graph:tool:valid_node", "xref:bad_format"]
+                },
+                "source": "doc:skill",
+                "confidence": 0.9,
+                "evidence_tier": "primary_empirical",
+                "valid_from": "2026-12-28",
+                "recorded_at": "2026-12-28T00:00:00Z",
+                "status": "active"
+            })
+        );
+        let pg = parse_graph_jsonl("skill_align", "graphs/skill_align.jsonl", graph_text.as_bytes());
+        let canonical = build_canonical_state(Some(&pg), "skill_align");
+
+        let delta_text = format!(
+            "{}\n",
+            json!({
+                "record_type": "_delta_meta",
+                "schema_version": "1.1.1",
+                "target_graph": "skill_align",
+                "created_at": "2026-12-28T01:00:00Z",
+                "actor": "gemini",
+                "source_chat": "chat:test",
+                "summary": format!("Delta w/ ::bad_alias {}", "y".repeat(180))
+            })
+        );
+        let pd = parse_delta_jsonl(
+            "skill_align",
+            "deltas/skill_align__20261228T010000Z__gemini.jsonl",
+            delta_text.as_bytes(),
+        );
+        let folded = fold_graph_with_deltas(&canonical, &[pd], None, None);
+
+        let (summary, findings) =
+            audit_graph_state(&folded, None, graph_text.len(), 1, &[], None);
+        assert_eq!(summary["status"], "fail");
+        assert!(findings.iter().any(|f| f["code"] == "cross_record_alias"
+            && f["target_id"] == "_meta"
+            && f["message"].as_str().unwrap_or("").contains("open_questions[0]")));
+        assert!(findings.iter().any(|f| f["code"] == "char_cap_exceeded"
+            && f["target_id"] == "_meta"
+            && f["message"].as_str().unwrap_or("").contains("open_questions[1]")));
+        assert!(findings.iter().any(|f| f["code"] == "invalid_xref_format"
+            && f["target_id"] == "concept:alpha"
+            && f["message"].as_str().unwrap_or("").contains("xref:bad_format")));
+        assert!(findings
+            .iter()
+            .any(|f| f["code"] == "cross_record_alias" && f["target_id"] == "_delta_meta"));
+        assert!(findings
+            .iter()
+            .any(|f| f["code"] == "char_cap_exceeded" && f["target_id"] == "_delta_meta"));
+    }
+}
+

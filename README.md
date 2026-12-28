@@ -114,6 +114,8 @@ knowledge-graphs/
 
 A self-contained sample dataset is bundled at [`tests/fixtures/sample_kg/`](tests/fixtures/sample_kg/) for immediate local exploration and testing.
 
+The canonical LLM source data generator specification (`knowledge-graph-drive` v2.1.0 | Schema v1.1.1) is stored at [`docs/SKILL.md`](docs/SKILL.md).
+
 ---
 
 ## Quickstart

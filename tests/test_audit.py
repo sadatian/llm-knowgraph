@@ -118,3 +118,94 @@ def test_audit_pydantic_enums_and_non_fp_namespaces() -> None:
     assert "schema_validation_error" in codes
     assert "invalid_enum_value" in codes
     assert summary["status"] == "fail"
+
+
+def test_audit_skill_md_alignment_checks() -> None:
+    """Verify SKILL.md v2.1.0 alignment checks: open_questions, xrefs format, _delta_meta.summary."""
+    from knowgraph_app.compiler.fold import fold_graph_with_deltas
+    from knowgraph_app.compiler.loader import parse_delta_jsonl
+
+    lines = [
+        {
+            "record_type": "_meta",
+            "schema_version": "1.1.1",
+            "graph_id": "skill_align",
+            "title": "Skill Alignment Test",
+            "domain": "testing",
+            "summary": "Compact summary",
+            "node_count": 1,
+            "edge_count": 0,
+            "conflict_count": 0,
+            "open_questions": [
+                "Check ::forbidden_alias in open question",
+                "x" * 245,
+            ],
+            "created_at": "2026-12-28T00:00:00Z",
+            "updated_at": "2026-12-28T00:00:00Z",
+        },
+        {
+            "record_type": "node",
+            "id": "concept:alpha",
+            "type": "concept",
+            "label": "Alpha",
+            "summary": "Valid compact node summary",
+            "aliases": [],
+            "properties": {
+                "xrefs": [
+                    "xref:other_graph:tool:valid_node",
+                    "xref:bad_format",
+                ]
+            },
+            "source": "doc:skill",
+            "confidence": 0.9,
+            "evidence_tier": "primary_empirical",
+            "valid_from": "2026-12-28",
+            "recorded_at": "2026-12-28T00:00:00Z",
+            "status": "active",
+        },
+    ]
+    raw = ("\n".join(json.dumps(x) for x in lines) + "\n").encode("utf-8")
+    pg = parse_graph_jsonl("skill_align", "graphs/skill_align.jsonl", raw)
+    canonical = build_canonical_state(pg, "skill_align")
+
+    delta_raw = (
+        json.dumps(
+            {
+                "record_type": "_delta_meta",
+                "schema_version": "1.1.1",
+                "target_graph": "skill_align",
+                "created_at": "2026-12-28T01:00:00Z",
+                "actor": "gemini",
+                "source_chat": "chat:test",
+                "summary": "Delta w/ ::bad_alias " + ("y" * 180),
+            }
+        )
+        + "\n"
+    ).encode("utf-8")
+    pd = parse_delta_jsonl("skill_align", "deltas/skill_align__20261228T010000Z__gemini.jsonl", delta_raw)
+    folded = fold_graph_with_deltas(canonical, [pd], schema=None)
+
+    summary, findings = audit_graph_state(folded, schema=None, graph_size_bytes=len(raw), delta_count=1)
+    assert summary["status"] == "fail"
+
+    assert any(
+        f["code"] == "cross_record_alias" and f["target_id"] == "_meta" and "open_questions[0]" in f["message"]
+        for f in findings
+    )
+    assert any(
+        f["code"] == "char_cap_exceeded" and f["target_id"] == "_meta" and "open_questions[1]" in f["message"]
+        for f in findings
+    )
+    assert any(
+        f["code"] == "invalid_xref_format" and f["target_id"] == "concept:alpha" and "xref:bad_format" in f["message"]
+        for f in findings
+    )
+    assert any(
+        f["code"] == "cross_record_alias" and f["target_id"] == "_delta_meta"
+        for f in findings
+    )
+    assert any(
+        f["code"] == "char_cap_exceeded" and f["target_id"] == "_delta_meta"
+        for f in findings
+    )
+

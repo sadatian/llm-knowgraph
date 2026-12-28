@@ -19,6 +19,7 @@ from knowgraph_app.models import (
     DEFAULT_NODE_TYPES,
     DEFAULT_PARTITION_LIMITS,
     DEFAULT_SYMMETRIC_EDGE_TYPES,
+    XREF_RE,
     validate_record_model,
 )
 
@@ -232,6 +233,38 @@ def audit_graph_state(
                 message="_meta.summary contains forbidden cross-record '::' alias",
             )
         )
+    open_questions = state.meta.data.get("open_questions")
+    if isinstance(open_questions, list):
+        for i, item in enumerate(open_questions):
+            if isinstance(item, str):
+                if len(item) > caps["property_string"]:
+                    findings.append(
+                        _finding(
+                            code="char_cap_exceeded",
+                            severity="warn",
+                            graph_id=slug,
+                            target_id="_meta",
+                            record_type="_meta",
+                            origin_file=state.meta.origin_file,
+                            origin_line=state.meta.origin_line,
+                            message=(
+                                f"_meta.open_questions[{i}] exceeds {caps['property_string']} chars ({len(item)})"
+                            ),
+                        )
+                    )
+                if CROSS_RECORD_ALIAS_RE.search(item):
+                    findings.append(
+                        _finding(
+                            code="cross_record_alias",
+                            severity="fail",
+                            graph_id=slug,
+                            target_id="_meta",
+                            record_type="_meta",
+                            origin_file=state.meta.origin_file,
+                            origin_line=state.meta.origin_line,
+                            message=f"_meta.open_questions[{i}] contains forbidden cross-record '::' alias",
+                        )
+                    )
 
     # Track incident degrees & duplicate labels
     incident_counts: dict[str, int] = {nid: 0 for nid in state.nodes}
@@ -373,6 +406,25 @@ def audit_graph_state(
                         message=f"Node {nid} {prop_path} contains forbidden '::' alias",
                     )
                 )
+        props = d.get("properties")
+        if isinstance(props, dict) and isinstance(props.get("xrefs"), list):
+            for i, xr in enumerate(props["xrefs"]):
+                if isinstance(xr, str) and not XREF_RE.match(xr):
+                    findings.append(
+                        _finding(
+                            code="invalid_xref_format",
+                            severity="warn",
+                            graph_id=slug,
+                            target_id=nid,
+                            record_type="node",
+                            origin_file=nrec.origin_file,
+                            origin_line=nrec.origin_line,
+                            message=(
+                                f"Node {nid} properties.xrefs[{i}] invalid format '{xr}' "
+                                "(expected xref:<graph_id>:<node_id>)"
+                            ),
+                        )
+                    )
 
         nlabel = str(d.get("label") or "").strip().lower()
         if ntype and nlabel:
@@ -737,8 +789,40 @@ def audit_graph_state(
                 )
             )
 
-    # 6. Delta reason char caps, :: alias check & uncompacted backlog
+    # 6. Delta meta summary, reason char caps, :: alias check & uncompacted backlog
     for pdelta in state.processed_deltas:
+        dmeta_summary = str((pdelta.meta or {}).get("summary") or "")
+        if len(dmeta_summary) > caps["node_summary"]:
+            findings.append(
+                _finding(
+                    code="char_cap_exceeded",
+                    severity="warn",
+                    graph_id=slug,
+                    target_id="_delta_meta",
+                    record_type="_delta_meta",
+                    origin_file=pdelta.relpath,
+                    origin_line=1,
+                    message=(
+                        f"_delta_meta.summary in {pdelta.filename} exceeds "
+                        f"{caps['node_summary']} chars ({len(dmeta_summary)})"
+                    ),
+                )
+            )
+        if CROSS_RECORD_ALIAS_RE.search(dmeta_summary):
+            findings.append(
+                _finding(
+                    code="cross_record_alias",
+                    severity="fail",
+                    graph_id=slug,
+                    target_id="_delta_meta",
+                    record_type="_delta_meta",
+                    origin_file=pdelta.relpath,
+                    origin_line=1,
+                    message=(
+                        f"_delta_meta.summary in {pdelta.filename} contains forbidden '::' alias"
+                    ),
+                )
+            )
         for op_log in pdelta.ops:
             if len(op_log.reason) > caps["delta_reason"]:
                 findings.append(
