@@ -43,7 +43,7 @@ pub fn cold_store_threshold_from_env() -> usize {
         .unwrap_or(DEFAULT_COLD_STORE_THRESHOLD)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppConfig {
     pub root: PathBuf,
     pub static_dir: Option<PathBuf>,
@@ -86,6 +86,55 @@ pub struct AppConfig {
     pub metrics_token: Option<String>,
     pub dev_password_gate: bool,
     pub dev_password: Option<String>,
+}
+
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |opt: &Option<String>| opt.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("AppConfig")
+            .field("root", &self.root)
+            .field("static_dir", &self.static_dir)
+            .field("backend", &self.backend)
+            .field("gdrive_folder_id", &self.gdrive_folder_id)
+            .field("gdrive_folder_name", &self.gdrive_folder_name)
+            .field("gdrive_credentials", &self.gdrive_credentials)
+            .field("gdrive_token", &self.gdrive_token)
+            .field("gdrive_client_id", &self.gdrive_client_id)
+            .field("gdrive_client_secret", &redact(&self.gdrive_client_secret))
+            .field("gdrive_redirect_uri", &self.gdrive_redirect_uri)
+            .field("session_secret", &redact(&self.session_secret))
+            .field("session_ttl_seconds", &self.session_ttl_seconds)
+            .field("cookie_secure", &self.cookie_secure)
+            .field("gdrive_token_json", &redact(&self.gdrive_token_json))
+            .field("gdrive_service_account", &redact(&self.gdrive_service_account))
+            .field("github_owner", &self.github_owner)
+            .field("github_repo", &self.github_repo)
+            .field("github_ref", &self.github_ref)
+            .field("github_prefix", &self.github_prefix)
+            .field("github_token", &redact(&self.github_token))
+            .field("github_api_base", &self.github_api_base)
+            .field("headless", &self.headless)
+            .field("watch", &self.watch)
+            .field("watch_interval_ms", &self.watch_interval_ms)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("log_level", &self.log_level)
+            .field("precompress_gzip", &self.precompress_gzip)
+            .field("cors_origins", &self.cors_origins)
+            .field("reload_token", &redact(&self.reload_token))
+            .field("hide_paths", &self.hide_paths)
+            .field("lazy_build", &self.lazy_build)
+            .field("require_auth", &self.require_auth)
+            .field("max_tenants", &self.max_tenants)
+            .field("tenant_idle_ttl_seconds", &self.tenant_idle_ttl_seconds)
+            .field("cold_store_threshold", &self.cold_store_threshold)
+            .field("trust_proxy", &self.trust_proxy)
+            .field("mcp_token", &redact(&self.mcp_token))
+            .field("metrics_token", &redact(&self.metrics_token))
+            .field("dev_password_gate", &self.dev_password_gate)
+            .field("dev_password", &redact(&self.dev_password))
+            .finish()
+    }
 }
 
 impl Default for AppConfig {

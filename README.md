@@ -352,6 +352,8 @@ jobs:
 | `KNOWGRAPH_MCP_TOKEN` | *(unset)* | Optional Bearer secret protecting `POST /mcp` when using `--transport http` |
 | `KNOWGRAPH_CORS_ORIGINS` | *(empty)* | Comma-separated allowed browser origins (empty = same-origin only) |
 | `KNOWGRAPH_REQUIRE_AUTH` | `false` | Require an authenticated `knowgraph_sid` session on all `/api/v1/*` data routes (`true` by default in cloud blueprints) |
+| `KNOWGRAPH_DEV_PASSWORD_GATE` | `false` | Enable dev-only server-side HTTP Basic Auth gate blocking all non-probe routes (`/`, `/static/*`, `/api/*`, `/metrics`) before any asset is served (keep `false` in production/local) |
+| `KNOWGRAPH_PASS` | *(unset)* | Shared password required when `KNOWGRAPH_DEV_PASSWORD_GATE=true` (fails closed with `503` if unset) |
 | `KNOWGRAPH_MAX_TENANTS` | `8` | Maximum concurrent cached `(user_sub, folder_id)` tenant contexts (LRU eviction above cap) |
 | `KNOWGRAPH_TENANT_IDLE_TTL_SECONDS` | `1800` | Seconds before an idle tenant context is eligible for eviction (`0` disables idle TTL) |
 | `UPSTASH_REDIS_REST_URL` | *(unset)* | Optional Upstash Redis REST URL for encrypted multi-replica sessions (`maxScale > 1`) |

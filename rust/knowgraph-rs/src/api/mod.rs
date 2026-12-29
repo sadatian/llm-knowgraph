@@ -101,7 +101,35 @@ impl TokenBucketLimiter {
             Err(wait_secs)
         }
     }
+
+    /// Check whether `(rule, key)` is currently exhausted without consuming a token.
+    pub fn check_blocked(
+        &self,
+        rule: &str,
+        key: &str,
+        capacity: f64,
+        refill_per_sec: f64,
+        now: Instant,
+    ) -> Result<(), u64> {
+        let map = self.buckets.lock();
+        let bucket_key = (rule.to_string(), key.to_string());
+        let Some(&(tokens, last_ts)) = map.get(&bucket_key) else {
+            return Ok(());
+        };
+        let elapsed = now.saturating_duration_since(last_ts).as_secs_f64();
+        let refilled = (tokens + elapsed * refill_per_sec).min(capacity);
+        if refilled >= 1.0 {
+            Ok(())
+        } else {
+            let wait_secs = ((1.0 - refilled) / refill_per_sec).ceil().max(1.0) as u64;
+            Err(wait_secs)
+        }
+    }
 }
+
+const DEV_PASS_MAX_HEADER_BYTES: usize = 4096;
+const DEV_PASS_MAX_FAILS: f64 = 10.0;
+const DEV_PASS_REFILL_PER_SEC: f64 = 10.0 / 60.0;
 
 pub fn rate_limit_rule(method: &Method, path: &str) -> Option<(&'static str, f64, f64)> {
     if *method == Method::POST && path == "/api/v1/reload" {
@@ -333,10 +361,6 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             Arc::clone(&state),
             require_auth_middleware,
         ))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            dev_password_gate_middleware,
-        ))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES));
 
     if !state.config.cors_origins.is_empty() {
@@ -353,19 +377,95 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         app = app.layer(cors);
     }
 
-    app.layer(middleware::from_fn(security_headers_middleware))
-        .layer(middleware::from_fn(request_id_and_log_middleware))
-        .with_state(state)
+    // Place dev_password_gate_middleware outside CORS and all handlers so no preflight,
+    // static asset, HTML shell, WASM bundle, or API payload is ever served unauthenticated.
+    app.layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        dev_password_gate_middleware,
+    ))
+    .layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        security_headers_middleware,
+    ))
+    .layer(middleware::from_fn(request_id_and_log_middleware))
+    .with_state(state)
 }
 
 fn is_dev_password_gate_exempt(path: &str) -> bool {
     matches!(path, "/healthz" | "/readyz")
 }
 
+fn client_ip_key(
+    state: &AppState,
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+) -> String {
+    if state.config.trust_proxy {
+        // Use the rightmost non-empty X-Forwarded-For entry appended by the trusted
+        // reverse proxy (e.g. Render / Cloudflare / Cloud Run) so clients cannot spoof
+        // the leftmost value to bypass IP-based rate limits.
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').rev().map(str::trim).find(|p| !p.is_empty()))
+        {
+            return format!("ip:{xff}");
+        }
+    }
+    if let Some(addr) = extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() {
+        format!("ip:{}", addr.0.ip())
+    } else {
+        "ip:unknown".to_string()
+    }
+}
+
+fn is_cleartext_forwarded_http(config: &AppConfig, headers: &HeaderMap) -> bool {
+    if !config.trust_proxy && config.cookie_secure != Some(true) {
+        return false;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').rev().map(str::trim).find(|p| !p.is_empty()))
+        .map(|proto| !proto.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+fn apply_dev_gate_no_store(headers: &mut HeaderMap) {
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store, max-age=0"),
+    );
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    let existing_vary = headers
+        .get(VARY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let new_vary = match existing_vary {
+        Some(existing) if !existing.trim().is_empty() => {
+            if existing
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("authorization"))
+            {
+                existing
+            } else {
+                format!("{existing}, Authorization")
+            }
+        }
+        _ => "Authorization".to_string(),
+    };
+    if let Ok(hv) = HeaderValue::from_str(&new_vary) {
+        headers.insert(VARY, hv);
+    }
+}
+
 fn verify_basic_password(headers: &HeaderMap, expected_password: &str) -> bool {
     let Some(raw) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
         return false;
     };
+    if raw.len() > DEV_PASS_MAX_HEADER_BYTES {
+        return false;
+    }
     let Some(encoded) = raw
         .strip_prefix("Basic ")
         .or_else(|| raw.strip_prefix("basic "))
@@ -381,7 +481,10 @@ fn verify_basic_password(headers: &HeaderMap, expected_password: &str) -> bool {
     let Some((_, password)) = credentials.split_once(':') else {
         return false;
     };
-    bool::from(password.as_bytes().ct_eq(expected_password.as_bytes()))
+    // Compare fixed-length SHA-256 digests in constant time so neither content nor length leaks.
+    let provided_digest = Sha256::digest(password.as_bytes());
+    let expected_digest = Sha256::digest(expected_password.as_bytes());
+    bool::from(provided_digest.ct_eq(&expected_digest))
 }
 
 async fn dev_password_gate_middleware(
@@ -390,20 +493,80 @@ async fn dev_password_gate_middleware(
     next: Next,
 ) -> Response {
     if state.config.dev_password_gate && !is_dev_password_gate_exempt(req.uri().path()) {
+        if is_cleartext_forwarded_http(&state.config, req.headers()) {
+            let mut resp = error_response(
+                StatusCode::UPGRADE_REQUIRED,
+                "HTTPS is required for password-gated access",
+            );
+            apply_dev_gate_no_store(resp.headers_mut());
+            return resp;
+        }
         let Some(expected) = state.config.dev_password.as_deref() else {
-            return error_response(
+            let mut resp = error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Dev password gate is enabled but KNOWGRAPH_PASS is not configured",
             );
+            apply_dev_gate_no_store(resp.headers_mut());
+            return resp;
         };
-        if !verify_basic_password(req.headers(), expected) {
+        if req.headers().contains_key(AUTHORIZATION) {
+            let ip_key = client_ip_key(&state, req.headers(), req.extensions());
+            let now = Instant::now();
+            if let Err(retry_after) = state.rate_limiter.check_blocked(
+                "dev_password_gate",
+                &ip_key,
+                DEV_PASS_MAX_FAILS,
+                DEV_PASS_REFILL_PER_SEC,
+                now,
+            ) {
+                let mut resp = error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many authentication attempts",
+                );
+                if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
+                    resp.headers_mut().insert(RETRY_AFTER, hv);
+                }
+                apply_dev_gate_no_store(resp.headers_mut());
+                return resp;
+            }
+            if !verify_basic_password(req.headers(), expected) {
+                if let Err(retry_after) = state.rate_limiter.allow(
+                    "dev_password_gate",
+                    &ip_key,
+                    DEV_PASS_MAX_FAILS,
+                    DEV_PASS_REFILL_PER_SEC,
+                    now,
+                ) {
+                    let mut resp = error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Too many authentication attempts",
+                    );
+                    if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
+                        resp.headers_mut().insert(RETRY_AFTER, hv);
+                    }
+                    apply_dev_gate_no_store(resp.headers_mut());
+                    return resp;
+                }
+                let mut resp = error_response(StatusCode::UNAUTHORIZED, "Password required");
+                resp.headers_mut().insert(
+                    WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Basic realm=\"KnowGraph Dev\", charset=\"UTF-8\""),
+                );
+                apply_dev_gate_no_store(resp.headers_mut());
+                return resp;
+            }
+        } else {
             let mut resp = error_response(StatusCode::UNAUTHORIZED, "Password required");
             resp.headers_mut().insert(
                 WWW_AUTHENTICATE,
                 HeaderValue::from_static("Basic realm=\"KnowGraph Dev\", charset=\"UTF-8\""),
             );
+            apply_dev_gate_no_store(resp.headers_mut());
             return resp;
         }
+        let mut resp = next.run(req).await;
+        apply_dev_gate_no_store(resp.headers_mut());
+        return resp;
     }
     next.run(req).await
 }
@@ -437,31 +600,8 @@ async fn rate_limit_middleware(
         let raw_cookie = extract_cookie(req.headers(), SESSION_COOKIE);
         let key = if let Some(verified_sid) = state.session_manager.unsign(raw_cookie.as_deref()) {
             format!("sid:{verified_sid}")
-        } else if state.config.trust_proxy {
-            if let Some(xff) = req
-                .headers()
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                format!("ip:{xff}")
-            } else if let Some(addr) = req
-                .extensions()
-                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            {
-                format!("ip:{}", addr.0.ip())
-            } else {
-                "ip:unknown".to_string()
-            }
-        } else if let Some(addr) = req
-            .extensions()
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        {
-            format!("ip:{}", addr.0.ip())
         } else {
-            "ip:unknown".to_string()
+            client_ip_key(&state, req.headers(), req.extensions())
         };
         if let Err(retry_after) =
             state
@@ -478,7 +618,12 @@ async fn rate_limit_middleware(
     next.run(req).await
 }
 
-async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
+async fn security_headers_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let is_https = cookie_secure_flag(&state.config, req.headers());
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers
@@ -496,6 +641,13 @@ async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response
     headers
         .entry(HeaderName::from_static("content-security-policy"))
         .or_insert_with(|| HeaderValue::from_static(CSP_HEADER_VALUE));
+    if is_https {
+        headers
+            .entry(HeaderName::from_static("strict-transport-security"))
+            .or_insert_with(|| {
+                HeaderValue::from_static("max-age=31536000; includeSubDomains")
+            });
+    }
     resp
 }
 
@@ -605,7 +757,13 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
         )
             .into_response()
     } else {
-        let err = state.build_error.read().clone();
+        let err = state.build_error.read().clone().map(|e| {
+            if state.config.hide_paths {
+                "build_failed".to_string()
+            } else {
+                e
+            }
+        });
         let body = serde_json::to_vec(&json!({ "status": "warming", "error": err })).unwrap();
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1208,5 +1366,159 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("private, no-store, max-age=0")
+        );
+    }
+
+    #[tokio::test]
+    async fn dev_password_gate_blocks_html_and_static_preloading_and_disables_public_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.html"), "<html>SECRET_APP_SHELL</html>").unwrap();
+        std::fs::create_dir_all(tmp.path().join("js")).unwrap();
+        std::fs::write(tmp.path().join("js/main.js"), "console.log('SECRET_JS');").unwrap();
+
+        let cfg = AppConfig {
+            root: std::path::PathBuf::from("/nonexistent-passgate-static-root"),
+            static_dir: Some(tmp.path().to_path_buf()),
+            dev_password_gate: true,
+            dev_password: Some("s3cr3t!".to_string()),
+            cookie_secure: Some(true),
+            trust_proxy: true,
+            ..AppConfig::default()
+        };
+        let state = init_app_state(cfg, false).await;
+        let app = create_router(state);
+
+        // 1. Unauthenticated GET / and GET /static/js/main.js must return 401 with zero app bytes
+        for path in ["/", "/static/js/main.js"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("x-forwarded-proto", "https")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path={path}");
+            assert!(resp.headers().contains_key(WWW_AUTHENTICATE));
+            assert_eq!(
+                resp.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+                Some("private, no-store, max-age=0")
+            );
+            assert!(resp
+                .headers()
+                .get(VARY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .contains("Authorization"));
+            assert!(resp.headers().contains_key("strict-transport-security"));
+            let body = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(!text.contains("SECRET_APP_SHELL"));
+            assert!(!text.contains("SECRET_JS"));
+        }
+
+        // 2. Cleartext X-Forwarded-Proto: http must be rejected (426) with NO WWW-Authenticate
+        let http_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("x-forwarded-proto", "http")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(http_resp.status(), StatusCode::UPGRADE_REQUIRED);
+        assert!(!http_resp.headers().contains_key(WWW_AUTHENTICATE));
+
+        // 3. Authenticated GET /static/js/main.js must NEVER be publicly cached
+        let good_creds = base64::engine::general_purpose::STANDARD.encode("dev:s3cr3t!");
+        let authed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/static/js/main.js")
+                    .header("x-forwarded-proto", "https")
+                    .header(AUTHORIZATION, format!("Basic {good_creds}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+        assert_eq!(
+            authed.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("private, no-store, max-age=0")
+        );
+        assert!(authed
+            .headers()
+            .get(VARY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("Authorization"));
+    }
+
+    #[tokio::test]
+    async fn dev_password_gate_rate_limits_brute_force_and_resists_xff_spoofing() {
+        let cfg = AppConfig {
+            root: std::path::PathBuf::from("/nonexistent-passgate-rl-root"),
+            dev_password_gate: true,
+            dev_password: Some("s3cr3t!".to_string()),
+            trust_proxy: true,
+            ..AppConfig::default()
+        };
+        let state = init_app_state(cfg, false).await;
+        let app = create_router(state);
+
+        let bad_creds = base64::engine::general_purpose::STANDARD.encode("dev:wrong");
+        for i in 0..10 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/")
+                        .header("x-forwarded-proto", "https")
+                        // Attacker spoofs leftmost IP; trusted proxy appends real IP 198.51.100.7
+                        .header("x-forwarded-for", format!("203.0.113.{i}, 198.51.100.7"))
+                        .header(AUTHORIZATION, format!("Basic {bad_creds}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // 11th attempt from same real IP (even with a different spoofed leftmost IP) MUST 429
+        let blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("x-forwarded-proto", "https")
+                    .header("x-forwarded-for", "203.0.113.250, 198.51.100.7")
+                    .header(AUTHORIZATION, format!("Basic {bad_creds}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(blocked.headers().contains_key(RETRY_AFTER));
+
+        // Verify AppConfig Debug output never leaks dev_password
+        let dbg_cfg = AppConfig {
+            dev_password: Some("super-secret-value".to_string()),
+            ..AppConfig::default()
+        };
+        let dbg_str = format!("{dbg_cfg:?}");
+        assert!(!dbg_str.contains("super-secret-value"));
+        assert!(dbg_str.contains("[REDACTED]"));
     }
 }
