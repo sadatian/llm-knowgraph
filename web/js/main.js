@@ -127,14 +127,22 @@ function updateBuildErrorBanner(health) {
 }
 
 function updateReloadButton(health) {
-  const reloadBtn = document.getElementById("reload-btn");
-  if (!reloadBtn) return;
   _reloadRequiresToken = Boolean(health?.reload_requires_token);
-  reloadBtn.disabled = _reloadRequiresToken;
-  reloadBtn.dataset.requiresToken = _reloadRequiresToken ? "true" : "false";
-  reloadBtn.title = _reloadRequiresToken
-    ? "Refresh disabled: server admin reload token is required for the shared graph"
-    : "Check for changes & incrementally recompile (Shift+Click to force full rebuild)";
+  const reloadBtn = document.getElementById("reload-btn");
+  if (reloadBtn) {
+    reloadBtn.disabled = _reloadRequiresToken;
+    reloadBtn.dataset.requiresToken = _reloadRequiresToken ? "true" : "false";
+    reloadBtn.title = _reloadRequiresToken
+      ? "Refresh disabled: server admin reload token is required for the shared graph"
+      : "Check for changes & incrementally recompile (Shift+Click to force full rebuild)";
+  }
+  const driftRefreshBtn = document.getElementById("drift-banner-refresh");
+  if (driftRefreshBtn) {
+    driftRefreshBtn.disabled = _reloadRequiresToken;
+    driftRefreshBtn.title = _reloadRequiresToken
+      ? "Refresh disabled: server admin reload token is required for the shared graph"
+      : "Check for updated graphs and deltas (Shift+Click to force full rebuild)";
+  }
 }
 
 async function waitForReady(initialHealth, { maxTotalMs = 60_000 } = {}) {
@@ -173,9 +181,10 @@ async function waitForReady(initialHealth, { maxTotalMs = 60_000 } = {}) {
 function updateDriftBanner(meta) {
   const banner = document.getElementById("drift-banner");
   const text = document.getElementById("drift-banner-text");
+  if (!banner || !text) return;
   if (meta?.index_drift?.has_drift) {
-    const summary = meta.index_drift.items.map((i) => `${i.graph_id}: ${i.reason}`).join(" | ");
-    text.textContent = `Index Drift Detected (RULE_TRUTH: serving live graphs/ + deltas/): ${summary}`;
+    const summary = meta.index_drift.items.map((i) => `${i.graph_id}: ${i.reason}`).join(" · ");
+    text.textContent = `Serving live graphs/ + deltas/ (index.json behind) — ${summary}`;
     banner.classList.remove("hidden");
     document.body.classList.add("has-drift");
   } else {
@@ -571,8 +580,78 @@ async function runGlobalSearch() {
 }
 
 function bindEvents() {
-  document.getElementById("brand-home")?.addEventListener("click", () => switchView("meta"));
-  document.getElementById("drift-banner-audit")?.addEventListener("click", () => switchView("audit"));
+  const mobileMq = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 960px)") : null;
+  const sidebarEl = document.getElementById("left-sidebar");
+  const inspectorEl = document.getElementById("right-inspector");
+  const backdropEl = document.getElementById("drawer-backdrop");
+  const sidebarToggleBtn = document.getElementById("btn-toggle-sidebar");
+  const inspectorToggleBtn = document.getElementById("btn-toggle-inspector");
+  let activeDrawer = null;
+
+  const setMobileDrawer = (which) => {
+    const isMobile = mobileMq ? mobileMq.matches : false;
+    const next = isMobile ? which : null;
+    activeDrawer = next;
+
+    const sidebarOpen = next === "sidebar";
+    const inspectorOpen = next === "inspector";
+
+    if (sidebarEl) {
+      sidebarEl.classList.toggle("drawer-open", sidebarOpen);
+      if (sidebarOpen) {
+        sidebarEl.setAttribute("role", "dialog");
+        sidebarEl.setAttribute("aria-modal", "true");
+      } else {
+        sidebarEl.removeAttribute("role");
+        sidebarEl.removeAttribute("aria-modal");
+      }
+    }
+    if (inspectorEl) {
+      inspectorEl.classList.toggle("drawer-open", inspectorOpen);
+      if (inspectorOpen) {
+        inspectorEl.setAttribute("role", "dialog");
+        inspectorEl.setAttribute("aria-modal", "true");
+      } else {
+        inspectorEl.removeAttribute("role");
+        inspectorEl.removeAttribute("aria-modal");
+      }
+    }
+    if (backdropEl) {
+      backdropEl.classList.toggle("hidden", !next);
+    }
+    sidebarToggleBtn?.setAttribute("aria-expanded", String(sidebarOpen));
+    inspectorToggleBtn?.setAttribute("aria-expanded", String(inspectorOpen));
+  };
+
+  const closeMobileDrawers = () => {
+    const prev = activeDrawer;
+    setMobileDrawer(null);
+    if (prev === "sidebar") sidebarToggleBtn?.focus();
+    else if (prev === "inspector") inspectorToggleBtn?.focus();
+  };
+
+  sidebarToggleBtn?.addEventListener("click", () => {
+    setMobileDrawer(activeDrawer === "sidebar" ? null : "sidebar");
+  });
+  inspectorToggleBtn?.addEventListener("click", () => {
+    setMobileDrawer(activeDrawer === "inspector" ? null : "inspector");
+  });
+  document.getElementById("sidebar-close")?.addEventListener("click", closeMobileDrawers);
+  document.getElementById("inspector-drawer-close")?.addEventListener("click", closeMobileDrawers);
+  backdropEl?.addEventListener("click", closeMobileDrawers);
+  mobileMq?.addEventListener?.("change", () => {
+    setMobileDrawer(null);
+    requestAnimationFrame(() => getCy()?.resize());
+  });
+
+  document.getElementById("brand-home")?.addEventListener("click", () => {
+    setMobileDrawer(null);
+    switchView("meta");
+  });
+  document.getElementById("drift-banner-audit")?.addEventListener("click", () => {
+    setMobileDrawer(null);
+    switchView("audit");
+  });
   document.getElementById("inspector-close")?.addEventListener("click", () => {
     appState.selectedRecordId = null;
     clearInspector();
@@ -581,11 +660,15 @@ function bindEvents() {
 
   document.querySelectorAll(".nav-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (!btn.disabled) switchView(btn.dataset.view);
+      if (!btn.disabled) {
+        setMobileDrawer(null);
+        switchView(btn.dataset.view);
+      }
     });
   });
 
   document.getElementById("graph-selector")?.addEventListener("change", (e) => {
+    setMobileDrawer(null);
     openGraph(e.target.value);
   });
 
@@ -748,21 +831,36 @@ function bindEvents() {
   });
 
   const reloadBtn = document.getElementById("reload-btn");
+  const driftRefreshBtn = document.getElementById("drift-banner-refresh");
   if (reloadBtn) reloadBtn.title = "Check for changes & incrementally recompile (Shift+Click to force full rebuild)";
-  reloadBtn?.addEventListener("click", async (e) => {
+
+  let _refreshInFlight = false;
+  const runGraphRefresh = async ({ force = false, triggerBtn = reloadBtn, idleLabel = "Refresh" } = {}) => {
+    if (_refreshInFlight) return;
     const localProvider = getLocalModeProvider();
     if (localProvider?.rootHandle) {
-      reloadBtn.textContent = "Reloading...";
+      _refreshInFlight = true;
+      if (triggerBtn) {
+        triggerBtn.disabled = true;
+        triggerBtn.textContent = "Reloading...";
+      }
       try {
         await openLocalFolderMode(localProvider.rootHandle);
       } finally {
-        reloadBtn.textContent = "Refresh";
+        _refreshInFlight = false;
+        if (triggerBtn) {
+          triggerBtn.disabled = false;
+          triggerBtn.textContent = idleLabel;
+        }
       }
       return;
     }
     if (_reloadRequiresToken) return;
-    const force = Boolean(e.shiftKey);
-    reloadBtn.textContent = force ? "Rebuilding..." : "Checking...";
+    _refreshInFlight = true;
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = force ? "Rebuilding..." : "Refreshing...";
+    }
     try {
       await api.reload(force);
       clearClientCache();
@@ -779,8 +877,19 @@ function bindEvents() {
       const pill = document.getElementById("cache-telemetry");
       if (pill) pill.textContent = `Reload error: ${err.message}`;
     } finally {
-      reloadBtn.textContent = "Refresh";
+      _refreshInFlight = false;
+      if (triggerBtn) {
+        triggerBtn.disabled = _reloadRequiresToken;
+        triggerBtn.textContent = idleLabel;
+      }
     }
+  };
+
+  reloadBtn?.addEventListener("click", (e) => {
+    runGraphRefresh({ force: Boolean(e.shiftKey), triggerBtn: reloadBtn, idleLabel: "Refresh" });
+  });
+  driftRefreshBtn?.addEventListener("click", (e) => {
+    runGraphRefresh({ force: Boolean(e.shiftKey), triggerBtn: driftRefreshBtn, idleLabel: "Refresh Deltas" });
   });
 
   const openModal = () => {
@@ -837,6 +946,7 @@ function bindEvents() {
       e.preventDefault();
       openModal();
     } else if (e.key === "Escape") {
+      if (activeDrawer) closeMobileDrawers();
       closeModal();
       clearHighlights();
     } else {

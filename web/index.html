@@ -32,6 +32,12 @@
     </div>
 
     <div class="topbar-right">
+      <button type="button" class="btn btn-sm mobile-only" id="btn-toggle-sidebar" aria-expanded="false" aria-controls="left-sidebar" title="Toggle controls drawer">
+        Controls
+      </button>
+      <button type="button" class="btn btn-sm mobile-only" id="btn-toggle-inspector" aria-expanded="false" aria-controls="right-inspector" title="Toggle inspector drawer">
+        Inspector
+      </button>
       <button class="search-trigger" id="open-search-btn" title="Cross-graph BM25 Search (Ctrl+K)">
         <span>Search all graphs...</span>
         <kbd>Ctrl+K</kbd>
@@ -51,18 +57,29 @@
     </div>
   </header>
 
-  <div class="drift-banner hidden" id="drift-banner">
-    <span id="drift-banner-text"></span>
-    <button class="btn-link" id="drift-banner-audit">View Audit</button>
+  <div class="drift-banner hidden" id="drift-banner" role="status" aria-live="polite">
+    <div class="drift-banner-msg">
+      <span class="drift-pill">Live Deltas</span>
+      <span id="drift-banner-text"></span>
+    </div>
+    <div class="drift-banner-actions">
+      <button type="button" class="btn btn-xs" id="drift-banner-refresh" title="Check for updated graphs and deltas">Refresh Deltas</button>
+      <button type="button" class="btn-link" id="drift-banner-audit">View Audit</button>
+    </div>
   </div>
 
-  <div class="drift-banner hidden" id="build-error-banner" role="alert" style="background: rgba(248, 113, 113, 0.14); border-bottom-color: rgba(248, 113, 113, 0.4); color: var(--fail);">
+  <div class="drift-banner error-banner hidden" id="build-error-banner" role="alert">
     <span id="build-error-banner-text"></span>
   </div>
 
   <main class="workspace">
-    <!-- Left Controls Rail (visible on Canvas / Subgraph views) -->
-    <aside class="sidebar" id="left-sidebar">
+    <div class="drawer-backdrop hidden" id="drawer-backdrop" aria-hidden="true"></div>
+    <!-- Left Controls Rail (visible on Canvas / Subgraph views; slide-over drawer on mobile) -->
+    <aside class="sidebar" id="left-sidebar" aria-label="Graph controls">
+      <div class="drawer-mobile-header mobile-only">
+        <span class="section-title">Controls</span>
+        <button type="button" class="btn btn-xs" id="sidebar-close" aria-label="Close controls drawer">Close</button>
+      </div>
       <div class="panel-section">
         <div class="section-title">Active Graph</div>
         <select id="graph-selector" class="select-input"></select>
@@ -143,11 +160,14 @@
       <div id="secondary-view" class="secondary-view hidden"></div>
     </section>
 
-    <!-- Right Lazy-Hydrated Inspector -->
-    <aside class="inspector" id="right-inspector">
+    <!-- Right Lazy-Hydrated Inspector (slide-over drawer on mobile) -->
+    <aside class="inspector" id="right-inspector" aria-label="Record inspector">
       <div class="inspector-header">
         <span class="section-title" id="inspector-title">Inspector</span>
-        <button class="btn btn-xs" id="inspector-close" title="Clear selection">Clear</button>
+        <div class="inspector-header-actions">
+          <button class="btn btn-xs" id="inspector-close" title="Clear selection">Clear</button>
+          <button type="button" class="btn btn-xs mobile-only" id="inspector-drawer-close" aria-label="Close inspector drawer">Close</button>
+        </div>
       </div>
       <div id="inspector-body" class="inspector-body">
         <div class="empty-state">

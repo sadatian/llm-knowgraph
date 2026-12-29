@@ -537,14 +537,18 @@ pub fn build_meta_graph(
         let mut drift_reason = String::new();
         if let Some(ie) = index_by_slug.get(slug) {
             let mut diffs = Vec::new();
-            if ie.get("node_count").and_then(|v| v.as_u64()) != Some(n_cnt) {
-                diffs.push(format!("nodes {:?}->{n_cnt}", ie.get("node_count").and_then(|v| v.as_u64())));
+            let fmt_opt = |v: Option<u64>| v.map_or_else(|| "?".to_string(), |n| n.to_string());
+            let idx_n = ie.get("node_count").and_then(|v| v.as_u64());
+            if idx_n != Some(n_cnt) {
+                diffs.push(format!("nodes {}→{n_cnt}", fmt_opt(idx_n)));
             }
-            if ie.get("edge_count").and_then(|v| v.as_u64()) != Some(e_cnt) {
-                diffs.push(format!("edges {:?}->{e_cnt}", ie.get("edge_count").and_then(|v| v.as_u64())));
+            let idx_e = ie.get("edge_count").and_then(|v| v.as_u64());
+            if idx_e != Some(e_cnt) {
+                diffs.push(format!("edges {}→{e_cnt}", fmt_opt(idx_e)));
             }
-            if ie.get("conflict_count").and_then(|v| v.as_u64()) != Some(c_cnt) {
-                diffs.push(format!("conflicts {:?}->{c_cnt}", ie.get("conflict_count").and_then(|v| v.as_u64())));
+            let idx_c = ie.get("conflict_count").and_then(|v| v.as_u64());
+            if idx_c != Some(c_cnt) {
+                diffs.push(format!("conflicts {}→{c_cnt}", fmt_opt(idx_c)));
             }
             if !diffs.is_empty() {
                 has_drift = true;
