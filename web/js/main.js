@@ -33,15 +33,20 @@ import {
 } from "./local_fs_adapter.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { appState, parseInitialHash, syncHash } from "./state.js";
+import { createTabInfoBlock } from "./tab_info.js";
 import {
   renderArchiveView,
   renderAuditView,
-  renderDeltasView,
   renderSchemaView,
   renderTableView,
 } from "./views.js";
 
 let _reloadRequiresToken = false;
+let _runGraphRefresh = null;
+
+function triggerReload(opts = {}) {
+  return _runGraphRefresh ? _runGraphRefresh(opts) : Promise.resolve();
+}
 
 const largeGraphState = {
   overrideFull: false,
@@ -66,7 +71,6 @@ const compactTabletMq =
 
 let _activeDrawer = null;
 let _userOpenedInspectorInCompactTablet = false;
-let _userExpandedDriftBanner = false;
 let _activeSelectionInfo = null;
 let _canvasResizeRaf = null;
 
@@ -118,18 +122,6 @@ function syncSelectionAffordance(selectionInfo = undefined) {
   chipEl?.classList.toggle("hidden", !showChip);
   if (chipLabelEl) {
     chipLabelEl.textContent = showChip ? formatSelectionChipLabel(_activeSelectionInfo) : "";
-  }
-}
-
-function syncDriftBannerCompact() {
-  const banner = document.getElementById("drift-banner");
-  const toggleBtn = document.getElementById("drift-banner-toggle");
-  if (!banner) return;
-  const shouldCompact = Boolean(shortLandscapeMq?.matches) && !_userExpandedDriftBanner;
-  banner.classList.toggle("is-compact", shouldCompact);
-  if (toggleBtn) {
-    toggleBtn.textContent = shouldCompact ? "Details" : "Compact";
-    toggleBtn.setAttribute("aria-expanded", String(!shouldCompact));
   }
 }
 
@@ -221,13 +213,6 @@ function updateReloadButton(health) {
       ? "Refresh disabled: server admin reload token is required for the shared graph"
       : "Check for changes & incrementally recompile (Shift+Click to force full rebuild)";
   }
-  const driftRefreshBtn = document.getElementById("drift-banner-refresh");
-  if (driftRefreshBtn) {
-    driftRefreshBtn.disabled = _reloadRequiresToken;
-    driftRefreshBtn.title = _reloadRequiresToken
-      ? "Refresh disabled: server admin reload token is required for the shared graph"
-      : "Check for updated graphs and deltas (Shift+Click to force full rebuild)";
-  }
 }
 
 async function waitForReady(initialHealth, { maxTotalMs = 60_000 } = {}) {
@@ -263,29 +248,6 @@ async function waitForReady(initialHealth, { maxTotalMs = 60_000 } = {}) {
   return health;
 }
 
-function updateDriftBanner(meta) {
-  const banner = document.getElementById("drift-banner");
-  const text = document.getElementById("drift-banner-text");
-  if (!banner || !text) return;
-  if (meta?.index_drift?.has_drift) {
-    const summary = meta.index_drift.items.map((i) => `${i.graph_id}: ${i.reason}`).join(" · ");
-    text.textContent = `Serving live graphs/ + deltas/ (index.json behind) — ${summary}`;
-    banner.classList.remove("hidden");
-    document.body.classList.add("has-drift");
-    syncDriftBannerCompact();
-  } else {
-    banner.classList.add("hidden");
-    document.body.classList.remove("has-drift");
-  }
-  scheduleCanvasResize();
-}
-
-function syncModeToggleUI() {
-  document.querySelectorAll("#mode-toggle .seg-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.mode === appState.mode);
-  });
-}
-
 function populateGraphSelector(meta) {
   const sel = document.getElementById("graph-selector");
   const hubs = meta?.hubs || [];
@@ -313,11 +275,12 @@ function updateGraphKpis(skeleton) {
   const host = document.getElementById("graph-kpis");
   if (!host || !skeleton) return;
   const m = skeleton.meta;
+  const nodeTypesCount = new Set((skeleton.nodes || []).map((n) => n.type).filter(Boolean)).size;
   const kpis = [
     [Number(m.node_count) || 0, "Nodes"],
     [Number(m.edge_count) || 0, "Edges"],
     [Number(m.conflict_count) || 0, "Conflicts"],
-    [Number(m.delta_count) || 0, "Deltas"],
+    [nodeTypesCount, "Types"],
   ];
   replaceChildrenSafe(
     host,
@@ -487,6 +450,9 @@ async function handleExpandEgo(slug, nodeId, { mode = appState.mode, isOverview 
 }
 
 async function switchView(viewName) {
+  if (viewName === "deltas") {
+    viewName = "delta-studio";
+  }
   appState.view = viewName;
   document.querySelectorAll(".nav-btn").forEach((b) => {
     const active = b.dataset.view === viewName;
@@ -499,7 +465,12 @@ async function switchView(viewName) {
   const isCanvas = viewName === "meta" || viewName === "overview" || viewName === "graph";
   canvasStage.classList.toggle("hidden", !isCanvas);
   secondary.classList.toggle("hidden", isCanvas);
-  if (!isCanvas) {
+  if (isCanvas) {
+    const canvasTabInfo = document.getElementById("canvas-tab-info");
+    if (canvasTabInfo) {
+      replaceChildrenSafe(canvasTabInfo, createTabInfoBlock(viewName, { compact: true }));
+    }
+  } else {
     updateTruncationHud(null);
   }
   syncSelectionAffordance();
@@ -508,7 +479,6 @@ async function switchView(viewName) {
   try {
     if (viewName === "meta") {
       appState.meta = await api.meta();
-      updateDriftBanner(appState.meta);
       renderMetaGraph(appState.meta);
     } else if (viewName === "overview") {
       const ov = await api.overview(buildAutoScaleOpts(getKnownNodeCountForOverview()));
@@ -536,22 +506,6 @@ async function switchView(viewName) {
       await renderTableView(secondary, appState.activeSlug, {
         onInspectRecord: handleInspectRecord,
       });
-    } else if (viewName === "deltas") {
-      await renderDeltasView(secondary, appState.activeSlug, {
-        onOpenReplay: (snapshotProj) => {
-          appState.currentSkeleton = snapshotProj;
-          appState.view = "graph";
-          document.querySelectorAll(".nav-btn").forEach((b) => {
-            b.classList.toggle("active", b.dataset.view === "graph");
-          });
-          canvasStage.classList.remove("hidden");
-          secondary.classList.add("hidden");
-          syncSelectionAffordance();
-          syncHash();
-          updateGraphKpis(snapshotProj);
-          renderSubgraph(snapshotProj);
-        },
-      });
     } else if (viewName === "audit") {
       await renderAuditView(secondary, {
         onFocusFinding: (finding) =>
@@ -565,7 +519,7 @@ async function switchView(viewName) {
     } else if (viewName === "archive") {
       await renderArchiveView(secondary);
     } else if (viewName === "delta-studio") {
-      renderDeltaStudioView(secondary, {
+      await renderDeltaStudioView(secondary, {
         onPreviewOnCanvas: (preview) => {
           if (preview && preview.slug) {
             appState.activeSlug = preview.slug;
@@ -574,6 +528,39 @@ async function switchView(viewName) {
           }
           switchView("graph");
         },
+        onOpenReplay: (snapshotProj) => {
+          appState.currentSkeleton = snapshotProj;
+          appState.view = "graph";
+          document.querySelectorAll(".nav-btn").forEach((b) => {
+            const active = b.dataset.view === "graph";
+            b.classList.toggle("active", active);
+            b.setAttribute("aria-selected", active ? "true" : "false");
+          });
+          canvasStage.classList.remove("hidden");
+          secondary.classList.add("hidden");
+          const canvasTabInfo = document.getElementById("canvas-tab-info");
+          if (canvasTabInfo) {
+            replaceChildrenSafe(canvasTabInfo, createTabInfoBlock("graph", { compact: true }));
+          }
+          syncSelectionAffordance();
+          syncHash();
+          updateGraphKpis(snapshotProj);
+          renderSubgraph(snapshotProj);
+        },
+        onReload: triggerReload,
+        onOpenAudit: () => switchView("audit"),
+        onModeChange: (mode) => {
+          appState.mode = mode;
+          syncHash();
+          if (appState.view === "graph" || appState.view === "table" || appState.view === "audit") {
+            switchView(appState.view);
+          }
+        },
+        onHighlightDeltaChange: (checked) => {
+          appState.highlightDelta = Boolean(checked);
+          applyCanvasFilters();
+        },
+        reloadRequiresToken: _reloadRequiresToken,
       });
     }
   } catch (err) {
@@ -651,7 +638,6 @@ async function runGlobalSearch() {
             // FTS5 indexes folded state; ensure folded mode so delta-added hits hydrate cleanly
             if (appState.mode !== "folded") {
               appState.mode = "folded";
-              syncModeToggleUI();
             }
             openGraph(hitEl.dataset.graph, { focusId: hitEl.dataset.id, recordType: hitEl.dataset.rtype || "node" });
           });
@@ -680,7 +666,6 @@ function bindEvents() {
   const sidebarToggleBtn = document.getElementById("btn-toggle-sidebar");
   const inspectorToggleBtn = document.getElementById("btn-toggle-inspector");
   const selectionChipBtn = document.getElementById("canvas-selection-chip");
-  const driftBannerToggleBtn = document.getElementById("drift-banner-toggle");
 
   const syncPanelToggleAria = () => {
     if (drawerMq?.matches) {
@@ -768,10 +753,6 @@ function bindEvents() {
         _userOpenedInspectorInCompactTablet = false;
       }
     }
-    if (!shortLandscapeMq?.matches) {
-      _userExpandedDriftBanner = false;
-    }
-    syncDriftBannerCompact();
     syncPanelToggleAria();
     syncSelectionAffordance();
     scheduleCanvasResize();
@@ -800,15 +781,6 @@ function bindEvents() {
     }
   });
   selectionChipBtn?.addEventListener("click", openInspectorPanel);
-  driftBannerToggleBtn?.addEventListener("click", () => {
-    const banner = document.getElementById("drift-banner");
-    if (!banner) return;
-    const isNowCompact = banner.classList.toggle("is-compact");
-    _userExpandedDriftBanner = !isNowCompact;
-    driftBannerToggleBtn.textContent = isNowCompact ? "Details" : "Compact";
-    driftBannerToggleBtn.setAttribute("aria-expanded", String(!isNowCompact));
-    scheduleCanvasResize();
-  });
 
   document.getElementById("sidebar-close")?.addEventListener("click", closeMobileDrawers);
   document.getElementById("inspector-drawer-close")?.addEventListener("click", closeMobileDrawers);
@@ -830,10 +802,6 @@ function bindEvents() {
     setMobileDrawer(null);
     switchView("meta");
   });
-  document.getElementById("drift-banner-audit")?.addEventListener("click", () => {
-    setMobileDrawer(null);
-    switchView("audit");
-  });
   document.getElementById("inspector-close")?.addEventListener("click", () => {
     appState.selectedRecordId = null;
     clearInspector();
@@ -853,16 +821,6 @@ function bindEvents() {
   document.getElementById("graph-selector")?.addEventListener("change", (e) => {
     setMobileDrawer(null);
     openGraph(e.target.value);
-  });
-
-  document.querySelectorAll("#mode-toggle .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      appState.mode = btn.dataset.mode;
-      syncModeToggleUI();
-      if (appState.view === "graph" || appState.view === "table" || appState.view === "audit") {
-        switchView(appState.view);
-      }
-    });
   });
 
   document.querySelectorAll("#layout-toggle .seg-btn").forEach((btn) => {
@@ -898,10 +856,6 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("toggle-delta-diff")?.addEventListener("change", (e) => {
-    appState.highlightDelta = e.target.checked;
-    applyCanvasFilters();
-  });
   document.getElementById("flt-only-conflicts")?.addEventListener("change", (e) => {
     appState.onlyConflicts = e.target.checked;
     applyCanvasFilters();
@@ -988,7 +942,6 @@ function bindEvents() {
       updateVersionBadge(health);
       updateBuildErrorBanner(health);
       updateReloadButton(health);
-      updateDriftBanner(appState.meta);
       if (pill) {
         pill.style.background = "";
         pill.style.color = "";
@@ -1015,7 +968,6 @@ function bindEvents() {
   });
 
   const reloadBtn = document.getElementById("reload-btn");
-  const driftRefreshBtn = document.getElementById("drift-banner-refresh");
   if (reloadBtn) reloadBtn.title = "Check for changes & incrementally recompile (Shift+Click to force full rebuild)";
 
   let _refreshInFlight = false;
@@ -1054,7 +1006,6 @@ function bindEvents() {
       updateCacheTelemetry(health);
       updateBuildErrorBanner(health);
       updateReloadButton(health);
-      updateDriftBanner(meta);
       populateGraphSelector(meta);
       await switchView(appState.view);
     } catch (err) {
@@ -1068,12 +1019,10 @@ function bindEvents() {
       }
     }
   };
+  _runGraphRefresh = runGraphRefresh;
 
   reloadBtn?.addEventListener("click", (e) => {
     runGraphRefresh({ force: Boolean(e.shiftKey), triggerBtn: reloadBtn, idleLabel: "Refresh" });
-  });
-  driftRefreshBtn?.addEventListener("click", (e) => {
-    runGraphRefresh({ force: Boolean(e.shiftKey), triggerBtn: driftRefreshBtn, idleLabel: "Refresh Deltas" });
   });
 
   const openModal = () => {
@@ -1147,7 +1096,6 @@ function bindEvents() {
 
   window.addEventListener("hashchange", async () => {
     parseInitialHash();
-    syncModeToggleUI();
     await switchView(appState.view);
     if (appState.view === "graph" && appState.selectedRecordId && appState.activeSlug) {
       focusElement(appState.selectedRecordId, appState.activeSlug);
@@ -1192,7 +1140,6 @@ async function loadWorkspaceData() {
   const [schema, meta] = await Promise.all([api.schema(), api.meta()]);
   appState.schema = schema;
   appState.meta = meta;
-  updateDriftBanner(meta);
   populateGraphSelector(meta);
   renderNodeTypeChips();
   await switchView("meta");
@@ -1207,7 +1154,6 @@ async function bootstrap() {
   }
 
   parseInitialHash();
-  syncModeToggleUI();
   initCanvas({
     onOpenGraph: (slug) => openGraph(slug),
     onInspectRecord: handleInspectRecord,
@@ -1241,7 +1187,6 @@ async function bootstrap() {
     const [schema, meta] = await Promise.all([api.schema(), api.meta()]);
     appState.schema = schema;
     appState.meta = meta;
-    updateDriftBanner(meta);
     populateGraphSelector(meta);
     renderNodeTypeChips();
 

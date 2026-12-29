@@ -1431,6 +1431,156 @@ dialog.gdrive-dialog::backdrop {
   }
 }
 
+/* Collapsible Per-Tab Info Guide (<details>) */
+.tab-info-details {
+  background: rgba(17, 24, 39, 0.92);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-bottom: 12px;
+  width: fit-content;
+  max-width: 100%;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  backdrop-filter: blur(6px);
+}
+
+.tab-info-details[open] {
+  width: 100%;
+}
+
+.tab-info-summary {
+  cursor: pointer;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  user-select: none;
+}
+
+.tab-info-summary::-webkit-details-marker {
+  display: none;
+}
+
+.tab-info-summary:hover {
+  color: var(--text);
+}
+
+.tab-info-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 7px;
+}
+
+.tab-info-icon {
+  font-size: 13px;
+  line-height: 1;
+}
+
+.tab-info-body {
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.tab-info-title {
+  font-weight: 700;
+  font-size: 13px;
+  margin-bottom: 4px;
+  color: var(--text);
+}
+
+.tab-info-lead {
+  margin: 0 0 8px;
+  color: var(--muted);
+}
+
+.tab-info-section {
+  margin-top: 8px;
+}
+
+.tab-info-heading {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+  margin-bottom: 4px;
+}
+
+.tab-info-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.tab-info-list li {
+  margin-bottom: 3px;
+}
+
+.tab-info-body code,
+.tab-info-body kbd {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.canvas-tab-info {
+  position: absolute;
+  top: max(10px, env(safe-area-inset-top, 0px));
+  right: max(10px, env(safe-area-inset-right, 0px));
+  z-index: 12;
+  max-width: min(400px, calc(100% - 20px));
+  display: flex;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+
+.canvas-tab-info .tab-info-details {
+  pointer-events: auto;
+  margin-bottom: 0;
+}
+
+.canvas-tab-info .tab-info-details[open] {
+  width: min(400px, calc(100vw - 24px));
+  max-width: 100%;
+}
+
+.canvas-tab-info .tab-info-details[open] .tab-info-body {
+  max-height: min(56dvh, 360px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.ds-live-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ds-live-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ds-mode-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
 /* Touch Target Sizing (WCAG 2.5.5 for coarse pointers) */
 @media (pointer: coarse) {
   :root {
@@ -1449,6 +1599,11 @@ dialog.gdrive-dialog::backdrop {
   .crumb-btn,
   .search-hit {
     min-height: var(--target-size);
+  }
+
+  .tab-info-summary {
+    min-height: 40px;
+    padding: 6px 12px;
   }
 
   .crumb-btn {
@@ -1470,7 +1625,8 @@ dialog.gdrive-dialog::backdrop {
   .topbar .btn,
   .topbar .search-trigger,
   .drift-banner .btn,
-  .drift-banner .btn-link {
+  .drift-banner .btn-link,
+  .tab-info-summary {
     min-height: 34px;
   }
 }

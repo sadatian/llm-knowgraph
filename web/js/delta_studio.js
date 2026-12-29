@@ -4,6 +4,7 @@ import { api } from "./api.js";
 import { applyDeltaPreviewDiff, clearDeltaPreviewDiff } from "./canvas.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { appState } from "./state.js";
+import { createTabInfoBlock } from "./tab_info.js";
 
 const OP_TEMPLATES = {
   add_node: {
@@ -103,12 +104,280 @@ function syncTextareasIntoStudioOps() {
   });
 }
 
-export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
+function buildLiveDeltasAndModeCard({
+  onReload,
+  onOpenAudit,
+  onModeChange,
+  onHighlightDeltaChange,
+  reloadRequiresToken,
+}) {
+  const drift = appState.meta?.index_drift;
+  const hasDrift = Boolean(drift?.has_drift);
+  const driftSummary =
+    drift?.summary ||
+    (hasDrift
+      ? "Uncompacted deltas or index drift detected."
+      : "All graphs in sync with index.json");
+
+  const driftStatusNode = hasDrift
+    ? el(
+        "div",
+        { class: "ds-live-status" },
+        el("span", { class: "drift-pill" }, "Live Deltas"),
+        el("span", { class: "muted-note" }, driftSummary),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn btn-xs",
+            id: "ds-refresh-deltas-btn",
+            title: reloadRequiresToken
+              ? "Refresh deltas (requires reload token)"
+              : "Check for updated graphs and deltas",
+            onClick: () => {
+              if (typeof onReload === "function") onReload();
+            },
+          },
+          "Refresh Deltas"
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn-link",
+            id: "ds-view-audit-btn",
+            onClick: () => {
+              if (typeof onOpenAudit === "function") onOpenAudit();
+            },
+          },
+          "View Audit"
+        )
+      )
+    : el(
+        "div",
+        { class: "ds-live-status" },
+        el("span", { class: "pill pill-ok" }, "All graphs in sync with index.json")
+      );
+
+  const currentMode = appState.mode === "canonical" ? "canonical" : "folded";
+  const foldedBtn = el(
+    "button",
+    {
+      type: "button",
+      class: currentMode === "folded" ? "seg-btn active" : "seg-btn",
+      dataset: { mode: "folded" },
+    },
+    "Folded Live"
+  );
+  const canonicalBtn = el(
+    "button",
+    {
+      type: "button",
+      class: currentMode === "canonical" ? "seg-btn active" : "seg-btn",
+      dataset: { mode: "canonical" },
+    },
+    "Canonical Base"
+  );
+
+  const setActiveModeBtn = (mode) => {
+    foldedBtn.classList.toggle("active", mode === "folded");
+    canonicalBtn.classList.toggle("active", mode === "canonical");
+  };
+
+  foldedBtn.addEventListener("click", () => {
+    setActiveModeBtn("folded");
+    if (typeof onModeChange === "function") onModeChange("folded");
+  });
+  canonicalBtn.addEventListener("click", () => {
+    setActiveModeBtn("canonical");
+    if (typeof onModeChange === "function") onModeChange("canonical");
+  });
+
+  const highlightCheckbox = el("input", {
+    type: "checkbox",
+    id: "ds-toggle-delta-diff",
+    checked: Boolean(appState.highlightDelta),
+  });
+  highlightCheckbox.addEventListener("change", () => {
+    if (typeof onHighlightDeltaChange === "function") {
+      onHighlightDeltaChange(highlightCheckbox.checked);
+    }
+  });
+
+  return el(
+    "div",
+    { class: "meta-card", style: "margin-bottom:12px;" },
+    el("div", { class: "section-title" }, "Live Deltas & Materialization Controls"),
+    el(
+      "div",
+      { class: "ds-live-bar" },
+      driftStatusNode,
+      el(
+        "div",
+        { class: "ds-mode-controls" },
+        el("div", { class: "segmented", id: "ds-mode-toggle" }, foldedBtn, canonicalBtn),
+        el(
+          "label",
+          { class: "check-row" },
+          highlightCheckbox,
+          el("span", null, "Highlight delta additions/edits")
+        )
+      )
+    )
+  );
+}
+
+export async function renderDeltaStudioView(
+  container,
+  {
+    onPreviewOnCanvas,
+    onOpenReplay,
+    onReload,
+    onOpenAudit,
+    onModeChange,
+    onHighlightDeltaChange,
+    reloadRequiresToken = false,
+  } = {}
+) {
   const hubs = appState.meta?.hubs || [];
   const defaultSlug = appState.activeSlug || hubs[0]?.id || "";
+  const activeSlug = appState.activeSlug || "";
+
+  let deltas = [];
+  let deltasError = null;
+  if (activeSlug) {
+    try {
+      const data = await api.deltas(activeSlug);
+      deltas = data.deltas || [];
+    } catch (err) {
+      deltasError = err.message || String(err);
+    }
+  }
+
+  const timelineSection = activeSlug
+    ? (() => {
+        const deltaCards = deltasError
+          ? [el("div", { class: "pill pill-fail ds-status-pill" }, `Failed to load deltas: ${deltasError}`)]
+          : deltas.length
+            ? deltas.map((d) =>
+                el(
+                  "div",
+                  { class: "meta-card" },
+                  el(
+                    "div",
+                    { class: "btn-row", style: "justify-content:space-between;" },
+                    el("span", { class: "pill pill-info" }, `#${d.delta_seq}`),
+                    el(
+                      "span",
+                      { class: "muted-note" },
+                      `${d.meta?.created_at || ""} · actor:${d.meta?.actor || ""}`
+                    )
+                  ),
+                  el("div", { class: "record-id" }, d.filename ?? ""),
+                  el("div", null, d.meta?.summary || ""),
+                  el("div", { class: "muted-note" }, `${(d.ops || []).length} ops`),
+                  el(
+                    "div",
+                    { style: "max-height: min(220px, 38dvh); overflow-y: auto;" },
+                    (d.ops || []).map((o) =>
+                      el(
+                        "div",
+                        { style: "border-top: 1px solid var(--border); padding: 4px 0; font-size: 11px;" },
+                        el("span", { class: "pill" }, o.op ?? ""),
+                        " ",
+                        el(
+                          "span",
+                          {
+                            class: `pill pill-${
+                              o.outcome === "applied"
+                                ? "ok"
+                                : o.outcome === "collision"
+                                  ? "fail"
+                                  : "warn"
+                            }`,
+                          },
+                          o.outcome ?? ""
+                        ),
+                        " ",
+                        el("span", { class: "record-id" }, o.target_id ?? ""),
+                        el("div", { class: "muted-note" }, o.reason ?? "")
+                      )
+                    )
+                  )
+                )
+              )
+            : [el("div", { class: "empty-state" }, `No uncompacted deltas for ${activeSlug}.`)];
+
+        return el(
+          "div",
+          { style: "margin-bottom:16px;" },
+          el(
+            "div",
+            { class: "view-toolbar" },
+            el("strong", null, `Delta Timeline & Time-Travel Scrubber: ${activeSlug}`),
+            el("span", { class: "pill pill-info" }, `${deltas.length} uncompacted delta(s)`)
+          ),
+          el(
+            "div",
+            { class: "meta-card", style: "margin-bottom:12px;" },
+            el(
+              "div",
+              { class: "section-title" },
+              `Time-Travel Scrubber (0 = Canonical Base .. ${deltas.length} = Live Folded)`
+            ),
+            el(
+              "div",
+              { class: "btn-row", style: "align-items:center;" },
+              el("input", {
+                type: "range",
+                id: "delta-scrubber",
+                min: "0",
+                max: String(deltas.length),
+                value: String(deltas.length),
+                style: "min-width: 140px; flex: 1 1 180px;",
+              }),
+              el(
+                "span",
+                { id: "scrubber-val", class: "pill pill-info" },
+                `Step ${deltas.length} / ${deltas.length}`
+              ),
+              el(
+                "button",
+                { type: "button", class: "btn btn-primary btn-xs", id: "btn-apply-replay" },
+                "Render Snapshot on Canvas"
+              )
+            ),
+            el(
+              "div",
+              { id: "scrubber-preview", class: "muted-note" },
+              "Move slider to preview historical counts from the in-memory compiled store (zero storage reads)."
+            )
+          ),
+          el("div", { class: "card-grid" }, deltaCards)
+        );
+      })()
+    : el(
+        "div",
+        { class: "meta-card", style: "margin-bottom:16px;" },
+        el("div", { class: "section-title" }, "Delta Timeline & Time-Travel Scrubber"),
+        el(
+          "div",
+          { class: "empty-state" },
+          "Select an active graph first to inspect its uncompacted deltas and time-travel replay timeline."
+        )
+      );
 
   replaceChildrenSafe(
     container,
+    createTabInfoBlock("delta-studio"),
+    buildLiveDeltasAndModeCard({
+      onReload,
+      onOpenAudit,
+      onModeChange,
+      onHighlightDeltaChange,
+      reloadRequiresToken,
+    }),
+    timelineSection,
     el(
       "div",
       { class: "view-toolbar" },
@@ -248,6 +517,43 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
   };
 
   renderOpsList();
+
+  if (activeSlug) {
+    const slider = document.getElementById("delta-scrubber");
+    const valEl = document.getElementById("scrubber-val");
+    const prevEl = document.getElementById("scrubber-preview");
+    let lastSnapshot = null;
+    let debounceTimer = null;
+
+    const fetchPreview = async (k) => {
+      try {
+        const snap = await api.replay(activeSlug, k);
+        lastSnapshot = snap;
+        if (prevEl) {
+          prevEl.textContent = `Snapshot @ delta ${k}/${deltas.length}: ${snap.meta.node_count} nodes · ${snap.meta.edge_count} edges · ${snap.meta.conflict_count} conflicts`;
+        }
+        return snap;
+      } catch (err) {
+        if (prevEl) prevEl.textContent = `Replay error: ${err.message}`;
+        return null;
+      }
+    };
+
+    slider?.addEventListener("input", () => {
+      const k = Number(slider.value);
+      if (valEl) valEl.textContent = `Step ${k} / ${deltas.length}`;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => fetchPreview(k), 120);
+    });
+
+    document.getElementById("btn-apply-replay")?.addEventListener("click", async () => {
+      const k = Number(slider?.value ?? deltas.length);
+      const snap = lastSnapshot && lastSnapshot.delta_k === k ? lastSnapshot : await fetchPreview(k);
+      if (snap && typeof onOpenReplay === "function") {
+        onOpenReplay(snap);
+      }
+    });
+  }
 
   document.getElementById("ds-add-op-btn")?.addEventListener("click", () => {
     syncTextareasIntoStudioOps();

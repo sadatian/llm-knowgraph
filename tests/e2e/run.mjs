@@ -1046,7 +1046,7 @@ async function runSuite() {
           );
 
           // Audit every secondary view for zero horizontal page overflow
-          for (const view of ["overview", "table", "deltas", "audit", "schema", "archive", "delta-studio"]) {
+          for (const view of ["overview", "table", "audit", "schema", "archive", "delta-studio"]) {
             await cdp.evalJs(
               `document.querySelector('.nav-btn[data-view="${view}"]')?.click()`,
             );
@@ -1088,6 +1088,31 @@ async function runSuite() {
         }
       } finally {
         await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+      }
+
+      // Verify delta clutter removal and collapsible tab-info-details on every tab
+      const clutter = await cdp.evalJs(`({
+        deltasTab: document.querySelector('.nav-btn[data-view="deltas"]') !== null,
+        driftBanner: document.getElementById("drift-banner") !== null,
+      })`);
+      assert.equal(clutter.deltasTab, false, "Legacy deltas nav button should be removed");
+      assert.equal(clutter.driftBanner, false, "Global #drift-banner should be removed");
+
+      for (const tab of ["meta", "overview", "table", "audit", "schema", "archive", "delta-studio"]) {
+        await cdp.evalJs(`document.querySelector('.nav-btn[data-view="${tab}"]')?.click()`);
+        await cdp.waitFor(
+          `Boolean(document.querySelector('.tab-info-details[data-tab-info="${tab}"]'))`,
+          { timeoutMs: 5000, label: `tab-info-details rendered for ${tab}` },
+        );
+        const infoState = await cdp.evalJs(`(() => {
+          const d = document.querySelector('.tab-info-details[data-tab-info="${tab}"]');
+          const wasOpen = Boolean(d?.open);
+          d?.querySelector("summary")?.click();
+          const nowOpen = Boolean(d?.open);
+          return { wasOpen, nowOpen };
+        })()`);
+        assert.equal(infoState.wasOpen, false, `${tab}: tab-info-details should be collapsed by default`);
+        assert.equal(infoState.nowOpen, true, `${tab}: tab-info-details should open when summary is clicked`);
       }
     });
 

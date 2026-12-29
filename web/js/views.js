@@ -3,6 +3,7 @@
 import { api } from "./api.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { appState } from "./state.js";
+import { createTabInfoBlock } from "./tab_info.js";
 
 const VIRTUAL_TABLE_MAX_ALL_ROWS = 5000;
 const VIRTUAL_TABLE_CHUNK_SIZE = 500;
@@ -14,7 +15,7 @@ function defaultRecordColumns(rtype) {
       key: "record_id",
       label: "ID",
       sortKey: "record_id",
-      width: "22%",
+      width: "24%",
       className: "record-id",
       render: (it) => it.record_id ?? "",
     },
@@ -22,42 +23,35 @@ function defaultRecordColumns(rtype) {
       key: "type",
       label: "Type / Rel",
       sortKey: typeCol,
-      width: "12%",
+      width: "13%",
       render: (it) => it.node_type || it.edge_rel || it.record_type || "",
     },
     {
       key: "label",
       label: "Label",
       sortKey: "label",
-      width: "23%",
+      width: "25%",
       render: (it) => it.label || "",
     },
     {
       key: "status",
       label: "Status",
       sortKey: "status",
-      width: "10%",
+      width: "11%",
       render: (it) => el("span", { class: "pill" }, it.status || ""),
     },
     {
       key: "confidence",
       label: "Conf",
       sortKey: "confidence",
-      width: "7%",
+      width: "8%",
       render: (it) => it.confidence ?? "—",
-    },
-    {
-      key: "delta_state",
-      label: "Delta",
-      sortKey: "delta_state",
-      width: "10%",
-      render: (it) => el("span", { class: "pill" }, it.delta_state || "base"),
     },
     {
       key: "origin",
       label: "Origin",
       sortKey: "origin_line",
-      width: "16%",
+      width: "19%",
       className: "muted-note",
       render: (it) => `${it.origin_file ?? ""}:${it.origin_line ?? ""}`,
     },
@@ -376,6 +370,7 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
   if (!slug) {
     replaceChildrenSafe(
       container,
+      createTabInfoBlock("table"),
       el("div", { class: "empty-state" }, "Select a graph first to explore its records table."),
     );
     return;
@@ -391,6 +386,7 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
 
   replaceChildrenSafe(
     container,
+    createTabInfoBlock("table"),
     el(
       "div",
       { class: "view-toolbar" },
@@ -412,15 +408,6 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
         el("option", { value: "retracted" }, "retracted"),
         el("option", { value: "open" }, "open"),
         el("option", { value: "resolved" }, "resolved"),
-      ),
-      el(
-        "select",
-        { id: "tbl-delta", class: "select-input-sm" },
-        el("option", { value: "" }, "All Δ states"),
-        el("option", { value: "base" }, "base"),
-        el("option", { value: "added" }, "added"),
-        el("option", { value: "updated" }, "updated"),
-        el("option", { value: "status_changed" }, "status_changed"),
       ),
       el("input", {
         id: "tbl-q",
@@ -458,7 +445,6 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
     const seq = ++tblState.reqSeq;
     const rtype = document.getElementById("tbl-rtype").value;
     const status = document.getElementById("tbl-status").value;
-    const delta_state = document.getElementById("tbl-delta").value;
     const q = document.getElementById("tbl-q").value;
     const host = document.getElementById("tbl-host");
     const countEl = document.getElementById("tbl-count");
@@ -477,7 +463,6 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
           mode: appState.mode,
           record_type: rtype,
           status: status || undefined,
-          delta_state: delta_state || undefined,
           q,
           sort_by: tblState.sortBy,
           sort_dir: tblState.sortDir,
@@ -502,7 +487,6 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
         mode: appState.mode,
         record_type: rtype,
         status: status || undefined,
-        delta_state: delta_state || undefined,
         q,
         sort_by: tblState.sortBy,
         sort_dir: tblState.sortDir,
@@ -556,10 +540,6 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
     tblState.offset = 0;
     loadRows();
   });
-  document.getElementById("tbl-delta").addEventListener("change", () => {
-    tblState.offset = 0;
-    loadRows();
-  });
   document.getElementById("tbl-q").addEventListener("input", () => {
     tblState.offset = 0;
     clearTimeout(tblFilterTimer);
@@ -584,151 +564,6 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
   });
 
   await loadRows();
-}
-
-export async function renderDeltasView(container, slug, { onOpenReplay }) {
-  if (!slug) {
-    replaceChildrenSafe(
-      container,
-      el(
-        "div",
-        { class: "empty-state" },
-        "Select a graph first to inspect its deltas & replay timeline.",
-      ),
-    );
-    return;
-  }
-  const data = await api.deltas(slug);
-  const deltas = data.deltas || [];
-
-  const deltaCards = deltas.length
-    ? deltas.map((d) =>
-        el(
-          "div",
-          { class: "meta-card" },
-          el(
-            "div",
-            { class: "btn-row", style: "justify-content:space-between;" },
-            el("span", { class: "pill pill-info" }, `#${d.delta_seq}`),
-            el(
-              "span",
-              { class: "muted-note" },
-              `${d.meta?.created_at || ""} · actor:${d.meta?.actor || ""}`,
-            ),
-          ),
-          el("div", { class: "record-id" }, d.filename ?? ""),
-          el("div", null, d.meta?.summary || ""),
-          el("div", { class: "muted-note" }, `${(d.ops || []).length} ops`),
-          el(
-            "div",
-            { style: "max-height: min(220px, 38dvh); overflow-y: auto;" },
-            (d.ops || []).map((o) =>
-              el(
-                "div",
-                { style: "border-top: 1px solid var(--border); padding: 4px 0; font-size: 11px;" },
-                el("span", { class: "pill" }, o.op ?? ""),
-                " ",
-                el(
-                  "span",
-                  {
-                    class: `pill pill-${
-                      o.outcome === "applied"
-                        ? "ok"
-                        : o.outcome === "collision"
-                          ? "fail"
-                          : "warn"
-                    }`,
-                  },
-                  o.outcome ?? "",
-                ),
-                " ",
-                el("span", { class: "record-id" }, o.target_id ?? ""),
-                el("div", { class: "muted-note" }, o.reason ?? ""),
-              ),
-            ),
-          ),
-        ),
-      )
-    : [el("div", { class: "empty-state" }, `No uncompacted deltas for ${slug}.`)];
-
-  replaceChildrenSafe(
-    container,
-    el(
-      "div",
-      { class: "view-toolbar" },
-      el("strong", null, `Delta Timeline & Scrubber: ${slug}`),
-      el("span", { class: "pill pill-info" }, `${deltas.length} uncompacted delta(s)`),
-    ),
-    el(
-      "div",
-      { class: "meta-card", style: "margin-bottom:12px;" },
-      el(
-        "div",
-        { class: "section-title" },
-        `Time-Travel Scrubber (0 = Canonical Base .. ${deltas.length} = Live Folded)`,
-      ),
-      el(
-        "div",
-        { class: "btn-row", style: "align-items:center;" },
-        el("input", {
-          type: "range",
-          id: "delta-scrubber",
-          min: "0",
-          max: String(deltas.length),
-          value: String(deltas.length),
-          style: "min-width: 140px; flex: 1 1 180px;",
-        }),
-        el(
-          "span",
-          { id: "scrubber-val", class: "pill pill-info" },
-          `Step ${deltas.length} / ${deltas.length}`,
-        ),
-        el(
-          "button",
-          { class: "btn btn-primary btn-xs", id: "btn-apply-replay" },
-          "Render Snapshot on Canvas",
-        ),
-      ),
-      el(
-        "div",
-        { id: "scrubber-preview", class: "muted-note" },
-        "Move slider to preview historical counts from the in-memory compiled store (zero storage reads).",
-      ),
-    ),
-    el("div", { class: "card-grid" }, deltaCards),
-  );
-
-  const slider = document.getElementById("delta-scrubber");
-  const valEl = document.getElementById("scrubber-val");
-  const prevEl = document.getElementById("scrubber-preview");
-  let lastSnapshot = null;
-  let debounceTimer = null;
-
-  const fetchPreview = async (k) => {
-    try {
-      const snap = await api.replay(slug, k);
-      lastSnapshot = snap;
-      prevEl.textContent = `Snapshot @ delta ${k}/${deltas.length}: ${snap.meta.node_count} nodes · ${snap.meta.edge_count} edges · ${snap.meta.conflict_count} conflicts`;
-      return snap;
-    } catch (err) {
-      prevEl.textContent = `Replay error: ${err.message}`;
-      return null;
-    }
-  };
-
-  slider?.addEventListener("input", () => {
-    const k = Number(slider.value);
-    valEl.textContent = `Step ${k} / ${deltas.length}`;
-    if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => fetchPreview(k), 120);
-  });
-
-  document.getElementById("btn-apply-replay")?.addEventListener("click", async () => {
-    const k = Number(slider.value);
-    const snap =
-      lastSnapshot && lastSnapshot.up_to_delta === k ? lastSnapshot : await fetchPreview(k);
-    if (snap && onOpenReplay) onOpenReplay(snap);
-  });
 }
 
 export async function renderAuditView(container, { onFocusFinding }) {
@@ -785,6 +620,7 @@ export async function renderAuditView(container, { onFocusFinding }) {
 
   replaceChildrenSafe(
     container,
+    createTabInfoBlock("audit"),
     el(
       "div",
       { class: "view-toolbar" },
@@ -844,6 +680,7 @@ export function renderSchemaView(container, schemaCompiled) {
 
   replaceChildrenSafe(
     container,
+    createTabInfoBlock("schema"),
     el(
       "div",
       { class: "view-toolbar" },
@@ -1022,6 +859,7 @@ export async function renderArchiveView(container) {
 
   replaceChildrenSafe(
     container,
+    createTabInfoBlock("archive"),
     el(
       "div",
       { class: "view-toolbar" },
