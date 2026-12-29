@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Release notes are managed by [release-please](https://github.com/googleapis/release-please).
 
+## [4.1.0](https://github.com/sadatian/llm-knowgraph/compare/v4.0.0...v4.1.0) (2026-12-29)
+
+
+### Features
+
+* **dx:** add RecordExt, CompiledStore facades, and CI supply-chain checks ([b7e382c](https://github.com/sadatian/llm-knowgraph/commit/b7e382c1840bd30555f514c74c56eb229e5ea7f6))
+* **wasm:** compile knowgraph-core to wasm32 and wire Browser Local Mode (WS-4.4) ([33c0aff](https://github.com/sadatian/llm-knowgraph/commit/33c0aff6c905bdf76c645c124a849d341e2f2cc2))
+* **web:** add WebGL parity, virtualized table explorer, and Chromium E2E suite (WS-4.5) ([7a0753c](https://github.com/sadatian/llm-knowgraph/commit/7a0753ca3f3f30a46c8fe0054dedd455dd416b93))
+
+
+### Bug Fixes
+
+* **ci:** allow BSL-1.0 and ignore private crates in deny.toml ([b0db8e3](https://github.com/sadatian/llm-knowgraph/commit/b0db8e36b716c18794828961d3e747378418cb39))
+* **security:** upgrade rusqlite to 0.44 (CVE-2026-119375) and grant audit-check permissions ([d1f1aba](https://github.com/sadatian/llm-knowgraph/commit/d1f1aba1d07d1e89241ddc5c814d0fb7bf0accab))
+* **ws4:** eliminate perf test race, set release-please bootstrap-sha, and align v4.0.0 docs ([79314ae](https://github.com/sadatian/llm-knowgraph/commit/79314ae69a92b9124bd50f0b36b837f5fee0ee10))
+
+
+### Performance Improvements
+
+* **bench:** default RSS comparison bench to 10k nodes via KNOWGRAPH_BENCH_NODES ([3693e23](https://github.com/sadatian/llm-knowgraph/commit/3693e2377670837db3ff55ea74f70f4c18f97474))
+* **store:** partition SearchIndex, offload canonical_state, and wire CSR analytics (WS-4.3) ([6cba24f](https://github.com/sadatian/llm-knowgraph/commit/6cba24f8343c413c2e220494d4ee5d4d1062b29d))
+
 ## [4.0.0] - 2026-12-28
 
 ### ⚠ BREAKING CHANGES
