@@ -244,6 +244,14 @@ flowchart LR
   2. Run `cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings`, `node --check web/js/*.js`, `node scripts/frontend-smoke.mjs`, and automated headless browser viewport/orientation matrix verification across phone, tablet, and desktop sizes (including live orientation flip without reload).
 - **DoD:** All static, Rust, smoke, and multi-viewport browser checks pass cleanly; Render dev service (`knowgraph-app-dev`) remains suspended during local iteration unless explicitly asked to deploy.
 
+### Task `4.6.5` — Delta UI Consolidation into Delta Studio & Collapsed `ⓘ` Tab Info Guides
+- **Targets:** `web/js/tab_info.js` `[NEW]`, `web/index.html`, `web/css/styles.css`, `web/js/delta_studio.js`, `web/js/main.js`, `web/js/views.js`, `tests/e2e/run.mjs`
+- **Action:**
+  1. Consolidate all low-priority delta UI into the unified **Delta Studio** tab (`data-view="delta-studio"`): remove the standalone `Deltas` topbar tab (redirecting legacy `#deltas` deep-links to `delta-studio`), remove the global `#drift-banner` and sidebar `#mode-controls`, remove the `Delta` column / `#tbl-delta` filter from Table Explorer, and replace the sidebar `Deltas` KPI with distinct node `Types`.
+  2. Fold **Live Deltas & Index Drift** (with **Refresh Deltas** + **View Audit**), **Materialization Mode & Delta Highlight** toggles, and the **Delta Timeline & Time-Travel Scrubber** directly into **Delta Studio** above the Schema v1.2.0 Draft Composer.
+  3. Add a by-default collapsed native `<details class="tab-info-details">` `ⓘ` guide block (`createTabInfoBlock` in `web/js/tab_info.js`) to all 8 tabs (`meta`, `overview`, `graph`, `table`, `audit`, `schema`, `archive`, `delta-studio`) with comprehensive explanations, instructions, keyboard shortcuts, and touch tips.
+- **DoD:** Zero delta clutter in topbar/sidebar/Table Explorer; all delta workflows unified in Delta Studio; every tab renders a collapsed-by-default `ⓘ` guide verified in headless Chrome E2E (`tests/e2e/run.mjs`).
+
 ---
 
 ## v4.0.0 Verification Gate
