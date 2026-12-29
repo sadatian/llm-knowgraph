@@ -1,8 +1,8 @@
 # `llm-knowgraph` — Implementation Plan `v4.0.0` (Post-v3 Hardening, Single-Runtime Consolidation, WASM & Scale)
 
 - **Document Version:** `4.0.0` (Post-`v3.0.0` GA Roadmap — Executed)
-- **Date:** 2026-12-28
-- **Status:** `[COMPLETED — WS-4.1 THROUGH WS-4.5 SHIPPED]`
+- **Date:** 2026-12-29
+- **Status:** `[COMPLETED — WS-4.1 THROUGH WS-4.6 SHIPPED]`
 - **Versioning Governance:** Follows **Semantic Versioning 2.0.0 + Conventional Commits 1.0.0** established at `v3.0.0` GA (non-breaking workstreams may ship early as `3.1.0` / `3.2.0`; breaking removals such as retiring the Python HTTP server and relocating static assets trigger `4.0.0`).
 - **Inputs:**
   - Master Combined Ledger: [`docs/red-team-remediations-combined.md`](./red-team-remediations-combined.md)
@@ -13,10 +13,10 @@
 
 ## 0. Scope & Strategic Theme
 
-`v4.0.0` prioritizes the **complete removal of the legacy Python stack** as **P0 (`WS-4.1`, expedited immediately after `v3.0.0` GA)** to eliminate dual-runtime maintenance drag and Python supply-chain overhead (including the temporary `orjson` `PYSEC-2026-4403..4406` `pip-audit` waiver in `.github/workflows/ci.yml`), followed by every **Low-priority** hardening item (`REM-030` – `REM-037`) and the **non-critical heavy lifts** intentionally deferred from the `v3.0.0` release gate (`REM-012b`, `REM-014b`, `REM-016`, `REM-018`, `REM-028`, `REM-029`).
+`v4.0.0` prioritizes the **complete removal of the legacy Python stack** as **P0 (`WS-4.1`, expedited immediately after `v3.0.0` GA)** to eliminate dual-runtime maintenance drag and Python supply-chain overhead (including the temporary `orjson` `PYSEC-2026-4403..4406` `pip-audit` waiver in `.github/workflows/ci.yml`), followed by every **Low-priority** hardening item (`REM-030` – `REM-037`), the **non-critical heavy lifts** intentionally deferred from the `v3.0.0` release gate (`REM-012b`, `REM-014b`, `REM-016`, `REM-018`, `REM-028`, `REM-029`), and **single-page, fully size-adaptive UI/UX (`WS-4.6`)** across phone, tablet, foldable, split-screen, and desktop form factors.
 
 ### Release-Train & Priority Order (Python Removal First)
-Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x` workstreams (`WS-4.2`–`WS-4.5`) operate on a clean, single-runtime Rust + static `web/` repository with zero Python dependencies, zero `uv`/`pip-audit`/`pytest` CI jobs, and zero cross-runtime parity drag:
+Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x` workstreams (`WS-4.2`–`WS-4.6`) operate on a clean, single-runtime Rust + static `web/` repository with zero Python dependencies, zero `uv`/`pip-audit`/`pytest` CI jobs, and zero cross-runtime parity drag:
 
 | Priority | Workstream | Theme | Canonical IDs | SemVer Impact | Target Release |
 | :---: | :--- | :--- | :--- | :---: | :---: |
@@ -25,6 +25,7 @@ Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x
 | **P2** | **WS-4.3** | Scale Engine v4 (`SearchIndex` Partitioning, Cold-Store FTS5 & CSR Analytics) | `REM-012b`, `REM-016` | `perf` / `feat` | `v4.1.0` |
 | **P2** | **WS-4.4** | True Browser WASM Local Mode (`knowgraph-core` → `wasm32`) | `REM-014b`, `REM-037` | `feat` | `v4.1.0` |
 | **P3** | **WS-4.5** | Next-Gen Frontend UX (WebGL Visual Parity, Virtualized Table) & Headless Browser E2E | `REM-029`, `REM-033`, `REM-037` | `feat` / `test` | `v4.1.0` / `v4.2.0` |
+| **P3** | **WS-4.6** | Single-Page, Fully Size-Adaptive & Orientation-Aware UI/UX (Phone, Tablet, Foldable, Desktop) | `UX-4.6` | `feat` | `v4.2.0` |
 
 ```mermaid
 flowchart LR
@@ -33,6 +34,7 @@ flowchart LR
     WS41 --> WS43["WS-4.3: Per-Slug SearchIndex,<br/>Cold-Store FTS5 & CSR"]
     WS41 --> WS44["WS-4.4: True wasm-bindgen<br/>Browser Local Mode"]
     WS41 --> WS45["WS-4.5: Full WebGL UX,<br/>Virtualized Table & Playwright"]
+    WS45 --> WS46["WS-4.6: Size-Adaptive Single-Page UI<br/>(Portrait/Landscape, Touch, Modals)"]
 ```
 
 ---
@@ -204,6 +206,46 @@ flowchart LR
 
 ---
 
+## Workstream 4.6 — Single-Page, Fully Size-Adaptive & Orientation-Aware UI/UX (`UX-4.6`)
+
+> **Core Architectural Requirement:** **Single, fully size-adaptive page — NO separate mobile/tablet load.** Do not build a separate mobile/tablet site, separate route, separate HTML/JS bundle, or User-Agent/device-sniffed mode. The single web app (`web/index.html`, `web/css/styles.css`, `web/js/main.js`, and view/canvas modules) must dynamically and seamlessly adapt in real time to **any** form factor, orientation, aspect ratio, window resize, and DPI/resolution — including phones (`360×800`, `390×844`, `844×390`), tablets (`768×1024`, `820×1180`, `1024×768`, `1180×820`), foldables, split-screen windows, laptops, and ultra-wide/HiDPI desktops (`1280×800`, `1440×900`, `2560×1440`) — with zero page reloads on rotation or resize.
+
+### Baseline Shipped (`dafeba8`)
+- `rust/knowgraph-core/src/compiler/projection.rs`: Clean `index_drift` count formatting (`nodes 22→28`).
+- `web/index.html`, `web/css/styles.css`, `web/js/main.js`: Calm sky-blue `Live Deltas` info banner with **Refresh Deltas** + **View Audit**; initial size-adaptive layout (`<= 1180px`, `<= 960px`, `<= 640px`) with `100dvh` workspace, full-width center canvas, and slide-over **Controls** (`#left-sidebar`) / **Inspector** (`#right-inspector`) drawers with backdrop, close buttons, `Escape` handling, `role="dialog"`/`aria-expanded`, and live `matchMedia` resize sync.
+
+### Task `4.6.1` — Orientation-Aware Layout for Phones, Tablets & Short-Height Landscape Viewports
+- **Targets:** `web/index.html`, `web/css/styles.css`, `web/js/main.js`, `web/js/canvas.js`, `web/js/canvas_webgl.js`
+- **Action:**
+  1. **Short-height landscape viewports** (`@media (max-height: 500px)` / phone landscape `844×390`): keep `.topbar` and `#drift-banner` ultra-compact (single-row, collapsible Live Deltas summary) so the graph canvas retains generous vertical height.
+  2. **Tablet portrait vs. landscape** (`768×1024` / `820×1180` vs. `1024×768` / `1180×820`): transition smoothly between 1-column + slide-over drawers (portrait tablet & phone) and collapsible side panels / drawer toggles on landscape tablet (`961px–1280px`) so users can reclaim canvas width on demand while keeping side-by-side desktop ergonomics at wider viewports.
+  3. **Live reflow on rotation & split-screen resize:** attach `ResizeObserver` on `.canvas-stage` / `.workspace` alongside `matchMedia` listeners (width, height, orientation) to call `cy.resize()` and WebGL HiDPI resize seamlessly with zero page reloads, keeping drawers and modals strictly within `dvh`/`dvw` bounds.
+- **DoD:** Rotating between portrait and landscape or resizing across all target viewports never clips controls, never requires a reload, and keeps the canvas sharp and properly proportioned.
+
+### Task `4.6.2` — Seamless Graph & Inspector Interaction Across Touch & Pointer Devices
+- **Targets:** `web/index.html`, `web/css/styles.css`, `web/js/main.js`, `web/js/inspector.js`, `web/js/canvas.js`, `web/js/canvas_webgl.js`
+- **Action:**
+  1. Surface a subtle selection indicator badge on `#btn-toggle-inspector` and/or a compact non-blocking quick-open chip on the canvas stage when selecting a node, edge, or hub while the Inspector is in drawer/collapsed mode, without disrupting side-by-side desktop/tablet-landscape workflow.
+  2. Verify Cytoscape.js and WebGL touch/pointer gestures (pinch-zoom, pan, tap), floating HUD (`#canvas-hud`, `#canvas-truncation-hud`) responsive placement (no overlap on narrow or short viewports), and HiDPI rendering across all orientations.
+- **DoD:** Tapping any node/edge/hub on phone or tablet portrait provides immediate visual feedback and one-tap access to the Inspector drawer without blocking canvas exploration.
+
+### Task `4.6.3` — Fluid Adaptation for All Views, Tables, Forms & Modals
+- **Targets:** `web/index.html`, `web/css/styles.css`, `web/js/views.js`, `web/js/delta_studio.js`, `web/js/gdrive_modal.js`
+- **Action:**
+  1. Add `viewport-fit=cover` and pad edge-anchored UI (topbar, drawers, floating HUDs, modals) with `env(safe-area-inset-*)` and `scroll-padding-*` so notched phones/tablets stay clear of system bars in both portrait and landscape.
+  2. Apply comfortable touch targets (`>= 44px` via `@media (pointer: coarse)`), fluid sizing (`clamp()`), and `@container` queries across all views: Meta-Graph, Big Image, Subgraph, Table (accessible `role="region"` + `tabindex="0"` container-aware scrolling/columns), Deltas, Audit, Schema, Archive, Delta Studio (form grids & buttons), Search modal (`#search-modal`), and Google Drive folder picker modal (`#gdrive-dialog`).
+  3. Enforce zero unintended horizontal overflow down to `320px` width and preserve zero-CDN CSP and zero `innerHTML` sinks (`safe_dom.js` `el()`/`replaceChildrenSafe()` only).
+- **DoD:** Every view and modal renders cleanly with zero horizontal page overflow across `360×800`, `390×844`, `844×390`, `768×1024`, `820×1180`, `1024×768`, `1180×820`, `1280×800`, `1440×900`, and `2560×1440`.
+
+### Task `4.6.4` — Optional WASM Rebuild & Multi-Viewport Verification
+- **Targets:** `web/vendor/` (if `wasm-bindgen` is installed), `scripts/frontend-smoke.mjs`, `tests/e2e/`
+- **Action:**
+  1. If `wasm-bindgen` is available, run `just wasm` so Browser Local Folder (WASM) mode picks up the `projection.rs` `22→28` drift formatting.
+  2. Run `cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings`, `node --check web/js/*.js`, `node scripts/frontend-smoke.mjs`, and automated headless browser viewport/orientation matrix verification across phone, tablet, and desktop sizes (including live orientation flip without reload).
+- **DoD:** All static, Rust, smoke, and multi-viewport browser checks pass cleanly; Render dev service (`knowgraph-app-dev`) remains suspended during local iteration unless explicitly asked to deploy.
+
+---
+
 ## v4.0.0 Verification Gate
 
 ```bash
@@ -214,10 +256,11 @@ flowchart LR
 (cd rust && cargo test -p knowgraph-rs --features sqlite-cold-store)
 (cd rust && cargo check -p knowgraph-core --features wasm --target wasm32-unknown-unknown)
 
-# 2. Zero-Python repository check, frontend syntax & headless browser E2E
+# 2. Zero-Python repository check, frontend syntax, smoke & headless browser E2E
 test -z "$(find . -name '*.py' -not -path './.git/*' -not -path './target/*')"
 node --check web/js/*.js
-# Playwright / headless E2E suite (WS-4.5.3)
+node scripts/frontend-smoke.mjs
+# Headless browser E2E & multi-viewport responsive matrix (WS-4.5.3 / WS-4.6.4)
 
 # 3. Unified Rust Docker build & release-please manifest check
 docker build -t knowgraph-app:4.0.0 .

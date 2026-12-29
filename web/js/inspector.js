@@ -15,7 +15,7 @@ function renderExternalIdsCard(extIds) {
             href: s,
             target: "_blank",
             rel: "noopener noreferrer",
-            style: "color:#38bdf8;",
+            class: "accent-text",
           },
           s
         )
@@ -26,7 +26,7 @@ function renderExternalIdsCard(extIds) {
     "div",
     { class: "meta-card" },
     el("div", { class: "section-title" }, "External IDs"),
-    el("table", { class: "kv-table" }, rows)
+    el("div", { className: "kv-table-wrap" }, el("table", { class: "kv-table" }, rows))
   );
 }
 
@@ -50,16 +50,20 @@ function renderMetricsTable(title, items) {
     { class: "meta-card" },
     el("div", { class: "section-title" }, `${String(title)} (${items.length})`),
     el(
-      "table",
-      { class: "kv-table" },
+      "div",
+      { className: "kv-table-wrap" },
       el(
-        "tr",
-        null,
-        el("th", null, "Metric"),
-        el("th", null, "Value"),
-        el("th", null, "Conditions / Range")
-      ),
-      rows
+        "table",
+        { class: "kv-table" },
+        el(
+          "tr",
+          null,
+          el("th", null, "Metric"),
+          el("th", null, "Value"),
+          el("th", null, "Conditions / Range")
+        ),
+        rows
+      )
     )
   );
 }
@@ -81,7 +85,7 @@ function renderPropsEl(props) {
         : String(v ?? "");
     return el("tr", null, el("td", null, String(k)), el("td", null, rendered));
   });
-  return el("table", { class: "kv-table" }, rows);
+  return el("div", { className: "kv-table-wrap" }, el("table", { class: "kv-table" }, rows));
 }
 
 export function clearInspector() {
@@ -94,7 +98,7 @@ export function clearInspector() {
       el(
         "div",
         { class: "empty-state" },
-        "Click any graph hub, node, edge, or conflict to inspect full lazy-hydrated metadata, properties, metrics, incident edges, lineage, and raw JSONL."
+        "Tap or click any graph hub, node, edge, or conflict to inspect full lazy-hydrated metadata, properties, metrics, incident edges, lineage, and raw JSONL."
       )
     );
   }
@@ -174,16 +178,20 @@ export async function renderHubInspector(hub, onOpenGraph) {
       replaceChildrenSafe(
         extra,
         el(
-          "table",
-          { class: "kv-table", style: "margin-top:8px;" },
-          el("tr", null, el("td", null, "schema_version"), el("td", null, String(m.schema_version || "1.1.1"))),
-          el("tr", null, el("td", null, "created_at"), el("td", null, String(m.created_at || "—"))),
-          el("tr", null, el("td", null, "updated_at"), el("td", null, String(m.updated_at || hub.updated_at || "—"))),
+          "div",
+          { className: "kv-table-wrap" },
           el(
-            "tr",
-            null,
-            el("td", null, "origin"),
-            el("td", null, `${String(hydrated.origin_file ?? "")}:${String(hydrated.origin_line ?? "")}`)
+            "table",
+            { class: "kv-table", style: "margin-top:8px;" },
+            el("tr", null, el("td", null, "schema_version"), el("td", null, String(m.schema_version || "1.1.1"))),
+            el("tr", null, el("td", null, "created_at"), el("td", null, String(m.created_at || "—"))),
+            el("tr", null, el("td", null, "updated_at"), el("td", null, String(m.updated_at || hub.updated_at || "—"))),
+            el(
+              "tr",
+              null,
+              el("td", null, "origin"),
+              el("td", null, `${String(hydrated.origin_file ?? "")}:${String(hydrated.origin_line ?? "")}`)
+            )
           )
         )
       );
@@ -303,11 +311,15 @@ export async function inspectRecord(
               : el("div", { class: "muted-note" }, "No refs listed."),
             rec.resolved_at || rec.resolution_note || rec.resolved_by
               ? el(
-                  "table",
-                  { class: "kv-table", style: "margin-top:6px;" },
-                  el("tr", null, el("td", null, "resolved_at"), el("td", null, String(rec.resolved_at || "—"))),
-                  el("tr", null, el("td", null, "resolved_by"), el("td", null, String(rec.resolved_by || "—"))),
-                  el("tr", null, el("td", null, "resolution_note"), el("td", null, String(rec.resolution_note || "—")))
+                  "div",
+                  { className: "kv-table-wrap" },
+                  el(
+                    "table",
+                    { class: "kv-table", style: "margin-top:6px;" },
+                    el("tr", null, el("td", null, "resolved_at"), el("td", null, String(rec.resolved_at || "—"))),
+                    el("tr", null, el("td", null, "resolved_by"), el("td", null, String(rec.resolved_by || "—"))),
+                    el("tr", null, el("td", null, "resolution_note"), el("td", null, String(rec.resolution_note || "—")))
+                  )
                 )
               : null
           )
@@ -335,11 +347,11 @@ export async function inspectRecord(
           el("div", { class: "section-title" }, `Incident Edges (${incidentEdges.length})`),
           el(
             "div",
-            { style: "max-height:190px; overflow-y:auto; display:flex; flex-direction:column; gap:4px;" },
+            { class: "inspector-edges-list" },
             incidentEdges.map((ie) =>
               el(
                 "div",
-                { style: "border-bottom:1px solid #2c3a4f; padding:4px 0; font-size:11px;" },
+                { class: "inspector-edge-row" },
                 el("span", { class: "pill" }, `${ie.direction === "out" ? "→" : "←"} ${String(ie.rel ?? "")}`),
                 ie.polarity === "refuted" ? el("span", { class: "pill pill-fail" }, "refuted") : null,
                 el(
@@ -371,7 +383,7 @@ export async function inspectRecord(
           lineage.map((l) =>
             el(
               "div",
-              { class: "muted-note", style: "border-bottom:1px solid #2c3a4f; padding:4px 0;" },
+              { class: "muted-note inspector-edge-row" },
               el("span", { class: "pill pill-info" }, String(l.op ?? "")),
               el("span", { class: "pill" }, String(l.outcome ?? "")),
               el("div", null, `${String(l.delta_file ?? "")}:${String(l.line ?? "")} · ${String(l.ts ?? "")}`),
@@ -417,20 +429,24 @@ export async function inspectRecord(
         { class: "meta-card" },
         el("div", { class: "section-title" }, "Provenance & Bitemporal"),
         el(
-          "table",
-          { class: "kv-table" },
-          el("tr", null, el("td", null, "source"), el("td", null, String(rec.source || "—"))),
-          el("tr", null, el("td", null, "confidence"), el("td", null, String(rec.confidence ?? "—"))),
-          el("tr", null, el("td", null, "evidence_tier"), el("td", null, String(rec.evidence_tier || "—"))),
-          el("tr", null, el("td", null, "valid_from"), el("td", null, String(rec.valid_from || "—"))),
-          el("tr", null, el("td", null, "valid_to"), el("td", null, String(rec.valid_to || "null (current)"))),
-          el("tr", null, el("td", null, "recorded_at"), el("td", null, String(rec.recorded_at || rec.created_at || "—"))),
-          el("tr", null, el("td", null, "updated_at"), el("td", null, String(rec.updated_at || "—"))),
+          "div",
+          { className: "kv-table-wrap" },
           el(
-            "tr",
-            null,
-            el("td", null, "origin"),
-            el("td", null, `${String(hydrated.origin_file ?? "")}:${String(hydrated.origin_line ?? "")}`)
+            "table",
+            { class: "kv-table" },
+            el("tr", null, el("td", null, "source"), el("td", null, String(rec.source || "—"))),
+            el("tr", null, el("td", null, "confidence"), el("td", null, String(rec.confidence ?? "—"))),
+            el("tr", null, el("td", null, "evidence_tier"), el("td", null, String(rec.evidence_tier || "—"))),
+            el("tr", null, el("td", null, "valid_from"), el("td", null, String(rec.valid_from || "—"))),
+            el("tr", null, el("td", null, "valid_to"), el("td", null, String(rec.valid_to || "null (current)"))),
+            el("tr", null, el("td", null, "recorded_at"), el("td", null, String(rec.recorded_at || rec.created_at || "—"))),
+            el("tr", null, el("td", null, "updated_at"), el("td", null, String(rec.updated_at || "—"))),
+            el(
+              "tr",
+              null,
+              el("td", null, "origin"),
+              el("td", null, `${String(hydrated.origin_file ?? "")}:${String(hydrated.origin_line ?? "")}`)
+            )
           )
         )
       ),

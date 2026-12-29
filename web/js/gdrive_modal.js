@@ -59,13 +59,20 @@ function renderBreadcrumbs() {
   const host = document.getElementById("gdrive-breadcrumbs");
   if (!host) return;
   if (pickerState.mode === "shared") {
-    replaceChildrenSafe(host, el("span", { class: "crumb-current" }, "Shared with me"));
+    replaceChildrenSafe(
+      host,
+      el("span", { class: "crumb-current", "aria-current": "location" }, "Shared with me")
+    );
     return;
   }
   if (pickerState.mode === "search") {
     replaceChildrenSafe(
       host,
-      el("span", { class: "crumb-current" }, `Search: "${pickerState.searchQuery}"`)
+      el(
+        "span",
+        { class: "crumb-current", "aria-current": "location" },
+        `Search: "${pickerState.searchQuery}"`
+      )
     );
     return;
   }
@@ -73,7 +80,7 @@ function renderBreadcrumbs() {
   pickerState.breadcrumbs.forEach((b, idx) => {
     const isLast = idx === pickerState.breadcrumbs.length - 1;
     if (isLast) {
-      nodes.push(el("span", { class: "crumb-current" }, b.name));
+      nodes.push(el("span", { class: "crumb-current", "aria-current": "location" }, b.name));
     } else {
       nodes.push(
         el(
@@ -90,7 +97,7 @@ function renderBreadcrumbs() {
           },
           b.name
         ),
-        el("span", { class: "crumb-sep" }, "/")
+        el("span", { class: "crumb-sep", "aria-hidden": "true" }, "/")
       );
     }
   });
@@ -99,8 +106,12 @@ function renderBreadcrumbs() {
   const useCurBtn = document.getElementById("gdrive-use-current-btn");
   if (useCurBtn) {
     const cur = pickerState.breadcrumbs[pickerState.breadcrumbs.length - 1];
-    useCurBtn.disabled = !cur || cur.id === "root";
-    useCurBtn.textContent = cur && cur.id !== "root" ? `Select "${cur.name}"` : "Select Current Folder";
+    const hasFolder = Boolean(cur && cur.id !== "root");
+    const label = hasFolder ? `Select "${cur.name}"` : "Select Current Folder";
+    useCurBtn.disabled = !hasFolder;
+    useCurBtn.textContent = label;
+    useCurBtn.title = label;
+    useCurBtn.setAttribute("aria-label", hasFolder ? `Select folder ${cur.name}` : "Select Current Folder");
   }
 }
 
@@ -134,6 +145,7 @@ function renderFolderList() {
       {
         type: "button",
         class: "btn btn-xs gdrive-inspect-btn",
+        "aria-label": `Check folder ${f.name}`,
         dataset: { folderId: f.id },
         onClick: async () => {
           inspectBtn.textContent = "...";
@@ -163,29 +175,35 @@ function renderFolderList() {
       "div",
       {
         class: `gdrive-folder-row${isSelected ? " selected" : ""}`,
+        style: "flex-wrap: wrap;",
         dataset: { folderId: f.id, folderName: f.name },
       },
       el(
         "div",
-        { class: "gdrive-folder-meta" },
+        { class: "gdrive-folder-meta", style: "min-width: min(160px, 100%);" },
         el(
           "div",
-          { class: "gdrive-folder-name" },
+          { class: "gdrive-folder-name", style: "flex-wrap: wrap;" },
           el("span", { class: "folder-icon", "aria-hidden": "true" }, "📁"),
           el("span", null, f.name),
           f.shared ? el("span", { class: "pill pill-info" }, "shared") : null,
           isSelected ? el("span", { class: "pill pill-ok" }, "active") : null
         ),
-        el("div", { class: "muted-note" }, `${f.id}${modified ? ` · modified ${modified}` : ""}`)
+        el(
+          "div",
+          { class: "muted-note", style: "overflow-wrap: anywhere;" },
+          `${f.id}${modified ? ` · modified ${modified}` : ""}`
+        )
       ),
       el(
         "div",
-        { class: "btn-row" },
+        { class: "btn-row", style: "flex-wrap: wrap;" },
         el(
           "button",
           {
             type: "button",
             class: "btn btn-xs gdrive-open-btn",
+            "aria-label": `Open folder ${f.name}`,
             dataset: { folderId: f.id, folderName: f.name },
             onClick: () => {
               pickerState.mode = "browse";
@@ -203,6 +221,7 @@ function renderFolderList() {
           {
             type: "button",
             class: "btn btn-xs btn-primary gdrive-select-btn",
+            "aria-label": `Select folder ${f.name}`,
             dataset: { folderId: f.id, folderName: f.name },
             onClick: () => {
               selectFolder(f.id, f.name);

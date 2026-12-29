@@ -122,7 +122,7 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
         "div",
         { class: "meta-card" },
         el("div", { class: "section-title" }, "1. Delta Header (_delta_meta)"),
-        el("label", { class: "muted-note" }, "Target Graph"),
+        el("label", { class: "muted-note", for: "ds-target-graph" }, "Target Graph"),
         el(
           "select",
           { id: "ds-target-graph", class: "select-input" },
@@ -130,11 +130,11 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
         ),
         el(
           "div",
-          { class: "btn-row" },
+          { class: "ds-form-row" },
           el(
             "div",
-            { style: "flex:1;" },
-            el("label", { class: "muted-note" }, "Actor"),
+            { class: "ds-form-field" },
+            el("label", { class: "muted-note", for: "ds-actor" }, "Actor"),
             el(
               "select",
               { id: "ds-actor", class: "select-input" },
@@ -145,8 +145,8 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
           ),
           el(
             "div",
-            { style: "flex:2;" },
-            el("label", { class: "muted-note" }, "Source Chat / Reference"),
+            { class: "ds-form-field" },
+            el("label", { class: "muted-note", for: "ds-source-chat" }, "Source Chat / Reference"),
             el("input", {
               id: "ds-source-chat",
               class: "text-input",
@@ -154,7 +154,7 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
             })
           )
         ),
-        el("label", { class: "muted-note" }, "Summary (LLM-STE <= 180 chars)"),
+        el("label", { class: "muted-note", for: "ds-summary" }, "Summary (LLM-STE <= 180 chars)"),
         el("input", {
           id: "ds-summary",
           class: "text-input",
@@ -183,7 +183,7 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
         ),
         el("div", {
           id: "ds-ops-list",
-          style: "display:flex; flex-direction:column; gap:8px; max-height:420px; overflow-y:auto;",
+          class: "ds-ops-list",
         }),
         el(
           "div",
@@ -218,9 +218,7 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
     const opCards = studioOps.map((op, idx) =>
       el(
         "div",
-        {
-          style: "background:#0b1120; border:1px solid #2c3a4f; border-radius:6px; padding:7px;",
-        },
+        { class: "ds-op-card" },
         el(
           "div",
           { class: "btn-row", style: "justify-content:space-between; margin-bottom:4px;" },
@@ -271,7 +269,11 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
       clearDeltaPreviewDiff();
       replaceChildrenSafe(
         out,
-        el("div", { class: "pill pill-fail" }, `JSON parse error in op editor: ${err.message}`)
+        el(
+          "div",
+          { class: "pill pill-fail ds-status-pill" },
+          `JSON parse error in op editor: ${err.message}`
+        )
       );
       return;
     }
@@ -386,6 +388,8 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
         {
           class: "btn btn-primary btn-xs",
           id: "ds-download-btn",
+          title: `Download ${res.suggested_filename}`,
+          style: "white-space: normal; overflow-wrap: anywhere; max-width: 100%;",
           onClick: () => {
             const blob = new Blob([lastCompiled.compiled_jsonl], { type: "application/jsonl" });
             const url = URL.createObjectURL(blob);
@@ -420,14 +424,14 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
         ...res.errors.map((e) =>
           el(
             "div",
-            { class: "pill pill-fail", style: "display:block; margin:3px 0;" },
+            { class: "pill pill-fail ds-status-pill" },
             `[ERR op#${e.index + 1} ${e.field}] ${e.message}`
           )
         ),
         ...res.warnings.map((w) =>
           el(
             "div",
-            { class: "pill pill-warn", style: "display:block; margin:3px 0;" },
+            { class: "pill pill-warn ds-status-pill" },
             `[WARN op#${w.index + 1} ${w.field}] ${w.message}`
           )
         ),
@@ -447,7 +451,7 @@ export function renderDeltaStudioView(container, { onPreviewOnCanvas } = {}) {
       clearDeltaPreviewDiff();
       replaceChildrenSafe(
         out,
-        el("div", { class: "pill pill-fail" }, `Validation failed: ${err.message}`)
+        el("div", { class: "pill pill-fail ds-status-pill" }, `Validation failed: ${err.message}`)
       );
     }
   });

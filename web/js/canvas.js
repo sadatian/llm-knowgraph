@@ -67,6 +67,8 @@ const DELTA_PREVIEW_DIFF_STYLES = [
 ];
 
 let cy = null;
+let cyResizeObserver = null;
+let cyResizeRaf = null;
 let webglRenderer = null;
 let webglCleanup = null;
 let webglGraphState = null;
@@ -97,6 +99,32 @@ export function getActiveRendererType() {
   return activeRenderer;
 }
 
+function getAdaptiveFitPadding() {
+  const container = document.getElementById("cy");
+  const w = container?.clientWidth || (typeof window !== "undefined" ? window.innerWidth : 800) || 800;
+  const h = container?.clientHeight || (typeof window !== "undefined" ? window.innerHeight : 600) || 600;
+  return Math.max(16, Math.min(36, Math.round(Math.min(w, h) * 0.06)));
+}
+
+function cleanupCyResizeObserver() {
+  if (cyResizeObserver) {
+    cyResizeObserver.disconnect();
+    cyResizeObserver = null;
+  }
+  if (cyResizeRaf !== null) {
+    cancelAnimationFrame(cyResizeRaf);
+    cyResizeRaf = null;
+  }
+}
+
+export function resizeActiveCanvas() {
+  if (activeRenderer === "webgl" && webglRenderer && webglRenderer.isSupported()) {
+    webglRenderer.resize();
+  } else if (cy) {
+    cy.resize();
+  }
+}
+
 export function setRendererPreference(pref) {
   const next = pref === "webgl" || pref === "canvas2d" ? pref : "auto";
   rendererPreference = next;
@@ -112,10 +140,11 @@ export function setRendererPreference(pref) {
 }
 
 export function fitCanvas() {
+  const pad = getAdaptiveFitPadding();
   if (activeRenderer === "webgl" && webglRenderer && webglRenderer.isSupported()) {
-    webglRenderer.fit(36);
+    webglRenderer.fit(pad);
   } else if (cy) {
-    cy.fit(undefined, 36);
+    cy.fit(undefined, pad);
   }
 }
 
@@ -155,7 +184,7 @@ export function updateTruncationHud(data) {
   }
 
   const rank = data?.rank === "pagerank" ? "pagerank" : "degree";
-  txt.textContent = `Showing top ${shownCount} of ${totalNodes} nodes (${rank}) — double-click a hub to expand /ego`;
+  txt.textContent = `Showing top ${shownCount} of ${totalNodes} nodes (${rank}) — double-tap/click a hub to expand /ego`;
   if (rankBtn) {
     rankBtn.textContent = `Rank: ${rank}`;
   }
@@ -354,6 +383,7 @@ function mountWebGL(graphState) {
     return null;
   }
 
+  cleanupCyResizeObserver();
   if (cy) {
     cy.destroy();
     cy = null;
@@ -383,13 +413,61 @@ function mountWebGL(graphState) {
   renderer.setData(payload);
   renderer.setDeltaPreviewDiff(preview);
   renderer.setSelectedId(appState.selectedRecordId || null);
-  renderer.fit(36);
+  renderer.fit(getAdaptiveFitPadding());
 
   const glCanvas = container.querySelector("canvas:not(.webgl-label-overlay)");
   if (glCanvas) {
     let downX = 0;
     let downY = 0;
     let lastHoverKey = null;
+    let lastTouchTapTs = 0;
+    let lastTouchTap = null;
+
+    const inspectAt = (clientX, clientY, pointerType = "mouse") => {
+      const tol =
+        typeof renderer.getPickTolerance === "function"
+          ? renderer.getPickTolerance(pointerType)
+          : { nodeRadiusPx: pointerType === "touch" ? 24 : 16, edgeTolerancePx: pointerType === "touch" ? 14 : 8 };
+      const hitNode = renderer.pickNodeAt(clientX, clientY, tol.nodeRadiusPx);
+      if (hitNode && hitNode._raw) {
+        const raw = hitNode._raw;
+        renderer.setSelectedId(hitNode.id);
+        if (graphState.kind === "overview") {
+          callbacks.onInspectRecord(raw.graph_id, raw.record_id, "node", { ...raw, _forceMode: "folded" });
+        } else {
+          callbacks.onInspectRecord(graphState.slug, raw.id, "node", { ...raw, _forceMode: graphState.mode });
+        }
+        return hitNode;
+      }
+      const hitEdge = renderer.pickEdgeAt(clientX, clientY, tol.edgeTolerancePx);
+      if (hitEdge && hitEdge._raw) {
+        const raw = hitEdge._raw;
+        renderer.setSelectedId(hitEdge.id);
+        if (graphState.kind === "overview") {
+          if (raw.graph_id && raw.record_id) {
+            callbacks.onInspectRecord(raw.graph_id, raw.record_id, "edge", { ...raw, _forceMode: "folded" });
+          }
+        } else {
+          callbacks.onInspectRecord(graphState.slug, raw.id, "edge", { ...raw, _forceMode: graphState.mode });
+        }
+        return hitEdge;
+      }
+      renderer.setSelectedId(null);
+      return null;
+    };
+
+    const expandNodeAt = (clientX, clientY, pointerType = "mouse") => {
+      const radiusPx = pointerType === "touch" ? 26 : 18;
+      const hit = renderer.pickNodeAt(clientX, clientY, radiusPx);
+      if (!hit || !hit._raw) return false;
+      const raw = hit._raw;
+      if (graphState.kind === "overview") {
+        callbacks.onExpandEgo(raw.graph_id, raw.record_id || raw.id, { mode: "folded", isOverview: true });
+      } else {
+        callbacks.onExpandEgo(graphState.slug, raw.id, { mode: graphState.mode, isOverview: false });
+      }
+      return true;
+    };
 
     const onDown = (evt) => {
       downX = evt.clientX;
@@ -433,42 +511,31 @@ function mountWebGL(graphState) {
       glCanvas.style.cursor = "";
     };
     const onClick = (evt) => {
+      if (performance.now() - lastTouchTapTs < 450) return;
       if (Math.hypot(evt.clientX - downX, evt.clientY - downY) > 5) return;
-      const hitNode = renderer.pickNodeAt(evt.clientX, evt.clientY, 16);
-      if (hitNode && hitNode._raw) {
-        const raw = hitNode._raw;
-        renderer.setSelectedId(hitNode.id);
-        if (graphState.kind === "overview") {
-          callbacks.onInspectRecord(raw.graph_id, raw.record_id, "node", { ...raw, _forceMode: "folded" });
-        } else {
-          callbacks.onInspectRecord(graphState.slug, raw.id, "node", { ...raw, _forceMode: graphState.mode });
-        }
-        return;
-      }
-      const hitEdge = renderer.pickEdgeAt(evt.clientX, evt.clientY, 8);
-      if (hitEdge && hitEdge._raw) {
-        const raw = hitEdge._raw;
-        renderer.setSelectedId(hitEdge.id);
-        if (graphState.kind === "overview") {
-          if (raw.graph_id && raw.record_id) {
-            callbacks.onInspectRecord(raw.graph_id, raw.record_id, "edge", { ...raw, _forceMode: "folded" });
-          }
-        } else {
-          callbacks.onInspectRecord(graphState.slug, raw.id, "edge", { ...raw, _forceMode: graphState.mode });
-        }
-        return;
-      }
-      renderer.setSelectedId(null);
+      inspectAt(evt.clientX, evt.clientY, "mouse");
     };
     const onDblClick = (evt) => {
-      const hit = renderer.pickNodeAt(evt.clientX, evt.clientY, 18);
-      if (!hit || !hit._raw) return;
-      const raw = hit._raw;
-      if (graphState.kind === "overview") {
-        callbacks.onExpandEgo(raw.graph_id, raw.record_id || raw.id, { mode: "folded", isOverview: true });
-      } else {
-        callbacks.onExpandEgo(graphState.slug, raw.id, { mode: graphState.mode, isOverview: false });
+      if (performance.now() - lastTouchTapTs < 450) return;
+      expandNodeAt(evt.clientX, evt.clientY, "mouse");
+    };
+    const onPointerTap = (evt) => {
+      const detail = evt?.detail;
+      if (!detail || detail.pointerType === "mouse") return;
+      const now = performance.now();
+      lastTouchTapTs = now;
+      if (
+        lastTouchTap &&
+        now - lastTouchTap.time < 320 &&
+        Math.hypot(detail.clientX - lastTouchTap.x, detail.clientY - lastTouchTap.y) < 28
+      ) {
+        lastTouchTap = null;
+        if (expandNodeAt(detail.clientX, detail.clientY, detail.pointerType)) {
+          return;
+        }
       }
+      lastTouchTap = { time: now, x: detail.clientX, y: detail.clientY };
+      inspectAt(detail.clientX, detail.clientY, detail.pointerType);
     };
 
     glCanvas.addEventListener("mousedown", onDown);
@@ -476,6 +543,7 @@ function mountWebGL(graphState) {
     glCanvas.addEventListener("mouseleave", onLeave);
     glCanvas.addEventListener("click", onClick);
     glCanvas.addEventListener("dblclick", onDblClick);
+    glCanvas.addEventListener("knowgraph:tap", onPointerTap);
     webglCleanup = () => {
       cancelHoverPrefetch();
       glCanvas.removeEventListener("mousedown", onDown);
@@ -483,6 +551,7 @@ function mountWebGL(graphState) {
       glCanvas.removeEventListener("mouseleave", onLeave);
       glCanvas.removeEventListener("click", onClick);
       glCanvas.removeEventListener("dblclick", onDblClick);
+      glCanvas.removeEventListener("knowgraph:tap", onPointerTap);
     };
   }
 
@@ -520,6 +589,7 @@ function bindLodZoom(instance) {
 function mountCy(elements, { hideEdgesOnViewport = false, fallbackReason = "" } = {}) {
   const container = document.getElementById("cy");
   destroyWebGL();
+  cleanupCyResizeObserver();
   if (cy) {
     cy.destroy();
     cy = null;
@@ -546,13 +616,34 @@ function mountCy(elements, { hideEdgesOnViewport = false, fallbackReason = "" } 
     container,
     elements,
     style: [...buildCytoscapeStyle(appState.schema), ...DELTA_PREVIEW_DIFF_STYLES],
-    layout: { name: "preset", fit: true, padding: 36 },
+    layout: { name: "preset", fit: true, padding: getAdaptiveFitPadding() },
     textureOnViewport: true,
     hideEdgesOnViewport,
     motionBlur: false,
     wheelSensitivity: 0.25,
   });
   bindLodZoom(cy);
+
+  if (typeof ResizeObserver !== "undefined" && container) {
+    let lastW = container.clientWidth;
+    let lastH = container.clientHeight;
+    cyResizeObserver = new ResizeObserver(() => {
+      if (!cy || !container) return;
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      if (w <= 0 || h <= 0) return;
+      if (w === lastW && h === lastH) return;
+      lastW = w;
+      lastH = h;
+      if (cyResizeRaf !== null) cancelAnimationFrame(cyResizeRaf);
+      cyResizeRaf = requestAnimationFrame(() => {
+        cyResizeRaf = null;
+        if (cy) cy.resize();
+      });
+    });
+    cyResizeObserver.observe(container);
+  }
+
   return Math.round((performance.now() - t0) * 10) / 10;
 }
 
@@ -594,7 +685,7 @@ export function renderMetaGraph(metaData) {
 
   const paintMs = mountCy(elements);
   if (paintMs === null || !cy) return;
-  setHud(`Level 0 Meta-Graph · ${(metaData.hubs || []).length} graph(s) · paint ${paintMs} ms · click hub to open · right-click for _meta`);
+  setHud(`Level 0 Meta-Graph · ${(metaData.hubs || []).length} graph(s) · paint ${paintMs} ms · tap/click hub to open · right-click/long-press for _meta`);
 
   cy.on("mouseover", "node.meta-hub", (evt) => {
     const slug = evt.target.id();
@@ -901,6 +992,7 @@ export async function switchPresetLayout(layoutKey, fetchOpts = {}) {
   for (const n of skel.nodes || []) {
     posMap.set(n.id, resolveNodePos(n, layoutKey));
   }
+  const pad = getAdaptiveFitPadding();
   if (activeRenderer === "webgl" && webglRenderer && webglGraphState) {
     webglGraphState.layoutKey = layoutKey;
     for (const n of webglGraphState.nodes || []) {
@@ -913,7 +1005,7 @@ export async function switchPresetLayout(layoutKey, fetchOpts = {}) {
     const payload = buildWebGLPayload(webglGraphState);
     webglGraphState._visibleNodes = payload.nodes;
     webglRenderer.setData(payload);
-    webglRenderer.fit(36);
+    webglRenderer.fit(pad);
     return;
   }
   if (!cy) return;
@@ -923,7 +1015,7 @@ export async function switchPresetLayout(layoutKey, fetchOpts = {}) {
       if (p) ele.position(p);
     });
   });
-  cy.fit(undefined, 36);
+  cy.fit(undefined, pad);
 }
 
 const DYNAMIC_LAYOUT_SCRIPTS = {

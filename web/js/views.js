@@ -89,7 +89,14 @@ export function mountVirtualizedTable(
 
   const rows = Array.isArray(items) ? items : [];
   const cols = Array.isArray(columns) && columns.length ? columns : defaultRecordColumns("node");
-  const safeRowHeight = Math.max(18, Number(rowHeight) || 34);
+  const baseRowHeight = Math.max(18, Number(rowHeight) || 34);
+  const coarseMql =
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(pointer: coarse)")
+      : null;
+  const resolveRowHeight = () =>
+    coarseMql && coarseMql.matches ? Math.max(44, baseRowHeight) : baseRowHeight;
+  let safeRowHeight = resolveRowHeight();
   const safeOverscan = Math.max(0, Number(overscan) || 6);
   const colCount = cols.length;
 
@@ -298,12 +305,36 @@ export function mountVirtualizedTable(
     });
   };
 
+  const syncRowHeight = () => {
+    const next = resolveRowHeight();
+    if (next !== safeRowHeight) {
+      safeRowHeight = next;
+      host.style.setProperty("--vtable-row-height", `${safeRowHeight}px`);
+      renderWindow({ force: true });
+      return true;
+    }
+    return false;
+  };
+
   let resizeObserver = null;
   if (typeof ResizeObserver !== "undefined") {
     resizeObserver = new ResizeObserver(() => {
-      if (!destroyed) renderWindow();
+      if (!destroyed && !syncRowHeight()) {
+        renderWindow();
+      }
     });
     resizeObserver.observe(host);
+  }
+
+  const onPointerChange = () => {
+    if (!destroyed) syncRowHeight();
+  };
+  if (coarseMql) {
+    if (typeof coarseMql.addEventListener === "function") {
+      coarseMql.addEventListener("change", onPointerChange);
+    } else if (typeof coarseMql.addListener === "function") {
+      coarseMql.addListener(onPointerChange);
+    }
   }
 
   host.addEventListener("scroll", onScroll, { passive: true });
@@ -313,6 +344,13 @@ export function mountVirtualizedTable(
     if (destroyed) return;
     destroyed = true;
     host.removeEventListener("scroll", onScroll);
+    if (coarseMql) {
+      if (typeof coarseMql.removeEventListener === "function") {
+        coarseMql.removeEventListener("change", onPointerChange);
+      } else if (typeof coarseMql.removeListener === "function") {
+        coarseMql.removeListener(onPointerChange);
+      }
+    }
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
       rafId = null;
@@ -387,7 +425,7 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
       el("input", {
         id: "tbl-q",
         class: "text-input",
-        style: "max-width:220px;",
+        style: "flex: 1 1 160px; min-width: 0; max-width: 260px;",
         placeholder: "Filter ID / label / JSON...",
       }),
       el(
@@ -583,11 +621,11 @@ export async function renderDeltasView(container, slug, { onOpenReplay }) {
           el("div", { class: "muted-note" }, `${(d.ops || []).length} ops`),
           el(
             "div",
-            { style: "max-height:220px; overflow-y:auto;" },
+            { style: "max-height: min(220px, 38dvh); overflow-y: auto;" },
             (d.ops || []).map((o) =>
               el(
                 "div",
-                { style: "border-top:1px solid #2c3a4f; padding:4px 0; font-size:11px;" },
+                { style: "border-top: 1px solid var(--border); padding: 4px 0; font-size: 11px;" },
                 el("span", { class: "pill" }, o.op ?? ""),
                 " ",
                 el(
@@ -638,7 +676,7 @@ export async function renderDeltasView(container, slug, { onOpenReplay }) {
           min: "0",
           max: String(deltas.length),
           value: String(deltas.length),
-          style: "flex:1;",
+          style: "min-width: 140px; flex: 1 1 180px;",
         }),
         el(
           "span",
@@ -757,23 +795,32 @@ export async function renderAuditView(container, { onFocusFinding }) {
       el("span", { class: "pill pill-info" }, `Info: ${report.info_count}`),
     ),
     el(
-      "table",
-      { class: "data-table" },
+      "div",
+      {
+        className: "table-wrapper",
+        role: "region",
+        tabindex: "0",
+        "aria-label": "Audit findings table",
+      },
       el(
-        "thead",
-        null,
+        "table",
+        { class: "data-table" },
         el(
-          "tr",
+          "thead",
           null,
-          el("th", null, "Severity"),
-          el("th", null, "Code"),
-          el("th", null, "Graph"),
-          el("th", null, "Target"),
-          el("th", null, "Origin"),
-          el("th", null, "Message"),
+          el(
+            "tr",
+            null,
+            el("th", null, "Severity"),
+            el("th", null, "Code"),
+            el("th", null, "Graph"),
+            el("th", null, "Target"),
+            el("th", null, "Origin"),
+            el("th", null, "Message"),
+          ),
         ),
+        el("tbody", null, findingRows),
       ),
-      el("tbody", null, findingRows),
     ),
   );
 
@@ -811,9 +858,13 @@ export function renderSchemaView(container, schemaCompiled) {
         { class: "meta-card" },
         el("div", { class: "section-title" }, `Node Types (${nodeTypes.length})`),
         el(
-          "table",
-          { class: "kv-table" },
-          nodeTypes.map(([k, v]) => el("tr", null, el("td", null, k), el("td", null, v ?? ""))),
+          "div",
+          { className: "kv-table-wrap" },
+          el(
+            "table",
+            { class: "kv-table" },
+            nodeTypes.map(([k, v]) => el("tr", null, el("td", null, k), el("td", null, v ?? ""))),
+          ),
         ),
       ),
       el(
@@ -821,18 +872,22 @@ export function renderSchemaView(container, schemaCompiled) {
         { class: "meta-card" },
         el("div", { class: "section-title" }, `Edge Types & Directionality (${edgeTypes.length})`),
         el(
-          "table",
-          { class: "kv-table" },
-          edgeTypes.map(([k, v]) =>
-            el(
-              "tr",
-              null,
-              el("td", null, `${k} `, el("span", { class: "pill" }, edgeDir[k]?.dir || "")),
+          "div",
+          { className: "kv-table-wrap" },
+          el(
+            "table",
+            { class: "kv-table" },
+            edgeTypes.map(([k, v]) =>
               el(
-                "td",
+                "tr",
                 null,
-                v ?? "",
-                edgeDir[k]?.pattern ? el("div", { class: "muted-note" }, edgeDir[k].pattern) : null,
+                el("td", null, `${k} `, el("span", { class: "pill" }, edgeDir[k]?.dir || "")),
+                el(
+                  "td",
+                  null,
+                  v ?? "",
+                  edgeDir[k]?.pattern ? el("div", { class: "muted-note" }, edgeDir[k].pattern) : null,
+                ),
               ),
             ),
           ),
@@ -843,13 +898,17 @@ export function renderSchemaView(container, schemaCompiled) {
         { class: "meta-card" },
         el("div", { class: "section-title" }, "Char Caps & Partition Limits"),
         el(
-          "table",
-          { class: "kv-table" },
-          Object.entries(caps).map(([k, v]) =>
-            el("tr", null, el("td", null, k), el("td", null, `${v ?? ""} chars`)),
-          ),
-          Object.entries(raw.partition_limits || {}).map(([k, v]) =>
-            el("tr", null, el("td", null, k), el("td", null, v ?? "")),
+          "div",
+          { className: "kv-table-wrap" },
+          el(
+            "table",
+            { class: "kv-table" },
+            Object.entries(caps).map(([k, v]) =>
+              el("tr", null, el("td", null, k), el("td", null, `${v ?? ""} chars`)),
+            ),
+            Object.entries(raw.partition_limits || {}).map(([k, v]) =>
+              el("tr", null, el("td", null, k), el("td", null, v ?? "")),
+            ),
           ),
         ),
       ),
@@ -859,14 +918,18 @@ export function renderSchemaView(container, schemaCompiled) {
             { class: "meta-card" },
             el("div", { class: "section-title" }, `Delta Fold Rules (${foldRules.length})`),
             el(
-              "table",
-              { class: "kv-table" },
-              foldRules.map(([k, v]) =>
-                el(
-                  "tr",
-                  null,
-                  el("td", null, k),
-                  el("td", null, typeof v === "string" ? v : JSON.stringify(v)),
+              "div",
+              { className: "kv-table-wrap" },
+              el(
+                "table",
+                { class: "kv-table" },
+                foldRules.map(([k, v]) =>
+                  el(
+                    "tr",
+                    null,
+                    el("td", null, k),
+                    el("td", null, typeof v === "string" ? v : JSON.stringify(v)),
+                  ),
                 ),
               ),
             ),
@@ -915,31 +978,40 @@ export async function renderArchiveView(container) {
           { class: "meta-card" },
           el("div", { class: "section-title" }, `${stem} (${grouped[stem].length})`),
           el(
-            "table",
-            { class: "data-table" },
+            "div",
+            {
+              className: "table-wrapper",
+              role: "region",
+              tabindex: "0",
+              "aria-label": `Archive files for ${stem}`,
+            },
             el(
-              "thead",
-              null,
+              "table",
+              { class: "data-table" },
               el(
-                "tr",
+                "thead",
                 null,
-                el("th", null, "Filename"),
-                el("th", null, "Kind"),
-                el("th", null, "Size"),
-                el("th", null, "Archived At"),
-              ),
-            ),
-            el(
-              "tbody",
-              null,
-              grouped[stem].map((it) =>
                 el(
                   "tr",
-                  { dataset: { file: it.filename ?? "" } },
-                  el("td", { class: "record-id" }, it.filename ?? ""),
-                  el("td", null, el("span", { class: "pill" }, it.artifact_kind ?? "")),
-                  el("td", null, `${Number(it.size_bytes).toLocaleString()} B`),
-                  el("td", { class: "muted-note" }, it.archived_at || "—"),
+                  null,
+                  el("th", null, "Filename"),
+                  el("th", null, "Kind"),
+                  el("th", null, "Size"),
+                  el("th", null, "Archived At"),
+                ),
+              ),
+              el(
+                "tbody",
+                null,
+                grouped[stem].map((it) =>
+                  el(
+                    "tr",
+                    { dataset: { file: it.filename ?? "" } },
+                    el("td", { class: "record-id" }, it.filename ?? ""),
+                    el("td", null, el("span", { class: "pill" }, it.artifact_kind ?? "")),
+                    el("td", null, `${Number(it.size_bytes).toLocaleString()} B`),
+                    el("td", { class: "muted-note" }, it.archived_at || "—"),
+                  ),
                 ),
               ),
             ),
@@ -963,7 +1035,7 @@ export async function renderArchiveView(container) {
     el(
       "div",
       { class: "studio-grid" },
-      el("div", { style: "display:flex; flex-direction:column; gap:10px;" }, stemCards),
+      el("div", { style: "display:flex; flex-direction:column; gap:10px; min-width:0;" }, stemCards),
       el(
         "div",
         { class: "meta-card", id: "archive-detail-pane" },

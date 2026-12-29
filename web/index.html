@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>knowgraph-app — Read-Only Knowledge Graph Explorer</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f172a'/%3E%3Ccircle cx='10' cy='11' r='3.5' fill='%2338bdf8'/%3E%3Ccircle cx='22' cy='10' r='3.5' fill='%23a78bfa'/%3E%3Ccircle cx='16' cy='22' r='3.5' fill='%2322d3ee'/%3E%3Cpath d='M12.5 11L19.5 10.2M11.5 13.8L14.8 19.3M20.6 13L17.3 19.3' stroke='%2394a3b8' stroke-width='1.8'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/static/css/styles.css" />
@@ -32,11 +32,12 @@
     </div>
 
     <div class="topbar-right">
-      <button type="button" class="btn btn-sm mobile-only" id="btn-toggle-sidebar" aria-expanded="false" aria-controls="left-sidebar" title="Toggle controls drawer">
+      <button type="button" class="btn btn-sm panel-toggle-btn" id="btn-toggle-sidebar" aria-expanded="false" aria-controls="left-sidebar" title="Toggle controls panel">
         Controls
       </button>
-      <button type="button" class="btn btn-sm mobile-only" id="btn-toggle-inspector" aria-expanded="false" aria-controls="right-inspector" title="Toggle inspector drawer">
-        Inspector
+      <button type="button" class="btn btn-sm panel-toggle-btn" id="btn-toggle-inspector" aria-expanded="false" aria-controls="right-inspector" title="Toggle inspector panel">
+        <span>Inspector</span>
+        <span class="toggle-badge hidden" id="inspector-selection-badge" aria-hidden="true"></span>
       </button>
       <button class="search-trigger" id="open-search-btn" title="Cross-graph BM25 Search (Ctrl+K)">
         <span>Search all graphs...</span>
@@ -63,6 +64,7 @@
       <span id="drift-banner-text"></span>
     </div>
     <div class="drift-banner-actions">
+      <button type="button" class="btn btn-xs drift-banner-toggle" id="drift-banner-toggle" aria-expanded="true" title="Toggle live deltas details">Compact</button>
       <button type="button" class="btn btn-xs" id="drift-banner-refresh" title="Check for updated graphs and deltas">Refresh Deltas</button>
       <button type="button" class="btn-link" id="drift-banner-audit">View Audit</button>
     </div>
@@ -149,12 +151,17 @@
     <section class="viewport">
       <div id="canvas-stage" class="canvas-stage">
         <div id="cy" class="cy-container"></div>
-        <div id="canvas-truncation-hud" class="canvas-truncation-hud hidden" role="status" aria-live="polite" style="position:absolute; top:12px; left:12px; z-index:10; display:flex; align-items:center; gap:8px; background:rgba(17,24,39,0.92); border:1px solid rgba(251,191,36,0.45); color:var(--warn); border-radius:8px; padding:6px 10px; font-family:var(--mono); font-size:11px; backdrop-filter:blur(6px);">
+        <div id="canvas-truncation-hud" class="canvas-truncation-hud hidden" role="status" aria-live="polite">
           <span id="canvas-truncation-text"></span>
           <button type="button" class="btn btn-xs" id="btn-truncation-rank" title="Switch hub ranking between degree and PageRank">Rank: degree</button>
           <button type="button" class="btn btn-xs" id="btn-truncation-full" title="Load all nodes without top-K truncation">Load Full</button>
         </div>
         <div class="canvas-hud" id="canvas-hud"></div>
+        <button type="button" class="selection-chip hidden" id="canvas-selection-chip" aria-label="Open inspector for selected item">
+          <span class="selection-chip-dot" aria-hidden="true"></span>
+          <span class="selection-chip-label" id="canvas-selection-chip-label"></span>
+          <span class="selection-chip-cta">Inspect</span>
+        </button>
       </div>
 
       <div id="secondary-view" class="secondary-view hidden"></div>
@@ -178,7 +185,7 @@
   </main>
 
   <!-- Global Ctrl+K BM25 Search Modal -->
-  <dialog class="modal-backdrop hidden" id="search-modal" aria-label="Global cross-graph search">
+  <dialog class="modal-backdrop hidden" id="search-modal" closedby="any" aria-label="Global cross-graph search">
     <div class="modal-card">
       <div class="modal-header">
         <input type="text" id="global-search-input" class="modal-search-input" placeholder="Search nodes, edges, conflicts, properties across all graphs (BM25 full-text search)..." autocomplete="off" />

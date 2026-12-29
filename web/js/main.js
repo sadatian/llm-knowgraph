@@ -17,6 +17,7 @@ import {
   renderMetaGraph,
   renderOverviewSupergraph,
   renderSubgraph,
+  resizeActiveCanvas,
   runDynamicLayout,
   setRendererPreference,
   switchPresetLayout,
@@ -47,6 +48,90 @@ const largeGraphState = {
   rank: "degree",
   maxNodes: LARGE_GRAPH_TOP_K,
 };
+
+const drawerMq =
+  typeof window.matchMedia === "function"
+    ? window.matchMedia("(max-width: 960px), (max-height: 500px) and (max-width: 1024px)")
+    : null;
+const shortLandscapeMq =
+  typeof window.matchMedia === "function" ? window.matchMedia("(max-height: 500px)") : null;
+const tabletLandscapeMq =
+  typeof window.matchMedia === "function"
+    ? window.matchMedia("(min-width: 961px) and (max-width: 1280px) and (min-height: 501px)")
+    : null;
+const compactTabletMq =
+  typeof window.matchMedia === "function"
+    ? window.matchMedia("(min-width: 961px) and (max-width: 1120px) and (min-height: 501px)")
+    : null;
+
+let _activeDrawer = null;
+let _userOpenedInspectorInCompactTablet = false;
+let _userExpandedDriftBanner = false;
+let _activeSelectionInfo = null;
+let _canvasResizeRaf = null;
+
+function scheduleCanvasResize() {
+  if (_canvasResizeRaf !== null) {
+    cancelAnimationFrame(_canvasResizeRaf);
+  }
+  _canvasResizeRaf = requestAnimationFrame(() => {
+    _canvasResizeRaf = null;
+    resizeActiveCanvas();
+  });
+}
+
+function isInspectorVisible() {
+  if (drawerMq?.matches) {
+    return _activeDrawer === "inspector";
+  }
+  if (tabletLandscapeMq?.matches) {
+    const workspaceEl = document.querySelector(".workspace");
+    return !workspaceEl?.classList.contains("inspector-collapsed");
+  }
+  return true;
+}
+
+function formatSelectionChipLabel(info) {
+  const raw = String(info?.label || "").trim();
+  if (!raw) return "Selection";
+  if (raw.length <= 28) return raw;
+  return `${raw.slice(0, 27)}…`;
+}
+
+function syncSelectionAffordance(selectionInfo = undefined) {
+  if (selectionInfo !== undefined) {
+    _activeSelectionInfo = selectionInfo;
+  }
+  const hasSelection = Boolean(_activeSelectionInfo);
+  const inspectorHidden = !isInspectorVisible();
+  const isCanvasView = appState.view === "meta" || appState.view === "overview" || appState.view === "graph";
+
+  const showBadge = hasSelection && inspectorHidden;
+  const inspectorToggleBtn = document.getElementById("btn-toggle-inspector");
+  const badgeEl = document.getElementById("inspector-selection-badge");
+  inspectorToggleBtn?.classList.toggle("has-selection", showBadge);
+  badgeEl?.classList.toggle("hidden", !showBadge);
+
+  const showChip = hasSelection && inspectorHidden && isCanvasView;
+  const chipEl = document.getElementById("canvas-selection-chip");
+  const chipLabelEl = document.getElementById("canvas-selection-chip-label");
+  chipEl?.classList.toggle("hidden", !showChip);
+  if (chipLabelEl) {
+    chipLabelEl.textContent = showChip ? formatSelectionChipLabel(_activeSelectionInfo) : "";
+  }
+}
+
+function syncDriftBannerCompact() {
+  const banner = document.getElementById("drift-banner");
+  const toggleBtn = document.getElementById("drift-banner-toggle");
+  if (!banner) return;
+  const shouldCompact = Boolean(shortLandscapeMq?.matches) && !_userExpandedDriftBanner;
+  banner.classList.toggle("is-compact", shouldCompact);
+  if (toggleBtn) {
+    toggleBtn.textContent = shouldCompact ? "Details" : "Compact";
+    toggleBtn.setAttribute("aria-expanded", String(!shouldCompact));
+  }
+}
 
 function getKnownNodeCountForOverview() {
   const kpiTotal = Number(appState.meta?.kpis?.total_nodes);
@@ -187,10 +272,12 @@ function updateDriftBanner(meta) {
     text.textContent = `Serving live graphs/ + deltas/ (index.json behind) — ${summary}`;
     banner.classList.remove("hidden");
     document.body.classList.add("has-drift");
+    syncDriftBannerCompact();
   } else {
     banner.classList.add("hidden");
     document.body.classList.remove("has-drift");
   }
+  scheduleCanvasResize();
 }
 
 function syncModeToggleUI() {
@@ -288,6 +375,10 @@ async function openGraph(slug, { focusId = null, recordType = "node" } = {}) {
 async function handleInspectRecord(slug, recordId, recordType, slimData) {
   appState.selectedRecordId = recordId;
   appState.selectedRecordType = recordType;
+  syncSelectionAffordance({
+    label: String(slimData?.label || slimData?.rel || recordId || ""),
+    type: recordType || "node",
+  });
   syncHash();
   await inspectRecord(slug, recordId, recordType, slimData, {
     onJumpXref: (targetGraph, targetNode) => openGraph(targetGraph, { focusId: targetNode, recordType: "node" }),
@@ -411,6 +502,7 @@ async function switchView(viewName) {
   if (!isCanvas) {
     updateTruncationHud(null);
   }
+  syncSelectionAffordance();
   syncHash();
 
   try {
@@ -454,6 +546,7 @@ async function switchView(viewName) {
           });
           canvasStage.classList.remove("hidden");
           secondary.classList.add("hidden");
+          syncSelectionAffordance();
           syncHash();
           updateGraphKpis(snapshotProj);
           renderSubgraph(snapshotProj);
@@ -580,18 +673,34 @@ async function runGlobalSearch() {
 }
 
 function bindEvents() {
-  const mobileMq = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 960px)") : null;
+  const workspaceEl = document.querySelector(".workspace");
   const sidebarEl = document.getElementById("left-sidebar");
   const inspectorEl = document.getElementById("right-inspector");
   const backdropEl = document.getElementById("drawer-backdrop");
   const sidebarToggleBtn = document.getElementById("btn-toggle-sidebar");
   const inspectorToggleBtn = document.getElementById("btn-toggle-inspector");
-  let activeDrawer = null;
+  const selectionChipBtn = document.getElementById("canvas-selection-chip");
+  const driftBannerToggleBtn = document.getElementById("drift-banner-toggle");
+
+  const syncPanelToggleAria = () => {
+    if (drawerMq?.matches) {
+      sidebarToggleBtn?.setAttribute("aria-expanded", String(_activeDrawer === "sidebar"));
+      inspectorToggleBtn?.setAttribute("aria-expanded", String(_activeDrawer === "inspector"));
+    } else if (tabletLandscapeMq?.matches) {
+      const sidebarCollapsed = Boolean(workspaceEl?.classList.contains("sidebar-collapsed"));
+      const inspectorCollapsed = Boolean(workspaceEl?.classList.contains("inspector-collapsed"));
+      sidebarToggleBtn?.setAttribute("aria-expanded", String(!sidebarCollapsed));
+      inspectorToggleBtn?.setAttribute("aria-expanded", String(!inspectorCollapsed));
+    } else {
+      sidebarToggleBtn?.setAttribute("aria-expanded", "true");
+      inspectorToggleBtn?.setAttribute("aria-expanded", "true");
+    }
+  };
 
   const setMobileDrawer = (which) => {
-    const isMobile = mobileMq ? mobileMq.matches : false;
-    const next = isMobile ? which : null;
-    activeDrawer = next;
+    const isDrawerMode = drawerMq ? drawerMq.matches : false;
+    const next = isDrawerMode ? which : null;
+    _activeDrawer = next;
 
     const sidebarOpen = next === "sidebar";
     const inspectorOpen = next === "inspector";
@@ -619,30 +728,103 @@ function bindEvents() {
     if (backdropEl) {
       backdropEl.classList.toggle("hidden", !next);
     }
-    sidebarToggleBtn?.setAttribute("aria-expanded", String(sidebarOpen));
-    inspectorToggleBtn?.setAttribute("aria-expanded", String(inspectorOpen));
+    syncPanelToggleAria();
+    syncSelectionAffordance();
   };
 
   const closeMobileDrawers = () => {
-    const prev = activeDrawer;
+    const prev = _activeDrawer;
     setMobileDrawer(null);
     if (prev === "sidebar") sidebarToggleBtn?.focus();
     else if (prev === "inspector") inspectorToggleBtn?.focus();
   };
 
+  const openInspectorPanel = () => {
+    if (drawerMq?.matches) {
+      setMobileDrawer("inspector");
+    } else if (tabletLandscapeMq?.matches && workspaceEl) {
+      workspaceEl.classList.remove("inspector-collapsed");
+      _userOpenedInspectorInCompactTablet = true;
+      syncPanelToggleAria();
+      syncSelectionAffordance();
+      scheduleCanvasResize();
+    }
+  };
+
+  const applyResponsiveLayoutState = () => {
+    if (drawerMq?.matches) {
+      workspaceEl?.classList.remove("sidebar-collapsed", "inspector-collapsed");
+    } else {
+      if (_activeDrawer) {
+        setMobileDrawer(null);
+      }
+      if (tabletLandscapeMq?.matches) {
+        if (compactTabletMq?.matches && !_userOpenedInspectorInCompactTablet) {
+          workspaceEl?.classList.add("inspector-collapsed");
+        }
+      } else {
+        // Widening above 1280px restores full 3-column desktop seamlessly
+        workspaceEl?.classList.remove("sidebar-collapsed", "inspector-collapsed");
+        _userOpenedInspectorInCompactTablet = false;
+      }
+    }
+    if (!shortLandscapeMq?.matches) {
+      _userExpandedDriftBanner = false;
+    }
+    syncDriftBannerCompact();
+    syncPanelToggleAria();
+    syncSelectionAffordance();
+    scheduleCanvasResize();
+  };
+
   sidebarToggleBtn?.addEventListener("click", () => {
-    setMobileDrawer(activeDrawer === "sidebar" ? null : "sidebar");
+    if (drawerMq?.matches) {
+      setMobileDrawer(_activeDrawer === "sidebar" ? null : "sidebar");
+    } else if (tabletLandscapeMq?.matches && workspaceEl) {
+      workspaceEl.classList.toggle("sidebar-collapsed");
+      syncPanelToggleAria();
+      scheduleCanvasResize();
+    }
   });
   inspectorToggleBtn?.addEventListener("click", () => {
-    setMobileDrawer(activeDrawer === "inspector" ? null : "inspector");
+    if (drawerMq?.matches) {
+      setMobileDrawer(_activeDrawer === "inspector" ? null : "inspector");
+    } else if (tabletLandscapeMq?.matches && workspaceEl) {
+      const nowCollapsed = workspaceEl.classList.toggle("inspector-collapsed");
+      if (compactTabletMq?.matches) {
+        _userOpenedInspectorInCompactTablet = !nowCollapsed;
+      }
+      syncPanelToggleAria();
+      syncSelectionAffordance();
+      scheduleCanvasResize();
+    }
   });
+  selectionChipBtn?.addEventListener("click", openInspectorPanel);
+  driftBannerToggleBtn?.addEventListener("click", () => {
+    const banner = document.getElementById("drift-banner");
+    if (!banner) return;
+    const isNowCompact = banner.classList.toggle("is-compact");
+    _userExpandedDriftBanner = !isNowCompact;
+    driftBannerToggleBtn.textContent = isNowCompact ? "Details" : "Compact";
+    driftBannerToggleBtn.setAttribute("aria-expanded", String(!isNowCompact));
+    scheduleCanvasResize();
+  });
+
   document.getElementById("sidebar-close")?.addEventListener("click", closeMobileDrawers);
   document.getElementById("inspector-drawer-close")?.addEventListener("click", closeMobileDrawers);
   backdropEl?.addEventListener("click", closeMobileDrawers);
-  mobileMq?.addEventListener?.("change", () => {
-    setMobileDrawer(null);
-    requestAnimationFrame(() => getCy()?.resize());
-  });
+
+  const onLayoutMqChange = () => {
+    if (!drawerMq?.matches) {
+      setMobileDrawer(null);
+    }
+    applyResponsiveLayoutState();
+  };
+  drawerMq?.addEventListener?.("change", onLayoutMqChange);
+  shortLandscapeMq?.addEventListener?.("change", onLayoutMqChange);
+  tabletLandscapeMq?.addEventListener?.("change", onLayoutMqChange);
+  compactTabletMq?.addEventListener?.("change", onLayoutMqChange);
+  applyResponsiveLayoutState();
 
   document.getElementById("brand-home")?.addEventListener("click", () => {
     setMobileDrawer(null);
@@ -655,6 +837,7 @@ function bindEvents() {
   document.getElementById("inspector-close")?.addEventListener("click", () => {
     appState.selectedRecordId = null;
     clearInspector();
+    syncSelectionAffordance(null);
     syncHash();
   });
 
@@ -794,6 +977,7 @@ function bindEvents() {
       const workspace = await loadLocalKnowledgeGraphsWorkspace(handle);
       setLocalModeProvider(workspace);
       clearInspector();
+      syncSelectionAffordance(null);
       appState.selectedRecordId = null;
       appState.activeSlug = null;
       appState.currentSkeleton = null;
@@ -946,7 +1130,10 @@ function bindEvents() {
       e.preventDefault();
       openModal();
     } else if (e.key === "Escape") {
-      if (activeDrawer) closeMobileDrawers();
+      if (_activeDrawer) {
+        closeMobileDrawers();
+        return;
+      }
       closeModal();
       clearHighlights();
     } else {
@@ -974,6 +1161,7 @@ function bindEvents() {
 async function loadWorkspaceData() {
   setLocalModeProvider(null);
   clearInspector();
+  syncSelectionAffordance(null);
   appState.selectedRecordId = null;
   appState.activeSlug = null;
   appState.currentSkeleton = null;
@@ -1023,7 +1211,13 @@ async function bootstrap() {
   initCanvas({
     onOpenGraph: (slug) => openGraph(slug),
     onInspectRecord: handleInspectRecord,
-    onInspectHub: (hub) => renderHubInspector(hub, (slug) => openGraph(slug)),
+    onInspectHub: (hub) => {
+      syncSelectionAffordance({
+        label: String(hub?.title || hub?.id || "_meta"),
+        type: "hub",
+      });
+      renderHubInspector(hub, (slug) => openGraph(slug));
+    },
     onExpandEgo: handleExpandEgo,
   });
   bindEvents();

@@ -913,6 +913,184 @@ async function runSuite() {
       );
     });
 
+    // -----------------------------------------------------------------------
+    // 7. Single-page responsive, size-adaptive & orientation-flip matrix
+    // -----------------------------------------------------------------------
+    await runTest("7. Responsive multi-viewport & orientation-flip matrix (zero reload)", async () => {
+      await cdp.send("Page.navigate", { url: `${baseUrl}/` });
+      await cdp.waitFor(
+        `document.querySelectorAll('#graph-selector option').length >= 2 && document.getElementById('cache-telemetry')?.textContent?.includes('Cache:')`,
+        { timeoutMs: 15000, label: "app bootstrap for responsive matrix" },
+      );
+
+      // Mark page with a sentinel to prove zero reloads happen across all resizes/rotations
+      await cdp.evalJs(`window.__kgResponsiveNoReloadSentinel = "alive"`);
+
+      const matrix = [
+        { name: "phone-portrait-360", width: 360, height: 800, dpr: 3, mobile: true, drawer: true, shortLandscape: false },
+        { name: "phone-portrait-390", width: 390, height: 844, dpr: 3, mobile: true, drawer: true, shortLandscape: false },
+        { name: "phone-landscape-844x390", width: 844, height: 390, dpr: 3, mobile: true, drawer: true, shortLandscape: true },
+        { name: "tablet-portrait-768", width: 768, height: 1024, dpr: 2, mobile: true, drawer: true, shortLandscape: false },
+        { name: "tablet-portrait-820", width: 820, height: 1180, dpr: 2, mobile: true, drawer: true, shortLandscape: false },
+        { name: "tablet-landscape-1024", width: 1024, height: 768, dpr: 2, mobile: false, drawer: false, tabletLandscape: true, autoCollapsedInspector: true },
+        { name: "tablet-landscape-1180", width: 1180, height: 820, dpr: 2, mobile: false, drawer: false, tabletLandscape: true, autoCollapsedInspector: false },
+        { name: "desktop-1280", width: 1280, height: 800, dpr: 1, mobile: false, drawer: false, tabletLandscape: true },
+        { name: "desktop-1440", width: 1440, height: 900, dpr: 2, mobile: false, drawer: false, wideDesktop: true },
+        { name: "ultrawide-2560", width: 2560, height: 1440, dpr: 2, mobile: false, drawer: false, wideDesktop: true },
+      ];
+
+      try {
+        for (const vp of matrix) {
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: vp.width,
+            height: vp.height,
+            deviceScaleFactor: vp.dpr,
+            mobile: vp.mobile,
+          });
+          await cdp.evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+          const state = await cdp.evalJs(
+            `(() => {
+              const doc = document.documentElement;
+              const topbar = document.querySelector(".topbar");
+              const stage = document.getElementById("canvas-stage");
+              const ws = document.querySelector(".workspace");
+              const sbBtn = document.getElementById("btn-toggle-sidebar");
+              const inspBtn = document.getElementById("btn-toggle-inspector");
+              const sbBtnVis = sbBtn ? getComputedStyle(sbBtn).display !== "none" : false;
+              const inspBtnVis = inspBtn ? getComputedStyle(inspBtn).display !== "none" : false;
+              return {
+                sentinel: window.__kgResponsiveNoReloadSentinel,
+                scrollW: doc.scrollWidth,
+                clientW: doc.clientWidth,
+                topbarH: topbar ? Math.round(topbar.getBoundingClientRect().height) : 0,
+                stageW: stage ? Math.round(stage.getBoundingClientRect().width) : 0,
+                stageH: stage ? Math.round(stage.getBoundingClientRect().height) : 0,
+                sbBtnVis,
+                inspBtnVis,
+                sidebarCollapsed: ws ? ws.classList.contains("sidebar-collapsed") : false,
+                inspectorCollapsed: ws ? ws.classList.contains("inspector-collapsed") : false,
+              };
+            })()`,
+          );
+
+          assert.equal(state.sentinel, "alive", `${vp.name}: unexpected page reload`);
+          assert.ok(
+            state.scrollW <= state.clientW + 1,
+            `${vp.name}: horizontal page overflow (${state.scrollW} > ${state.clientW})`,
+          );
+          assert.ok(state.stageW > 200, `${vp.name}: canvas stage width too small (${state.stageW})`);
+          assert.ok(state.stageH > 200, `${vp.name}: canvas stage height too small (${state.stageH})`);
+
+          if (vp.shortLandscape) {
+            assert.ok(
+              state.topbarH <= 52,
+              `${vp.name}: topbar too tall in short landscape (${state.topbarH}px)`,
+            );
+            assert.ok(
+              state.stageH >= 260,
+              `${vp.name}: canvas stage height starved in short landscape (${state.stageH}px)`,
+            );
+          }
+          if (vp.drawer || vp.tabletLandscape) {
+            assert.equal(state.sbBtnVis, true, `${vp.name}: Controls toggle should be visible`);
+            assert.equal(state.inspBtnVis, true, `${vp.name}: Inspector toggle should be visible`);
+          }
+          if (vp.autoCollapsedInspector) {
+            assert.equal(
+              state.inspectorCollapsed,
+              true,
+              `${vp.name}: inspector should auto-collapse on 1024px tablet landscape`,
+            );
+          }
+          if (vp.wideDesktop) {
+            assert.equal(state.sidebarCollapsed, false, `${vp.name}: sidebar should be docked on wide desktop`);
+            assert.equal(state.inspectorCollapsed, false, `${vp.name}: inspector should be docked on wide desktop`);
+          }
+        }
+
+        // Verify drawer open/close & all views + modals on phone portrait (390x844) and short landscape (844x390)
+        for (const vp of [
+          { name: "phone-portrait-390", width: 390, height: 844, dpr: 3, mobile: true },
+          { name: "phone-landscape-844x390", width: 844, height: 390, dpr: 3, mobile: true },
+        ]) {
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: vp.width,
+            height: vp.height,
+            deviceScaleFactor: vp.dpr,
+            mobile: vp.mobile,
+          });
+          await cdp.evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+          // Drawer open & Escape close
+          const drawerRes = await cdp.evalJs(
+            `(() => {
+              document.getElementById("btn-toggle-sidebar").click();
+              const sb = document.getElementById("left-sidebar");
+              const open = sb.classList.contains("drawer-open");
+              const rect = sb.getBoundingClientRect();
+              return { open, width: Math.round(rect.width), height: Math.round(rect.height) };
+            })()`,
+          );
+          assert.equal(drawerRes.open, true, `${vp.name}: controls drawer did not open`);
+          assert.ok(drawerRes.width <= vp.width, `${vp.name}: drawer wider than viewport`);
+          await cdp.send("Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: "Escape",
+            code: "Escape",
+            windowsVirtualKeyCode: 27,
+          });
+          await cdp.waitFor(
+            `!document.getElementById("left-sidebar").classList.contains("drawer-open")`,
+            { timeoutMs: 5000, label: `${vp.name} drawer Escape close` },
+          );
+
+          // Audit every secondary view for zero horizontal page overflow
+          for (const view of ["overview", "table", "deltas", "audit", "schema", "archive", "delta-studio"]) {
+            await cdp.evalJs(
+              `document.querySelector('.nav-btn[data-view="${view}"]')?.click()`,
+            );
+            await cdp.evalJs(`new Promise((r) => setTimeout(r, 120))`);
+            const ov = await cdp.evalJs(
+              `({ scrollW: document.documentElement.scrollWidth, clientW: document.documentElement.clientWidth })`,
+            );
+            assert.ok(
+              ov.scrollW <= ov.clientW + 1,
+              `${vp.name} view=${view}: horizontal overflow (${ov.scrollW} > ${ov.clientW})`,
+            );
+          }
+
+          // Search modal bounds check
+          const searchRect = await cdp.evalJs(
+            `(() => {
+              document.getElementById("open-search-btn").click();
+              const card = document.querySelector("#search-modal .modal-card");
+              const r = card.getBoundingClientRect();
+              document.getElementById("close-search-btn").click();
+              return { w: Math.round(r.width), h: Math.round(r.height), bottom: Math.round(r.bottom) };
+            })()`,
+          );
+          assert.ok(searchRect.w <= vp.width + 1, `${vp.name}: search modal wider than viewport`);
+          assert.ok(searchRect.bottom <= vp.height + 2, `${vp.name}: search modal clipped vertically`);
+
+          // Google Drive modal bounds check
+          const gdRect = await cdp.evalJs(
+            `(() => {
+              document.getElementById("gdrive-btn").click();
+              const dlg = document.getElementById("gdrive-dialog");
+              const r = dlg.getBoundingClientRect();
+              document.getElementById("gdrive-close-btn").click();
+              return { w: Math.round(r.width), h: Math.round(r.height), bottom: Math.round(r.bottom) };
+            })()`,
+          );
+          assert.ok(gdRect.w <= vp.width + 1, `${vp.name}: gdrive modal wider than viewport`);
+          assert.ok(gdRect.bottom <= vp.height + 2, `${vp.name}: gdrive modal clipped vertically`);
+        }
+      } finally {
+        await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+      }
+    });
+
     const passed = results.filter((r) => r.status === "PASS").length;
     const skipped = results.filter((r) => r.status === "SKIP").length;
     const failed = results.filter((r) => r.status === "FAIL").length;

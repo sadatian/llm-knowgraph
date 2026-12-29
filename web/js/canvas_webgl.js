@@ -289,14 +289,23 @@ export class WebGLGraphRenderer {
     this._locs = {};
     this._buffers = {};
     this._resizeObserver = null;
+    this._lastDpr = 0;
     this._isDragging = false;
     this._lastX = 0;
     this._lastY = 0;
+    this._activePointers = new Map();
+    this._hadMultiTouch = false;
+    this._pointerMaxMove = 0;
 
     this._onMouseDown = this._handleMouseDown.bind(this);
     this._onMouseMove = this._handleMouseMove.bind(this);
     this._onMouseUp = this._handleMouseUp.bind(this);
     this._onWheel = this._handleWheel.bind(this);
+    this._onPointerDown = this._handlePointerDown.bind(this);
+    this._onPointerMove = this._handlePointerMove.bind(this);
+    this._onPointerUp = this._handlePointerUp.bind(this);
+    this._onPointerCancel = this._handlePointerCancel.bind(this);
+    this._onWindowResize = this._handleWindowResize.bind(this);
 
     if (typeof document === "undefined" || !target) {
       return;
@@ -382,14 +391,21 @@ export class WebGLGraphRenderer {
     if (typeof ResizeObserver !== "undefined") {
       this._resizeObserver = new ResizeObserver(() => {
         if (!this._destroyed) {
-          this._syncSize();
-          this.render();
+          this.resize();
         }
       });
       this._resizeObserver.observe(this._canvas);
     }
+    if (typeof window !== "undefined") {
+      window.addEventListener("resize", this._onWindowResize);
+    }
 
     if (options.enableInteractions !== false) {
+      this._canvas.style.touchAction = "none";
+      this._canvas.addEventListener("pointerdown", this._onPointerDown);
+      this._canvas.addEventListener("pointermove", this._onPointerMove);
+      this._canvas.addEventListener("pointerup", this._onPointerUp);
+      this._canvas.addEventListener("pointercancel", this._onPointerCancel);
       this._canvas.addEventListener("mousedown", this._onMouseDown);
       window.addEventListener("mousemove", this._onMouseMove);
       window.addEventListener("mouseup", this._onMouseUp);
@@ -1145,6 +1161,27 @@ export class WebGLGraphRenderer {
   }
 
   /**
+   * Synchronize backing buffer sizes (including devicePixelRatio changes) and repaint.
+   */
+  resize() {
+    if (!this.isSupported()) return;
+    this._syncSize();
+    this.render();
+  }
+
+  /**
+   * Return hit-test tolerances adapted to pointer coarseness.
+   * @param {string} [pointerType="mouse"]
+   * @returns {{nodeRadiusPx: number, edgeTolerancePx: number}}
+   */
+  getPickTolerance(pointerType = "mouse") {
+    if (pointerType === "touch") {
+      return { nodeRadiusPx: 24, edgeTolerancePx: 14 };
+    }
+    return { nodeRadiusPx: 16, edgeTolerancePx: 8 };
+  }
+
+  /**
    * Release WebGL resources, remove listeners, and detach owned canvases.
    */
   destroy() {
@@ -1158,13 +1195,19 @@ export class WebGLGraphRenderer {
     }
 
     if (this._canvas) {
+      this._canvas.removeEventListener("pointerdown", this._onPointerDown);
+      this._canvas.removeEventListener("pointermove", this._onPointerMove);
+      this._canvas.removeEventListener("pointerup", this._onPointerUp);
+      this._canvas.removeEventListener("pointercancel", this._onPointerCancel);
       this._canvas.removeEventListener("mousedown", this._onMouseDown);
       this._canvas.removeEventListener("wheel", this._onWheel);
     }
     if (typeof window !== "undefined") {
+      window.removeEventListener("resize", this._onWindowResize);
       window.removeEventListener("mousemove", this._onMouseMove);
       window.removeEventListener("mouseup", this._onMouseUp);
     }
+    this._activePointers.clear();
 
     if (this._gl) {
       const gl = this._gl;
@@ -1214,17 +1257,170 @@ export class WebGLGraphRenderer {
     const dpr = (typeof window !== "undefined" && window.devicePixelRatio) || 1;
     const targetW = Math.max(1, Math.round((this._canvas.clientWidth || 1) * dpr));
     const targetH = Math.max(1, Math.round((this._canvas.clientHeight || 1) * dpr));
-    if (this._canvas.width !== targetW || this._canvas.height !== targetH) {
+    const dprChanged = dpr !== this._lastDpr;
+    this._lastDpr = dpr;
+    if (dprChanged || this._canvas.width !== targetW || this._canvas.height !== targetH) {
       this._canvas.width = targetW;
       this._canvas.height = targetH;
     }
-    if (this._labelCanvas && (this._labelCanvas.width !== targetW || this._labelCanvas.height !== targetH)) {
+    if (
+      this._labelCanvas &&
+      (dprChanged || this._labelCanvas.width !== targetW || this._labelCanvas.height !== targetH)
+    ) {
       this._labelCanvas.width = targetW;
       this._labelCanvas.height = targetH;
     }
   }
 
+  _handleWindowResize() {
+    if (this._destroyed || !this.isSupported()) return;
+    const dpr = (typeof window !== "undefined" && window.devicePixelRatio) || 1;
+    if (dpr !== this._lastDpr) {
+      this.resize();
+    }
+  }
+
+  _handlePointerDown(event) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (this._activePointers.size === 0) {
+      this._hadMultiTouch = false;
+      this._pointerMaxMove = 0;
+    }
+    this._activePointers.set(event.pointerId, {
+      x: event.clientX,
+      y: event.clientY,
+      startX: event.clientX,
+      startY: event.clientY,
+      pointerType: event.pointerType || "mouse",
+    });
+    if (this._activePointers.size >= 2) {
+      this._hadMultiTouch = true;
+    }
+    this._isDragging = false;
+    try {
+      this._canvas?.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Ignore synthetic PointerEvents without active browser capture state
+    }
+  }
+
+  _handlePointerMove(event) {
+    const prev = this._activePointers.get(event.pointerId);
+    if (!prev) return;
+
+    const moveFromStart = Math.hypot(event.clientX - prev.startX, event.clientY - prev.startY);
+    if (moveFromStart > this._pointerMaxMove) {
+      this._pointerMaxMove = moveFromStart;
+    }
+
+    if (this._activePointers.size === 1) {
+      const dx = event.clientX - prev.x;
+      const dy = event.clientY - prev.y;
+      prev.x = event.clientX;
+      prev.y = event.clientY;
+      if (dx !== 0 || dy !== 0) {
+        this._panX += dx;
+        this._panY += dy;
+        this.render();
+      }
+      return;
+    }
+
+    if (this._activePointers.size === 2 && this._canvas) {
+      const entries = Array.from(this._activePointers.entries());
+      const [idA, ptA] = entries[0];
+      const [idB, ptB] = entries[1];
+
+      const prevMx = (ptA.x + ptB.x) * 0.5;
+      const prevMy = (ptA.y + ptB.y) * 0.5;
+      const prevDist = Math.hypot(ptB.x - ptA.x, ptB.y - ptA.y);
+
+      prev.x = event.clientX;
+      prev.y = event.clientY;
+
+      const currA = idA === event.pointerId ? prev : ptA;
+      const currB = idB === event.pointerId ? prev : ptB;
+      const currMx = (currA.x + currB.x) * 0.5;
+      const currMy = (currA.y + currB.y) * 0.5;
+      const currDist = Math.hypot(currB.x - currA.x, currB.y - currA.y);
+
+      const rect = this._canvas.getBoundingClientRect();
+      const prevLocalX = prevMx - rect.left;
+      const prevLocalY = prevMy - rect.top;
+      const currLocalX = currMx - rect.left;
+      const currLocalY = currMy - rect.top;
+
+      if (prevDist > 1e-3 && currDist > 1e-3) {
+        const factor = currDist / prevDist;
+        const nextZoom = clamp(this._zoom * factor, this._minZoom, this._maxZoom);
+        const scale = nextZoom / this._zoom;
+        this._panX = currLocalX - (prevLocalX - this._panX) * scale;
+        this._panY = currLocalY - (prevLocalY - this._panY) * scale;
+        this._zoom = nextZoom;
+      } else {
+        this._panX += currLocalX - prevLocalX;
+        this._panY += currLocalY - prevLocalY;
+      }
+      this.render();
+      return;
+    }
+
+    prev.x = event.clientX;
+    prev.y = event.clientY;
+  }
+
+  _handlePointerUp(event) {
+    const prev = this._activePointers.get(event.pointerId);
+    if (!prev) return;
+    const totalMove = Math.max(
+      this._pointerMaxMove,
+      Math.hypot(event.clientX - prev.startX, event.clientY - prev.startY)
+    );
+    const wasTap = !this._hadMultiTouch && this._activePointers.size === 1 && totalMove < 8;
+    const pointerType = prev.pointerType || event.pointerType || "mouse";
+
+    this._activePointers.delete(event.pointerId);
+    try {
+      this._canvas?.releasePointerCapture?.(event.pointerId);
+    } catch {
+      // Ignore synthetic PointerEvents
+    }
+    if (this._activePointers.size === 0) {
+      this._hadMultiTouch = false;
+      this._pointerMaxMove = 0;
+    }
+
+    if (wasTap && this._canvas && typeof CustomEvent === "function") {
+      const tol = this.getPickTolerance(pointerType);
+      const detail = {
+        clientX: event.clientX,
+        clientY: event.clientY,
+        pointerType,
+        nodeRadiusPx: tol.nodeRadiusPx,
+        edgeTolerancePx: tol.edgeTolerancePx,
+      };
+      if (typeof this._options?.onTap === "function") {
+        this._options.onTap(detail);
+      }
+      this._canvas.dispatchEvent(new CustomEvent("knowgraph:tap", { detail }));
+    }
+  }
+
+  _handlePointerCancel(event) {
+    this._activePointers.delete(event.pointerId);
+    if (this._activePointers.size === 0) {
+      this._hadMultiTouch = false;
+      this._pointerMaxMove = 0;
+    }
+    try {
+      this._canvas?.releasePointerCapture?.(event.pointerId);
+    } catch {
+      // Ignore
+    }
+  }
+
   _handleMouseDown(event) {
+    if (this._activePointers.size > 0) return;
     if (event.button !== 0) return;
     this._isDragging = true;
     this._lastX = event.clientX;
@@ -1232,7 +1428,7 @@ export class WebGLGraphRenderer {
   }
 
   _handleMouseMove(event) {
-    if (!this._isDragging) return;
+    if (!this._isDragging || this._activePointers.size > 0) return;
     const dx = event.clientX - this._lastX;
     const dy = event.clientY - this._lastY;
     this._lastX = event.clientX;
