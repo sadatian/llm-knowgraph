@@ -6,8 +6,11 @@
 pub mod compiler;
 pub mod delta_studio;
 pub mod models;
+pub mod record_ext;
 #[cfg(feature = "wasm")]
 pub mod wasm;
+
+pub use record_ext::RecordExt;
 
 /// Crate name exposed to host environments.
 pub const CORE_NAME: &str = "knowgraph-core";

@@ -89,3 +89,11 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           working-directory: rust
+      - name: Install cargo-deny and cargo-machete
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-machete
+      - name: Supply-chain policy check (cargo-deny)
+        run: cargo deny --manifest-path rust/Cargo.toml check
+      - name: Unused dependency check (cargo-machete)
+        run: cargo machete rust

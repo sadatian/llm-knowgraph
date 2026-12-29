@@ -319,6 +319,38 @@ impl CompiledStore {
         self.search_index.search(query)
     }
 
+    /// Extracts an ego subgraph around `node_id` for `slug` in the given `mode` (`"folded"` or `"canonical"`).
+    /// Returns `None` if `slug` does not exist in this store.
+    pub fn ego(&self, slug: &str, mode: &str, node_id: &str, hops: usize) -> Option<Value> {
+        let entry = self.slugs.get(slug)?;
+        let mdata = if mode == "canonical" {
+            &entry.canonical
+        } else {
+            &entry.folded
+        };
+        Some(crate::engine::analytics::extract_ego(mdata, node_id, hops))
+    }
+
+    /// Finds the shortest path between `source_id` and `target_id` for `slug` in the given `mode`.
+    /// Returns `None` if `slug` does not exist in this store.
+    pub fn shortest_path(
+        &self,
+        slug: &str,
+        mode: &str,
+        source_id: &str,
+        target_id: &str,
+    ) -> Option<Value> {
+        let entry = self.slugs.get(slug)?;
+        let mdata = if mode == "canonical" {
+            &entry.canonical
+        } else {
+            &entry.folded
+        };
+        Some(crate::engine::analytics::find_shortest_path(
+            mdata, source_id, target_id,
+        ))
+    }
+
     pub fn get_etag(
         &self,
         slug: Option<&str>,
