@@ -9,7 +9,8 @@ services:
     runtime: docker
     dockerfilePath: ./Dockerfile
     healthCheckPath: /healthz
-    autoDeploy: true
+    # Deploy only when explicitly triggered (manual / API / CLI)
+    autoDeployTrigger: 'off'
     envVars:
       - key: KNOWGRAPH_ENV
         value: production
@@ -28,6 +29,13 @@ services:
       # Render sits behind a managed HTTPS reverse proxy that sets X-Forwarded-For
       - key: KNOWGRAPH_TRUST_PROXY
         value: "true"
+      # Dev-specific Render deployment password gate (HTTP Basic Auth, password = KNOWGRAPH_PASS).
+      # Only set KNOWGRAPH_DEV_PASSWORD_GATE="true" for dev-specific Render deployments;
+      # keep "false" (or unset) for local, production, and non-dev deployments.
+      - key: KNOWGRAPH_DEV_PASSWORD_GATE
+        value: "true"
+      - key: KNOWGRAPH_PASS
+        sync: false
       # Default: Multi-tenant Google OAuth (per-user login & folder picker).
       # For single-tenant headless mode instead, set KNOWGRAPH_REQUIRE_AUTH="false",
       # supply KNOWGRAPH_GDRIVE_TOKEN_JSON + KNOWGRAPH_GDRIVE_FOLDER_ID below, and

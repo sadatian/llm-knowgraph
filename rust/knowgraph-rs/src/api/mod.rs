@@ -6,14 +6,15 @@ pub mod routes;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{
-    self, HeaderName, HeaderValue, ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE,
-    COOKIE, ETAG, IF_NONE_MATCH, PRAGMA, RETRY_AFTER, VARY,
+    self, HeaderName, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING,
+    CONTENT_TYPE, COOKIE, ETAG, IF_NONE_MATCH, PRAGMA, RETRY_AFTER, VARY, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use base64::Engine as _;
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
@@ -22,6 +23,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 use tower::ServiceBuilder;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
@@ -331,6 +333,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             Arc::clone(&state),
             require_auth_middleware,
         ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            dev_password_gate_middleware,
+        ))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES));
 
     if !state.config.cors_origins.is_empty() {
@@ -350,6 +356,56 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     app.layer(middleware::from_fn(security_headers_middleware))
         .layer(middleware::from_fn(request_id_and_log_middleware))
         .with_state(state)
+}
+
+fn is_dev_password_gate_exempt(path: &str) -> bool {
+    matches!(path, "/healthz" | "/readyz")
+}
+
+fn verify_basic_password(headers: &HeaderMap, expected_password: &str) -> bool {
+    let Some(raw) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(encoded) = raw
+        .strip_prefix("Basic ")
+        .or_else(|| raw.strip_prefix("basic "))
+    else {
+        return false;
+    };
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
+        return false;
+    };
+    let Ok(credentials) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    let Some((_, password)) = credentials.split_once(':') else {
+        return false;
+    };
+    bool::from(password.as_bytes().ct_eq(expected_password.as_bytes()))
+}
+
+async fn dev_password_gate_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if state.config.dev_password_gate && !is_dev_password_gate_exempt(req.uri().path()) {
+        let Some(expected) = state.config.dev_password.as_deref() else {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Dev password gate is enabled but KNOWGRAPH_PASS is not configured",
+            );
+        };
+        if !verify_basic_password(req.headers(), expected) {
+            let mut resp = error_response(StatusCode::UNAUTHORIZED, "Password required");
+            resp.headers_mut().insert(
+                WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"KnowGraph Dev\", charset=\"UTF-8\""),
+            );
+            return resp;
+        }
+    }
+    next.run(req).await
 }
 
 async fn require_auth_middleware(
@@ -1045,5 +1101,112 @@ mod tests {
             resp_echo.headers().get("x-request-id").and_then(|v| v.to_str().ok()),
             Some("trace-42_ok")
         );
+    }
+
+    #[tokio::test]
+    async fn dev_password_gate_disabled_by_default() {
+        let cfg = AppConfig {
+            root: std::path::PathBuf::from("/nonexistent-passgate-off-root"),
+            ..AppConfig::default()
+        };
+        let state = init_app_state(cfg, false).await;
+        let app = create_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn dev_password_gate_enforces_password_and_exempts_probes() {
+        let cfg = AppConfig {
+            root: std::path::PathBuf::from("/nonexistent-passgate-on-root"),
+            dev_password_gate: true,
+            dev_password: Some("s3cr3t!".to_string()),
+            ..AppConfig::default()
+        };
+        let state = init_app_state(cfg, false).await;
+        let app = create_router(state);
+
+        // /healthz and /readyz remain exempt for Render probes
+        let hz = app
+            .clone()
+            .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(hz.status(), StatusCode::OK);
+
+        // Missing auth -> 401 + WWW-Authenticate
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert!(unauth.headers().contains_key(WWW_AUTHENTICATE));
+
+        // Wrong password -> 401
+        let bad_creds = base64::engine::general_purpose::STANDARD.encode("dev:wrong");
+        let wrong = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .header(AUTHORIZATION, format!("Basic {bad_creds}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        // Correct password (any username) -> 200
+        let good_creds = base64::engine::general_purpose::STANDARD.encode("dev:s3cr3t!");
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .header(AUTHORIZATION, format!("Basic {good_creds}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn dev_password_gate_fails_closed_when_password_missing() {
+        let cfg = AppConfig {
+            root: std::path::PathBuf::from("/nonexistent-passgate-misconfig-root"),
+            dev_password_gate: true,
+            dev_password: None,
+            ..AppConfig::default()
+        };
+        let state = init_app_state(cfg, false).await;
+        let app = create_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

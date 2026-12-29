@@ -84,6 +84,8 @@ pub struct AppConfig {
     pub trust_proxy: bool,
     pub mcp_token: Option<String>,
     pub metrics_token: Option<String>,
+    pub dev_password_gate: bool,
+    pub dev_password: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -128,6 +130,8 @@ impl Default for AppConfig {
             trust_proxy: false,
             mcp_token: None,
             metrics_token: None,
+            dev_password_gate: false,
+            dev_password: None,
         }
     }
 }
@@ -241,6 +245,10 @@ impl AppConfig {
 
         let mcp_token = env_non_empty("KNOWGRAPH_MCP_TOKEN");
         let metrics_token = env_non_empty("KNOWGRAPH_METRICS_TOKEN");
+        let dev_password_gate = env_non_empty("KNOWGRAPH_DEV_PASSWORD_GATE")
+            .and_then(|v| parse_bool_str(&v))
+            .unwrap_or(false);
+        let dev_password = env_non_empty("KNOWGRAPH_PASS");
 
         Self {
             root,
@@ -290,6 +298,8 @@ impl AppConfig {
             trust_proxy,
             mcp_token,
             metrics_token,
+            dev_password_gate,
+            dev_password,
         }
     }
 
