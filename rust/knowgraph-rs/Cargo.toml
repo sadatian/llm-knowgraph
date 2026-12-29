@@ -18,7 +18,7 @@ knowgraph-core = { path = "../knowgraph-core" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs"] }
 axum = { version = "0.8", features = ["query", "json"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["cors", "fs", "compression-br", "compression-gzip", "set-header"] }
+tower-http = { version = "0.7", features = ["cors", "fs", "compression-br", "compression-gzip", "set-header"] }
 http = "1"
 bytes = "1"
 
