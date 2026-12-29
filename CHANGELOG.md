@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Release notes are managed by [release-please](https://github.com/googleapis/release-please).
 
+## [4.2.0](https://github.com/sadatian/llm-knowgraph/compare/v4.1.0...v4.2.0) (2026-12-29)
+
+
+### Features
+
+* **render:** disable auto-deploy and add dev-only password gate ([20acea9](https://github.com/sadatian/llm-knowgraph/commit/20acea9a5a8e89c7a8fb8b20b5d52fcea9a0edaa))
+* **ui:** add responsive mobile drawers and calm live-deltas refresh banner ([dafeba8](https://github.com/sadatian/llm-knowgraph/commit/dafeba8f6cc09f8521afefb90d4d17c37a549443))
+* **ui:** complete orientation-aware size-adaptive single-page UI (WS-4.6) ([3cb32bd](https://github.com/sadatian/llm-knowgraph/commit/3cb32bd2852764c7d21732aa2be938754361e7b6))
+* **ui:** consolidate delta UI into Delta Studio and add collapsed tab info guides ([4bf4aa3](https://github.com/sadatian/llm-knowgraph/commit/4bf4aa38290dc20c173f22acddbe2790defb1afe))
+
+
+### Bug Fixes
+
+* **security:** harden dev password gate, HSTS, XFF rate limiting, and env docs ([8ffa092](https://github.com/sadatian/llm-knowgraph/commit/8ffa0928ee77fc36cd38ffd4cc9fab97bfafa0c9))
+
+
+### Documentation
+
+* **plan:** add Task 4.6.5 for delta consolidation and tab info guides ([fe11ae9](https://github.com/sadatian/llm-knowgraph/commit/fe11ae99befde32b45dc246fde9f44c25bb259f0))
+
 ## [4.1.0](https://github.com/sadatian/llm-knowgraph/compare/v4.0.0...v4.1.0) (2026-12-29)
 
 
