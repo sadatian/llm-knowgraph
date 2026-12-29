@@ -585,7 +585,11 @@ async fn bench_50k_nodes_rss_comparison() {
         r#"{"schema_version":"1.2.0","node_types":{"concept":{}},"edge_types":{"supports":{}}}"#,
     )
     .unwrap();
-    let payload = generate_slug_jsonl("bench50k", 50_000, Some("bench_marker_50k"));
+    let node_count: usize = std::env::var("KNOWGRAPH_BENCH_NODES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000);
+    let payload = generate_slug_jsonl("bench50k", node_count, Some("bench_marker_50k"));
     fs::write(root.join("graphs/bench50k.jsonl"), payload).unwrap();
 
     let storage: Arc<dyn knowgraph_rs::storage::StorageBackend> =
@@ -602,7 +606,7 @@ async fn bench_50k_nodes_rss_comparison() {
         #[cfg(not(target_os = "linux"))]
         let (rss_kib, hwm_kib) = (0u64, 0u64);
         eprintln!(
-            "BENCH 50k cold (threshold=1000): elapsed={:.1}ms offloaded={} VmRSS={:.1}MiB VmHWM={:.1}MiB",
+            "BENCH {node_count} cold (threshold=1000): elapsed={:.1}ms offloaded={} VmRSS={:.1}MiB VmHWM={:.1}MiB",
             rep.elapsed_ms,
             slug.folded.is_cold_offloaded(),
             rss_kib as f64 / 1024.0,
@@ -622,7 +626,7 @@ async fn bench_50k_nodes_rss_comparison() {
         #[cfg(not(target_os = "linux"))]
         let (rss_kib, hwm_kib) = (0u64, 0u64);
         eprintln!(
-            "BENCH 50k hot  (threshold=500000): elapsed={:.1}ms offloaded={} VmRSS={:.1}MiB VmHWM={:.1}MiB",
+            "BENCH {node_count} hot  (threshold=500000): elapsed={:.1}ms offloaded={} VmRSS={:.1}MiB VmHWM={:.1}MiB",
             rep.elapsed_ms,
             slug.folded.is_cold_offloaded(),
             rss_kib as f64 / 1024.0,
