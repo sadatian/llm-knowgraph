@@ -16,6 +16,7 @@
 5. **Pure Rust + static web:** Zero `.py` files anywhere in the repository.
 6. **Conventional Commits:** PR titles must follow Conventional Commits (`feat:`, `fix:`, `perf:`, `docs:`, `chore:`, `refactor:`, `test:`, `ci:`) for `commitlint` and `release-please`.
 7. **Lockstep versioning:** Keep `rust/Cargo.toml`, `docker-compose.yml`, and `deploy/cloud-run.yaml` version markers intact (`# x-release-please-version`).
+8. **Workstream-to-release alignment:** Tie Workstream IDs directly to their target SemVer release version (e.g., `WS-4.4` → `v4.4.0`, `WS-4.3.2` → `v4.3.2`, `WS-5.0` → `v5.0.0`).
 
 ## Review Focus Areas
 - Auth/security: fail-closed `/metrics` token, constant-time token comparisons, CSRF/Origin checks, path traversal guards on `/raw` & `/archive`.
