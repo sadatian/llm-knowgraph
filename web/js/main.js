@@ -14,6 +14,7 @@ import {
   LARGE_GRAPH_NODE_THRESHOLD,
   LARGE_GRAPH_TOP_K,
   mergeEgoExpansion,
+  refreshCanvasTheme,
   renderMetaGraph,
   renderOverviewSupergraph,
   renderSubgraph,
@@ -35,8 +36,11 @@ import {
   clearClientState,
   loadClientState,
   loadLocalDirHandle,
+  loadThemePreference,
   saveClientState,
   saveLocalDirHandle,
+  saveThemePreference,
+  THEME_STORAGE_KEY,
 } from "./persistence.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { initSourcesModal, openSourcesModal } from "./sources_modal.js";
@@ -62,6 +66,80 @@ const VALID_VIEWS = new Set([
 const VALID_LAYOUTS = new Set(["force", "hierarchical", "concentric"]);
 const VALID_RENDERERS = new Set(["auto", "canvas2d", "webgl"]);
 const VALID_MODES = new Set(["folded", "canonical"]);
+const THEME_CYCLE = ["system", "light", "dark"];
+const prefersLightMq =
+  typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-color-scheme: light)")
+    : null;
+
+let _currentThemePreference = loadThemePreference();
+
+function syncThemeToggleUi(pref) {
+  if (typeof document === "undefined") return;
+  const btn = document.getElementById("theme-toggle");
+  if (!btn) return;
+  btn.dataset.themeMode = pref;
+  btn.querySelector(".theme-icon-system")?.classList.toggle("hidden", pref !== "system");
+  btn.querySelector(".theme-icon-light")?.classList.toggle("hidden", pref !== "light");
+  btn.querySelector(".theme-icon-dark")?.classList.toggle("hidden", pref !== "dark");
+
+  const osMode = prefersLightMq?.matches ? "Light" : "Dark";
+  const label =
+    pref === "light"
+      ? "Theme: Light (click for Dark)"
+      : pref === "dark"
+        ? "Theme: Dark (click for System)"
+        : `Theme: System (auto — ${osMode}; click for Light)`;
+  btn.setAttribute("aria-label", label);
+  btn.setAttribute("title", label);
+}
+
+function applyThemePreference(pref, { persist = false, refreshCanvas = true } = {}) {
+  const normalized = THEME_CYCLE.includes(pref) ? pref : "system";
+  _currentThemePreference = persist ? saveThemePreference(normalized) : normalized;
+
+  if (typeof document !== "undefined") {
+    const root = document.documentElement;
+    if (normalized === "light" || normalized === "dark") {
+      root.dataset.theme = normalized;
+    } else {
+      delete root.dataset.theme;
+    }
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) {
+      meta.setAttribute("content", normalized === "system" ? "light dark" : normalized);
+    }
+  }
+
+  syncThemeToggleUi(_currentThemePreference);
+  if (refreshCanvas) {
+    refreshCanvasTheme();
+  }
+}
+
+function cycleThemePreference() {
+  const idx = THEME_CYCLE.indexOf(_currentThemePreference);
+  const next = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length];
+  applyThemePreference(next, { persist: true, refreshCanvas: true });
+}
+
+// Apply persisted theme immediately on module load for zero-flash startup
+applyThemePreference(_currentThemePreference, { persist: false, refreshCanvas: false });
+
+prefersLightMq?.addEventListener?.("change", () => {
+  if (_currentThemePreference === "system") {
+    syncThemeToggleUi("system");
+    refreshCanvasTheme();
+  }
+});
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e) => {
+    if (e.key === THEME_STORAGE_KEY) {
+      applyThemePreference(loadThemePreference(), { persist: false, refreshCanvas: true });
+    }
+  });
+}
 
 let _reloadRequiresToken = false;
 let _runGraphRefresh = null;
@@ -856,6 +934,9 @@ function bindEvents() {
   tabletLandscapeMq?.addEventListener?.("change", onLayoutMqChange);
   compactTabletMq?.addEventListener?.("change", onLayoutMqChange);
   applyResponsiveLayoutState();
+
+  syncThemeToggleUi(_currentThemePreference);
+  document.getElementById("theme-toggle")?.addEventListener("click", cycleThemePreference);
 
   document.getElementById("brand-home")?.addEventListener("click", () => {
     setMobileDrawer(null);

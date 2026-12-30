@@ -99,6 +99,132 @@ export function getActiveRendererType() {
   return activeRenderer;
 }
 
+function isLightThemeActive() {
+  if (typeof document !== "undefined") {
+    const explicit = document.documentElement?.dataset?.theme;
+    if (explicit === "light") return true;
+    if (explicit === "dark") return false;
+  }
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return window.matchMedia("(prefers-color-scheme: light)").matches;
+  }
+  return false;
+}
+
+function getCanvasThemePalette() {
+  if (isLightThemeActive()) {
+    return {
+      isLight: true,
+      bgHex: "#f4f7fb",
+      hubBg: "#ffffff",
+      hubBorder: "#0284c7",
+      hubText: "#0f172a",
+      clusterBg: "#e2e8f0",
+      clusterBorder: "#94a3b8",
+      clusterText: "#334155",
+      nodeText: "#0f172a",
+      nodeOutline: "#f8fafc",
+      edgeLine: "#64748b",
+      edgeText: "#334155",
+      edgeTextBg: "#f8fafc",
+      selectedColor: "#0f172a",
+      hoverEdgeColor: "rgba(2, 132, 199, 0.9)",
+      hoverRingColor: "rgba(2, 132, 199, 0.95)",
+      hoverTextColor: "#0369a1",
+      hubLabelColor: "#0f172a",
+      labelOutlineColor: "rgba(248, 250, 252, 0.94)",
+      labelPillBg: "rgba(255, 255, 255, 0.94)",
+      labelPillText: "#0f172a",
+      deltaConflictText: "#dc2626",
+      deltaUpdatedText: "#b45309",
+      deltaAddedText: "#15803d",
+    };
+  }
+  return {
+    isLight: false,
+    bgHex: "#0b1120",
+    hubBg: "#1e293b",
+    hubBorder: "#38bdf8",
+    hubText: "#f8fafc",
+    clusterBg: "#111827",
+    clusterBorder: "#334155",
+    clusterText: "#94a3b8",
+    nodeText: "#e2e8f0",
+    nodeOutline: "#0b1120",
+    edgeLine: "#64748b",
+    edgeText: "#94a3b8",
+    edgeTextBg: "#0b1120",
+    selectedColor: "#ffffff",
+    hoverEdgeColor: "rgba(56, 189, 248, 0.85)",
+    hoverRingColor: "rgba(56, 189, 248, 0.9)",
+    hoverTextColor: "#38bdf8",
+    hubLabelColor: "#e2e8f0",
+    labelOutlineColor: "rgba(11, 17, 32, 0.92)",
+    labelPillBg: "rgba(11, 17, 32, 0.9)",
+    labelPillText: "#f8fafc",
+    deltaConflictText: "#fca5a5",
+    deltaUpdatedText: "#fcd34d",
+    deltaAddedText: "#86efac",
+  };
+}
+
+function buildThemeCytoscapeOverrides(palette) {
+  return [
+    {
+      selector: "node.meta-hub",
+      style: {
+        "background-color": palette.hubBg,
+        "border-color": palette.hubBorder,
+        color: palette.hubText,
+      },
+    },
+    {
+      selector: "node.cluster-box",
+      style: {
+        "background-color": palette.clusterBg,
+        "border-color": palette.clusterBorder,
+        color: palette.clusterText,
+      },
+    },
+    {
+      selector: "node.kg-node",
+      style: {
+        color: palette.nodeText,
+        "text-outline-color": palette.nodeOutline,
+      },
+    },
+    {
+      selector: "edge",
+      style: {
+        color: palette.edgeText,
+        "text-background-color": palette.edgeTextBg,
+      },
+    },
+    {
+      selector: ":selected",
+      style: {
+        "border-color": palette.selectedColor,
+        "line-color": palette.selectedColor,
+        "target-arrow-color": palette.selectedColor,
+      },
+    },
+  ];
+}
+
+export function refreshCanvasTheme() {
+  const palette = getCanvasThemePalette();
+  if (cy) {
+    cy.style([
+      ...buildCytoscapeStyle(appState.schema),
+      ...DELTA_PREVIEW_DIFF_STYLES,
+      ...buildThemeCytoscapeOverrides(palette),
+    ]).update();
+  }
+  if (webglRenderer) {
+    webglRenderer.setTheme(palette);
+  }
+}
+
 function getAdaptiveFitPadding() {
   const container = document.getElementById("cy");
   const w = container?.clientWidth || (typeof window !== "undefined" ? window.innerWidth : 800) || 800;
@@ -392,8 +518,10 @@ function mountWebGL(graphState) {
   replaceChildrenSafe(container);
 
   const t0 = performance.now();
+  const palette = getCanvasThemePalette();
   const renderer = new WebGLGraphRenderer(container, {
-    backgroundColor: "#0b1120",
+    backgroundColor: palette.bgHex,
+    theme: palette,
     enableInteractions: true,
   });
   if (!renderer.isSupported()) {
@@ -615,7 +743,11 @@ function mountCy(elements, { hideEdgesOnViewport = false, fallbackReason = "" } 
   cy = window.cytoscape({
     container,
     elements,
-    style: [...buildCytoscapeStyle(appState.schema), ...DELTA_PREVIEW_DIFF_STYLES],
+    style: [
+      ...buildCytoscapeStyle(appState.schema),
+      ...DELTA_PREVIEW_DIFF_STYLES,
+      ...buildThemeCytoscapeOverrides(getCanvasThemePalette()),
+    ],
     layout: { name: "preset", fit: true, padding: getAdaptiveFitPadding() },
     textureOnViewport: true,
     hideEdgesOnViewport,

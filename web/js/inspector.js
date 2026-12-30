@@ -150,7 +150,7 @@ export async function renderHubInspector(hub, onOpenGraph) {
         "div",
         { class: "btn-row", style: "margin-top:6px;" },
         el("button", { class: "btn btn-primary btn-sm", id: "btn-open-hub-graph" }, "Open Subgraph"),
-        el("button", { class: "btn btn-xs", id: "btn-load-hub-raw" }, "View Raw _meta")
+        el("button", { class: "btn btn-sm", id: "btn-load-hub-raw" }, "View Raw _meta")
       ),
       el("div", { id: "hub-meta-extra" }),
       el("div", { id: "hub-raw-slot" })

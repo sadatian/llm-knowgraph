@@ -243,7 +243,21 @@ export class WebGLGraphRenderer {
    */
   constructor(target, options = {}) {
     this._options = options;
-    this._bgColor = parseColor(options.backgroundColor, DEFAULT_BG_COLOR);
+    this._theme = {
+      hoverEdgeColor: "rgba(56, 189, 248, 0.85)",
+      hoverRingColor: "rgba(56, 189, 248, 0.9)",
+      hoverTextColor: "#38bdf8",
+      selectedColor: "#ffffff",
+      hubLabelColor: "#e2e8f0",
+      labelOutlineColor: "rgba(11, 17, 32, 0.92)",
+      labelPillBg: "rgba(11, 17, 32, 0.9)",
+      labelPillText: "#f8fafc",
+      deltaConflictText: "#fca5a5",
+      deltaUpdatedText: "#fcd34d",
+      deltaAddedText: "#86efac",
+      ...(options.theme || {}),
+    };
+    this._bgColor = parseColor(options.backgroundColor || this._theme.bgHex, DEFAULT_BG_COLOR);
     this._minZoom = Number.isFinite(options.minZoom) ? options.minZoom : 0.05;
     this._maxZoom = Number.isFinite(options.maxZoom) ? options.maxZoom : 12.0;
 
@@ -967,9 +981,10 @@ export class WebGLGraphRenderer {
     const preview = this._deltaPreview;
 
     // Highlight hovered/selected edge
+    const theme = this._theme;
     const edgeTargets = [
-      { id: this._hoveredId, color: "rgba(56, 189, 248, 0.85)", width: 2.5 },
-      { id: this._selectedId, color: "#ffffff", width: 3.0 },
+      { id: this._hoveredId, color: theme.hoverEdgeColor, width: 2.5 },
+      { id: this._selectedId, color: theme.selectedColor, width: 3.0 },
     ];
     for (const et of edgeTargets) {
       if (!et.id) continue;
@@ -1043,7 +1058,7 @@ export class WebGLGraphRenderer {
         ctx.save();
         ctx.beginPath();
         ctx.arc(sx, sy, r + 3.5, 0, Math.PI * 2);
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.9)";
+        ctx.strokeStyle = theme.hoverRingColor;
         ctx.lineWidth = 2;
         ctx.stroke();
         ctx.restore();
@@ -1058,7 +1073,7 @@ export class WebGLGraphRenderer {
         ctx.save();
         ctx.beginPath();
         ctx.arc(sx, sy, r + 3.5, 0, Math.PI * 2);
-        ctx.strokeStyle = "#ffffff";
+        ctx.strokeStyle = theme.selectedColor;
         ctx.lineWidth = 2.5;
         ctx.stroke();
         ctx.restore();
@@ -1074,16 +1089,16 @@ export class WebGLGraphRenderer {
       candidates.push({ node, color, priority });
     };
 
-    if (this._hoveredId) pushNode(this._nodesById.get(this._hoveredId), "#38bdf8", 3);
-    if (this._selectedId) pushNode(this._nodesById.get(this._selectedId), "#ffffff", 2);
+    if (this._hoveredId) pushNode(this._nodesById.get(this._hoveredId), theme.hoverTextColor, 3);
+    if (this._selectedId) pushNode(this._nodesById.get(this._selectedId), theme.selectedColor, 2);
     if (preview) {
-      for (const id of preview.conflict) pushNode(this._nodesById.get(id), "#fca5a5", 2);
-      for (const id of preview.updated) pushNode(this._nodesById.get(id), "#fcd34d", 2);
-      for (const id of preview.added) pushNode(this._nodesById.get(id), "#86efac", 2);
+      for (const id of preview.conflict) pushNode(this._nodesById.get(id), theme.deltaConflictText, 2);
+      for (const id of preview.updated) pushNode(this._nodesById.get(id), theme.deltaUpdatedText, 2);
+      for (const id of preview.added) pushNode(this._nodesById.get(id), theme.deltaAddedText, 2);
     }
     const maxHubInspect = Math.min(this._hubOrder.length, 320);
     for (let i = 0; i < maxHubInspect; i++) {
-      pushNode(this._hubOrder[i], "#e2e8f0", 1);
+      pushNode(this._hubOrder[i], theme.hubLabelColor, 1);
     }
 
     ctx.textAlign = "center";
@@ -1134,7 +1149,7 @@ export class WebGLGraphRenderer {
       placed.push(box);
       drawn += 1;
 
-      ctx.strokeStyle = "rgba(11, 17, 32, 0.92)";
+      ctx.strokeStyle = theme.labelOutlineColor;
       ctx.lineWidth = 3.5;
       ctx.strokeText(label, sx, ly);
       ctx.fillStyle = color;
@@ -1151,13 +1166,25 @@ export class WebGLGraphRenderer {
         const text = truncateLabel(activeEdge.rel, 28);
         ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
         const tw = ctx.measureText(text).width;
-        ctx.fillStyle = "rgba(11, 17, 32, 0.9)";
+        ctx.fillStyle = theme.labelPillBg;
         ctx.fillRect(mx - tw * 0.5 - 4, my - 7, tw + 8, 14);
-        ctx.fillStyle = this._hoveredId === activeEdge.id ? "#38bdf8" : "#f8fafc";
+        ctx.fillStyle = this._hoveredId === activeEdge.id ? theme.hoverTextColor : theme.labelPillText;
         ctx.textBaseline = "middle";
         ctx.fillText(text, mx, my);
       }
     }
+  }
+
+  /**
+   * Update theme colors (background clear color + 2D overlay palette) and repaint.
+   */
+  setTheme(theme = {}) {
+    if (!theme || typeof theme !== "object") return;
+    this._theme = { ...this._theme, ...theme };
+    if (theme.bgHex || theme.backgroundColor) {
+      this._bgColor = parseColor(theme.backgroundColor || theme.bgHex, this._bgColor);
+    }
+    this.render();
   }
 
   /**

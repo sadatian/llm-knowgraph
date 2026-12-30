@@ -2,7 +2,7 @@
 
 - **Document Version:** `4.0.0` (Post-`v3.0.0` GA Roadmap — Executed)
 - **Date:** 2026-12-29
-- **Status:** `[IN PROGRESS — WS-4.1–4.8 SHIPPED (v4.0.0–v4.3.1); WS-4.4 PLANNED FOR v4.4.0]`
+- **Status:** `[COMPLETED — WS-4.1–4.8 & WS-4.4 SHIPPED (v4.0.0–v4.4.0)]`
 - **Versioning Governance:** Follows **Semantic Versioning 2.0.0 + Conventional Commits 1.0.0** established at `v3.0.0` GA. **Starting with `v4.4.0`, Workstream IDs are tied 1:1 to their target SemVer release version** (e.g., `WS-4.4` → `v4.4.0`, `WS-4.4.1` → `v4.4.1`, `WS-5.0` → `v5.0.0`).
 - **Inputs:**
   - Master Combined Ledger: [`docs/red-team-remediations-combined.md`](./red-team-remediations-combined.md)
@@ -28,7 +28,7 @@ Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x
 | **P3** | **WS-4.6** *(Done)* | Single-Page, Fully Size-Adaptive & Orientation-Aware UI/UX (Phone, Tablet, Foldable, Desktop) | `UX-4.6` | `feat` | `v4.2.0` |
 | **P3** | **WS-4.7** *(Done)* | Client-Side State, Local Handle & Source Session Persistence (`localStorage` + `IndexedDB`) | `UX-4.7` | `fix` / `chore` | `v4.2.1` |
 | **P3** | **WS-4.8** *(Done)* | Multi-Source Graph Loader (GitHub Repo, Local Directory, ZIP Archive, File Upload & Google Drive) | `UX-4.8` | `feat` | `v4.3.0` |
-| **P3 (Next)** | **WS-4.4 (`v4.4.0`)** | **Visual Alignment & Sizing Audit + Adaptive Light/Dark/System Theming** | `UX-4.4.0` | `feat` / `fix` | **`v4.4.0`** |
+| **P3** | **WS-4.4 (`v4.4.0`)** *(Done)* | **Visual Alignment & Sizing Audit + Adaptive Light/Dark/System Theming** | `UX-4.4.0` | `feat` / `fix` | **`v4.4.0`** |
 
 ```mermaid
 flowchart LR

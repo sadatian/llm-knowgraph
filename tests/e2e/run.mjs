@@ -1339,6 +1339,207 @@ async function runSuite() {
       assert.equal(zipResult.httpRequests, 0, "Expected zero HTTP requests during ZIP WASM compilation");
     });
 
+    // Test 10: WS-4.4.1 Inspector header alignment & sizing across desktop, tablet, and phone
+    await runTest("10. Inspector header alignment & zero overflow (WS-4.4.1)", async () => {
+      const viewports = [
+        { name: "desktop-1440", width: 1440, height: 900, dpr: 1, mobile: false, drawer: false },
+        { name: "tablet-portrait-768", width: 768, height: 1024, dpr: 2, mobile: true, drawer: true },
+        { name: "phone-portrait-390", width: 390, height: 844, dpr: 3, mobile: true, drawer: true },
+      ];
+
+      try {
+        for (const vp of viewports) {
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: vp.width,
+            height: vp.height,
+            deviceScaleFactor: vp.dpr,
+            mobile: vp.mobile,
+          });
+          await cdp.evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+          if (vp.drawer) {
+            await cdp.evalJs(`(() => {
+              const insp = document.getElementById("right-inspector");
+              if (!insp.classList.contains("drawer-open")) {
+                document.getElementById("btn-toggle-inspector")?.click();
+              }
+            })()`);
+            await cdp.waitFor(
+              `document.getElementById("right-inspector")?.classList.contains("drawer-open")`,
+              { timeoutMs: 5000, label: `${vp.name}: inspector drawer opened` },
+            );
+            await cdp.evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+          }
+
+          const metrics = await cdp.evalJs(`(() => {
+            const header = document.querySelector("#right-inspector .inspector-header");
+            const title = document.getElementById("inspector-title");
+            const clearBtn = document.getElementById("inspector-close");
+            const closeBtn = document.getElementById("inspector-drawer-close");
+            const rectOf = (el) => {
+              if (!el) return null;
+              const cs = getComputedStyle(el);
+              if (cs.display === "none" || cs.visibility === "hidden") return null;
+              const r = el.getBoundingClientRect();
+              return {
+                left: r.left,
+                right: r.right,
+                top: r.top,
+                bottom: r.bottom,
+                width: r.width,
+                height: r.height,
+                midY: r.top + r.height / 2,
+              };
+            };
+            return {
+              headerRect: rectOf(header),
+              headerScrollW: header ? header.scrollWidth : 0,
+              headerClientW: header ? header.clientWidth : 0,
+              titleRect: rectOf(title),
+              clearRect: rectOf(clearBtn),
+              closeRect: rectOf(closeBtn),
+            };
+          })()`);
+
+          assert.ok(metrics.headerRect, `${vp.name}: .inspector-header not visible`);
+          assert.ok(metrics.titleRect, `${vp.name}: #inspector-title not visible`);
+          assert.ok(metrics.clearRect, `${vp.name}: #inspector-close (Clear) not visible`);
+          assert.ok(
+            metrics.headerScrollW <= metrics.headerClientW + 1,
+            `${vp.name}: inspector header overflow (${metrics.headerScrollW} > ${metrics.headerClientW})`,
+          );
+          assert.ok(
+            Math.abs(metrics.titleRect.midY - metrics.clearRect.midY) <= 2,
+            `${vp.name}: title and Clear button vertical centers misaligned (${metrics.titleRect.midY.toFixed(1)} vs ${metrics.clearRect.midY.toFixed(1)})`,
+          );
+          assert.ok(
+            metrics.clearRect.right <= metrics.headerRect.right + 1,
+            `${vp.name}: Clear button clipped on right`,
+          );
+
+          if (vp.drawer) {
+            assert.ok(metrics.closeRect, `${vp.name}: #inspector-drawer-close (Close) not visible in drawer mode`);
+            assert.ok(
+              Math.abs(metrics.clearRect.height - metrics.closeRect.height) <= 1,
+              `${vp.name}: Clear and Close heights differ (${metrics.clearRect.height.toFixed(1)} vs ${metrics.closeRect.height.toFixed(1)})`,
+            );
+            assert.ok(
+              Math.abs(metrics.clearRect.midY - metrics.closeRect.midY) <= 2,
+              `${vp.name}: Clear and Close vertical centers misaligned (${metrics.clearRect.midY.toFixed(1)} vs ${metrics.closeRect.midY.toFixed(1)})`,
+            );
+            assert.ok(
+              metrics.closeRect.right <= metrics.headerRect.right + 1,
+              `${vp.name}: Close button clipped on right`,
+            );
+            await cdp.evalJs(`document.getElementById("inspector-drawer-close")?.click()`);
+            await cdp.waitFor(
+              `!document.getElementById("right-inspector")?.classList.contains("drawer-open")`,
+              { timeoutMs: 5000, label: `${vp.name}: inspector drawer closed` },
+            );
+          }
+        }
+      } finally {
+        await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+      }
+    });
+
+    // Test 11: WS-4.4.2 Adaptive Light/Dark/System theming & canvas parity
+    await runTest("11. Adaptive Light/Dark/System theming & canvas parity (WS-4.4.2)", async () => {
+      // Ensure clean default theme state before reload
+      await cdp.evalJs(`localStorage.removeItem("knowgraph_theme_v1")`);
+      await cdp.send("Page.reload");
+      await cdp.waitFor(
+        `document.querySelectorAll('#graph-selector option').length >= 2 && Boolean(document.getElementById('theme-toggle'))`,
+        { timeoutMs: 15000, label: "app reloaded with default theme" },
+      );
+
+      const readThemeState = () =>
+        cdp.evalJs(`(() => {
+          const btn = document.getElementById("theme-toggle");
+          const cs = getComputedStyle(document.documentElement);
+          return {
+            mode: btn?.dataset?.themeMode || null,
+            dataTheme: document.documentElement.dataset.theme ?? null,
+            stored: localStorage.getItem("knowgraph_theme_v1"),
+            ariaLabel: btn?.getAttribute("aria-label") || "",
+            title: btn?.getAttribute("title") || "",
+            sysVis: !btn?.querySelector(".theme-icon-system")?.classList.contains("hidden"),
+            lightVis: !btn?.querySelector(".theme-icon-light")?.classList.contains("hidden"),
+            darkVis: !btn?.querySelector(".theme-icon-dark")?.classList.contains("hidden"),
+            bg: cs.getPropertyValue("--bg").trim(),
+            canvasBg: cs.getPropertyValue("--canvas-bg").trim(),
+          };
+        })()`);
+
+      // 1. Default state: system
+      const initial = await readThemeState();
+      assert.equal(initial.mode, "system", "Default theme mode should be system");
+      assert.equal(initial.dataTheme, null, "documentElement.dataset.theme should be unset in system mode");
+      assert.equal(initial.stored, null, "knowgraph_theme_v1 should not be set in default system mode");
+      assert.equal(initial.sysVis, true, "System icon should be visible by default");
+      assert.equal(initial.lightVis, false, "Light icon should be hidden in system mode");
+      assert.equal(initial.darkVis, false, "Dark icon should be hidden in system mode");
+      assert.ok(initial.ariaLabel.includes("System"), `Expected System in aria-label, got: ${initial.ariaLabel}`);
+      assert.ok(initial.title.includes("System"), `Expected System in title, got: ${initial.title}`);
+
+      // 2. Click #theme-toggle -> light
+      await cdp.evalJs(`document.getElementById("theme-toggle").click()`);
+      const light = await readThemeState();
+      assert.equal(light.mode, "light", "First click should switch to light");
+      assert.equal(light.dataTheme, "light", "dataset.theme should be light");
+      assert.equal(light.stored, "light", "localStorage should persist light");
+      assert.equal(light.lightVis, true, "Light icon should be visible");
+      assert.equal(light.sysVis, false, "System icon should be hidden in light mode");
+      assert.equal(light.darkVis, false, "Dark icon should be hidden in light mode");
+      assert.ok(light.ariaLabel.includes("Light"), `Expected Light in aria-label, got: ${light.ariaLabel}`);
+
+      // 3. Reload and verify light theme persists
+      await cdp.send("Page.reload");
+      await cdp.waitFor(
+        `document.querySelectorAll('#graph-selector option').length >= 2 && document.documentElement.dataset.theme === "light"`,
+        { timeoutMs: 15000, label: "light theme persisted after reload" },
+      );
+      const afterReload = await readThemeState();
+      assert.equal(afterReload.mode, "light", "Reloaded mode should remain light");
+      assert.equal(afterReload.dataTheme, "light", "Reloaded dataset.theme should remain light");
+      assert.equal(afterReload.stored, "light", "Reloaded localStorage should remain light");
+
+      // 4. Click #theme-toggle -> dark
+      await cdp.evalJs(`document.getElementById("theme-toggle").click()`);
+      const dark = await readThemeState();
+      assert.equal(dark.mode, "dark", "Second click should switch to dark");
+      assert.equal(dark.dataTheme, "dark", "dataset.theme should be dark");
+      assert.equal(dark.stored, "dark", "localStorage should persist dark");
+      assert.equal(dark.darkVis, true, "Dark icon should be visible");
+      assert.equal(dark.lightVis, false, "Light icon should be hidden in dark mode");
+      assert.ok(dark.ariaLabel.includes("Dark"), `Expected Dark in aria-label, got: ${dark.ariaLabel}`);
+      assert.notEqual(dark.bg, light.bg, "Computed --bg should differ between light and dark themes");
+      assert.notEqual(dark.canvasBg, light.canvasBg, "Computed --canvas-bg should differ between light and dark themes");
+
+      // 5. Live canvas theme updates in Cytoscape & WebGL without errors
+      await cdp.evalJs(`document.querySelector('.nav-btn[data-view="graph"]').click()`);
+      await cdp.waitFor(`Boolean(document.querySelector('#cy canvas'))`, {
+        timeoutMs: 8000,
+        label: "Subgraph canvas rendered for theme parity",
+      });
+      await cdp.evalJs(`document.querySelector('#renderer-toggle button[data-renderer="webgl"]').click()`);
+      await cdp.waitFor(
+        `document.getElementById('renderer-status')?.textContent?.includes('WebGL') && Boolean(document.querySelector('#cy canvas.webgl-label-overlay'))`,
+        { timeoutMs: 8000, label: "WebGL renderer active for theme parity" },
+      );
+
+      // Cycle dark -> system -> light -> dark -> system while WebGL is active
+      await cdp.evalJs(`document.getElementById("theme-toggle").click()`); // -> system
+      await cdp.evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+      const backToSys = await readThemeState();
+      assert.equal(backToSys.mode, "system", "Third click should cycle back to system");
+      assert.equal(backToSys.dataTheme, null, "dataset.theme should be cleared in system mode");
+      assert.equal(backToSys.stored, null, "localStorage should be cleared in system mode");
+      assert.equal(backToSys.sysVis, true, "System icon should be visible after cycling back");
+
+      await cdp.evalJs(`document.querySelector('#renderer-toggle button[data-renderer="auto"]').click()`);
+    });
+
     const passed = results.filter((r) => r.status === "PASS").length;
     const skipped = results.filter((r) => r.status === "SKIP").length;
     const failed = results.filter((r) => r.status === "FAIL").length;

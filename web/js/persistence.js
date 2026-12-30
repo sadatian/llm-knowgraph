@@ -2,10 +2,38 @@
 // Hard invariant: NEVER store secrets, OAuth tokens, or passwords here.
 
 export const STORAGE_KEY = "knowgraph_client_state_v1";
+export const THEME_STORAGE_KEY = "knowgraph_theme_v1";
+const VALID_THEMES = new Set(["system", "light", "dark"]);
 const DB_NAME = "knowgraph_client_store";
 const DB_VERSION = 1;
 const STORE_NAME = "handles";
 const LOCAL_DIR_KEY = "last_local_dir";
+
+export function loadThemePreference() {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return "system";
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return raw && VALID_THEMES.has(raw) ? raw : "system";
+  } catch {
+    return "system";
+  }
+}
+
+export function saveThemePreference(pref) {
+  const normalized = VALID_THEMES.has(pref) ? pref : "system";
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      if (normalized === "system") {
+        window.localStorage.removeItem(THEME_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(THEME_STORAGE_KEY, normalized);
+      }
+    }
+  } catch {
+    // Ignore SecurityError / QuotaExceededError in restricted contexts
+  }
+  return normalized;
+}
 
 export function loadClientState() {
   try {
