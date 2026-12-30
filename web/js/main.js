@@ -207,11 +207,15 @@ function updateVersionBadge(health) {
   const raw = health?.version;
   if (!raw) return;
   const ver = String(raw).replace(/^v/i, "");
+  const brandVer = document.getElementById("brand-version");
+  if (brandVer) {
+    brandVer.textContent = `[v${ver}]`;
+  }
   const badge = document.getElementById("app-version");
   if (badge) {
-    badge.textContent = `READ-ONLY v${ver}`;
+    badge.textContent = "READ-ONLY";
   }
-  document.title = `knowgraph-app v${ver} — Read-Only Knowledge Graph Explorer`;
+  document.title = `knowgraph-app [v${ver}] — Read-Only Knowledge Graph Explorer`;
 }
 
 function updateCacheTelemetry(health) {
