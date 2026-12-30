@@ -2,7 +2,7 @@
 
 - **Document Version:** `4.0.0` (Post-`v3.0.0` GA Roadmap — Executed)
 - **Date:** 2026-12-30
-- **Status:** `[IN PROGRESS — WS-4.1–4.8, WS-4.4 & WS-4.5.0–4.5.2 SHIPPED (v4.0.0–v4.5.2); WS-4.5.3 PLANNED FOR v4.5.3]`
+- **Status:** `[COMPLETED — WS-4.1–4.8, WS-4.4 & WS-4.5.0–4.5.3 SHIPPED (v4.0.0–v4.5.3)]`
 - **Versioning Governance:** Follows **Semantic Versioning 2.0.0 + Conventional Commits 1.0.0** established at `v3.0.0` GA. **Starting with `v4.4.0`, Workstream IDs are tied 1:1 to their target SemVer release version** (e.g., `WS-4.4` → `v4.4.0`, `WS-4.5.0`–`WS-4.5.2` shipped together in `v4.5.2`, `WS-4.5.3` → `v4.5.3`, `WS-5.0` → `v5.0.0`).
 - **Inputs:**
   - Master Combined Ledger: [`docs/red-team-remediations-combined.md`](./red-team-remediations-combined.md)
@@ -32,7 +32,7 @@ Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x
 | **P3** | **WS-4.5.0** *(Done)* | **Unified Graph View (Meta-Graph + Big Image + Subgraph) with In-Canvas Mode Switcher** | `UX-4.5.0` | `feat` | **`v4.5.2`** |
 | **P3** | **WS-4.5.1** *(Done)* | **Unified Data Workspace (Table + Audit + Schema) with Sub-Tab Bar** | `UX-4.5.1` | `feat` | **`v4.5.2`** |
 | **P3** | **WS-4.5.2** *(Done)* | **Archive Consolidation into Delta Studio** | `UX-4.5.2` | `feat` (`Release-As: 4.5.2`) | **`v4.5.2`** |
-| **P3 (Next)** | **WS-4.5.3 (`v4.5.3`)** | **Segmented Tab Visual Polish & Dynamic Rolling Selection Indicator** | `UX-4.5.3` | `fix` (`Release-As: 4.5.3`) | **`v4.5.3`** |
+| **P3** | **WS-4.5.3 (`v4.5.3`)** *(Done)* | **Segmented Tab Visual Polish & Dynamic Rolling Selection Indicator** | `UX-4.5.3` | `fix` (`Release-As: 4.5.3`) | **`v4.5.3`** |
 
 ```mermaid
 flowchart LR

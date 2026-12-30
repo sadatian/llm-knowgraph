@@ -4,6 +4,7 @@ import { api } from "./api.js";
 import { applyDeltaPreviewDiff, clearDeltaPreviewDiff } from "./canvas.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { appState, DELTA_STUDIO_TABS } from "./state.js";
+import { initRollingTabIndicator, syncRollingTabIndicator } from "./tab_indicator.js";
 import { createTabInfoBlock } from "./tab_info.js";
 import { renderArchiveView } from "./views.js";
 
@@ -710,6 +711,7 @@ export async function renderDeltaStudioView(
   });
 
   replaceChildrenSafe(container, subtabBar, draftPanel, archivePanel);
+  initRollingTabIndicator(subtabBar);
 
   let archiveLoaded = false;
   let archiveLoading = null;
@@ -763,6 +765,7 @@ export async function renderDeltaStudioView(
     draftTabBtn.setAttribute("aria-selected", isDraft ? "true" : "false");
     archiveTabBtn.classList.toggle("active", !isDraft);
     archiveTabBtn.setAttribute("aria-selected", !isDraft ? "true" : "false");
+    syncRollingTabIndicator(subtabBar);
     draftPanel.hidden = !isDraft;
     archivePanel.hidden = isDraft;
     if (notify && typeof onTabChange === "function") {

@@ -1980,6 +1980,183 @@ async function runSuite() {
       }
     });
 
+    // Test 16: WS-4.5.3 Segmented Tab Visual Polish & Dynamic Rolling Selection Indicator
+    await runTest("16. WS-4.5.3 Segmented Tab Polish & Dynamic Rolling Selection Indicator", async () => {
+      const waitForIndicatorAligned = async (containerId, label) => {
+        await cdp.waitFor(
+          `(() => {
+            const c = document.getElementById(${JSON.stringify(containerId)});
+            if (!c || c.hidden || c.classList.contains("hidden")) return false;
+            const ind = c.querySelector(":scope > .tab-roll-indicator");
+            const active = c.querySelector('[role="tab"][aria-selected="true"]');
+            if (!ind || !active) return false;
+            const cs = getComputedStyle(ind);
+            if (parseFloat(cs.opacity) < 0.95) return false;
+            const ir = ind.getBoundingClientRect();
+            const ar = active.getBoundingClientRect();
+            if (ar.width <= 0 || ar.height <= 0) return false;
+            return (
+              Math.abs(ir.left - ar.left) <= 1.5 &&
+              Math.abs(ir.top - ar.top) <= 1.5 &&
+              Math.abs(ir.width - ar.width) <= 1.5 &&
+              Math.abs(ir.height - ar.height) <= 1.5
+            );
+          })()`,
+          { timeoutMs: 5000, label },
+        );
+      };
+
+      const viewports = [
+        { name: "desktop-1440x900", width: 1440, height: 900, mobile: false },
+        { name: "tablet-768x1024", width: 768, height: 1024, mobile: true },
+        { name: "phone-390x844", width: 390, height: 844, mobile: true },
+      ];
+      const themes = ["dark", "light"];
+
+      try {
+        await cdp.send("Page.navigate", { url: `${baseUrl}/#view=meta` });
+        await cdp.waitFor(
+          `document.querySelectorAll('#graph-selector option').length >= 2 && document.getElementById('graph-mode-meta-btn')?.classList.contains('active')`,
+          { timeoutMs: 12000, label: "Meta-Graph ready for WS-4.5.3" },
+        );
+
+        for (const theme of themes) {
+          await cdp.evalJs(`document.documentElement.setAttribute("data-theme", ${JSON.stringify(theme)})`);
+
+          for (const vp of viewports) {
+            await cdp.send("Emulation.setDeviceMetricsOverride", {
+              width: vp.width,
+              height: vp.height,
+              deviceScaleFactor: vp.mobile ? 2 : 1,
+              mobile: vp.mobile,
+            });
+            await new Promise((r) => setTimeout(r, 80));
+
+            // 1) Graph workspace: #main-nav + #canvas-mode-switcher
+            await cdp.evalJs(`document.getElementById("nav-graph-workspace-btn").click()`);
+            await cdp.evalJs(`document.getElementById("graph-mode-meta-btn").click()`);
+            await waitForIndicatorAligned("main-nav", `${theme}/${vp.name} #main-nav Graph`);
+            await waitForIndicatorAligned("canvas-mode-switcher", `${theme}/${vp.name} #canvas-mode-switcher Meta`);
+
+            // Check border-radius & zero ::after underline on #canvas-mode-switcher + #main-nav
+            const graphStyleCheck = await cdp.evalJs(`(() => {
+              const switcher = document.getElementById("canvas-mode-switcher");
+              const modeBtn = document.getElementById("graph-mode-meta-btn");
+              const navBtn = document.getElementById("nav-graph-workspace-btn");
+              const ind = switcher?.querySelector(":scope > .tab-roll-indicator");
+              return {
+                switcherRadius: switcher ? getComputedStyle(switcher).borderRadius : null,
+                modeBtnRadius: modeBtn ? getComputedStyle(modeBtn).borderRadius : null,
+                modeBtnAfter: modeBtn ? getComputedStyle(modeBtn, "::after").content : null,
+                navBtnRadius: navBtn ? getComputedStyle(navBtn).borderRadius : null,
+                indRadius: ind ? getComputedStyle(ind).borderRadius : null,
+              };
+            })()`);
+            assert.equal(
+              graphStyleCheck.switcherRadius,
+              "8px",
+              `${theme}/${vp.name}: .canvas-mode-switcher border-radius must be 8px (got ${graphStyleCheck.switcherRadius})`,
+            );
+            assert.equal(
+              graphStyleCheck.modeBtnRadius,
+              "6px",
+              `${theme}/${vp.name}: .canvas-mode-btn border-radius must be 6px (got ${graphStyleCheck.modeBtnRadius})`,
+            );
+            assert.equal(
+              graphStyleCheck.modeBtnAfter,
+              "none",
+              `${theme}/${vp.name}: active .canvas-mode-btn must have zero ::after underline (got ${graphStyleCheck.modeBtnAfter})`,
+            );
+            assert.equal(
+              graphStyleCheck.navBtnRadius,
+              "6px",
+              `${theme}/${vp.name}: .nav-btn border-radius must be 6px (got ${graphStyleCheck.navBtnRadius})`,
+            );
+            assert.equal(
+              graphStyleCheck.indRadius,
+              "6px",
+              `${theme}/${vp.name}: .tab-roll-indicator border-radius must be 6px (got ${graphStyleCheck.indRadius})`,
+            );
+
+            // Switch canvas mode: Meta-Graph -> Big Image
+            await cdp.evalJs(`document.getElementById("graph-mode-overview-btn").click()`);
+            await waitForIndicatorAligned("canvas-mode-switcher", `${theme}/${vp.name} #canvas-mode-switcher Big Image`);
+
+            // 2) Data workspace: #main-nav -> Data, #data-subtab-bar Table -> Audit -> Schema
+            await cdp.evalJs(`document.getElementById("nav-data-btn").click()`);
+            await cdp.waitFor(`!document.getElementById("data-subtab-bar")?.hidden`, {
+              timeoutMs: 5000,
+              label: `${theme}/${vp.name} data subtab bar visible`,
+            });
+            await waitForIndicatorAligned("main-nav", `${theme}/${vp.name} #main-nav Data`);
+            await cdp.evalJs(`document.getElementById("data-subtab-table-btn").click()`);
+            await waitForIndicatorAligned("data-subtab-bar", `${theme}/${vp.name} #data-subtab-bar Table`);
+
+            const dataStyleCheck = await cdp.evalJs(`(() => {
+              const activeBtn = document.getElementById("data-subtab-table-btn");
+              const inactiveBtn = document.getElementById("data-subtab-schema-btn");
+              return {
+                radius: activeBtn ? getComputedStyle(activeBtn).borderRadius : null,
+                after: activeBtn ? getComputedStyle(activeBtn, "::after").content : null,
+                activeWeight: activeBtn ? getComputedStyle(activeBtn).fontWeight : null,
+                inactiveWeight: inactiveBtn ? getComputedStyle(inactiveBtn).fontWeight : null,
+              };
+            })()`);
+            assert.equal(
+              dataStyleCheck.radius,
+              "6px",
+              `${theme}/${vp.name}: .workspace-subtab-btn border-radius must be 6px (got ${dataStyleCheck.radius})`,
+            );
+            assert.equal(
+              dataStyleCheck.after,
+              "none",
+              `${theme}/${vp.name}: active .workspace-subtab-btn must have zero ::after underline (got ${dataStyleCheck.after})`,
+            );
+            assert.equal(
+              dataStyleCheck.activeWeight,
+              "500",
+              `${theme}/${vp.name}: active .workspace-subtab-btn font-weight must stay 500 (got ${dataStyleCheck.activeWeight})`,
+            );
+            assert.equal(
+              dataStyleCheck.inactiveWeight,
+              "500",
+              `${theme}/${vp.name}: inactive .workspace-subtab-btn font-weight must be 500 (got ${dataStyleCheck.inactiveWeight})`,
+            );
+
+            await cdp.evalJs(`document.getElementById("data-subtab-audit-btn").click()`);
+            await waitForIndicatorAligned("data-subtab-bar", `${theme}/${vp.name} #data-subtab-bar Audit`);
+            await cdp.evalJs(`document.getElementById("data-subtab-schema-btn").click()`);
+            await waitForIndicatorAligned("data-subtab-bar", `${theme}/${vp.name} #data-subtab-bar Schema`);
+
+            // 3) Delta Studio workspace: #main-nav -> Delta Studio, #ds-subtab-bar Draft -> Archive
+            await cdp.evalJs(`document.querySelector('#main-nav .nav-btn[data-view="delta-studio"]').click()`);
+            await cdp.waitFor(
+              `Boolean(document.getElementById("ds-subtab-bar") && document.getElementById("ds-tab-draft") && document.getElementById("ds-tab-archive"))`,
+              { timeoutMs: 6000, label: `${theme}/${vp.name} Delta Studio subtabs mounted` },
+            );
+            await waitForIndicatorAligned("main-nav", `${theme}/${vp.name} #main-nav Delta Studio`);
+            await cdp.evalJs(`document.getElementById("ds-tab-draft").click()`);
+            await waitForIndicatorAligned("ds-subtab-bar", `${theme}/${vp.name} #ds-subtab-bar Draft`);
+
+            const dsAfter = await cdp.evalJs(
+              `getComputedStyle(document.getElementById("ds-tab-draft"), "::after").content`,
+            );
+            assert.equal(
+              dsAfter,
+              "none",
+              `${theme}/${vp.name}: active #ds-tab-draft must have zero ::after underline (got ${dsAfter})`,
+            );
+
+            await cdp.evalJs(`document.getElementById("ds-tab-archive").click()`);
+            await waitForIndicatorAligned("ds-subtab-bar", `${theme}/${vp.name} #ds-subtab-bar Archive`);
+          }
+        }
+      } finally {
+        await cdp.evalJs(`document.documentElement.removeAttribute("data-theme")`);
+        await cdp.send("Emulation.clearDeviceMetricsOverride");
+      }
+    });
+
     const passed = results.filter((r) => r.status === "PASS").length;
     const skipped = results.filter((r) => r.status === "SKIP").length;
     const failed = results.filter((r) => r.status === "FAIL").length;

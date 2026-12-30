@@ -43,6 +43,7 @@ import {
   THEME_STORAGE_KEY,
 } from "./persistence.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
+import { initRollingTabIndicator, syncRollingTabIndicator } from "./tab_indicator.js";
 import { initSourcesModal, openSourcesModal } from "./sources_modal.js";
 import { appState, DATA_SUBTABS, DELTA_STUDIO_TABS, GRAPH_MODES, parseInitialHash, syncHash } from "./state.js";
 import { createTabInfoBlock } from "./tab_info.js";
@@ -423,12 +424,14 @@ function updateTableSubtabBadge(count) {
     badge.textContent = "";
     badge.classList.add("hidden");
     badge.removeAttribute("title");
+    syncRollingTabIndicator(document.getElementById("data-subtab-bar"), { immediate: true });
     return;
   }
   const n = Math.max(0, Math.floor(Number(count)));
   badge.textContent = n.toLocaleString();
   badge.classList.remove("hidden");
   badge.title = `${n.toLocaleString()} record${n === 1 ? "" : "s"}`;
+  syncRollingTabIndicator(document.getElementById("data-subtab-bar"), { immediate: true });
 }
 
 function updateAuditSubtabBadge(report) {
@@ -439,6 +442,7 @@ function updateAuditSubtabBadge(report) {
     badge.classList.add("hidden");
     badge.classList.remove("has-issues", "is-warn-only");
     badge.removeAttribute("title");
+    syncRollingTabIndicator(document.getElementById("data-subtab-bar"), { immediate: true });
     return;
   }
   const failCount = Number(report.fail_count ?? 0);
@@ -452,6 +456,7 @@ function updateAuditSubtabBadge(report) {
   badge.classList.toggle("has-issues", issueCount > 0);
   badge.classList.toggle("is-warn-only", failCount === 0 && warnCount > 0);
   badge.title = `${failCount} fail, ${warnCount} warn`;
+  syncRollingTabIndicator(document.getElementById("data-subtab-bar"), { immediate: true });
 }
 
 function refreshDataSubtabBadges({ fetchAudit = true } = {}) {
@@ -475,6 +480,7 @@ function syncDataNavUi(viewName) {
     appState.dataSubtab = viewName;
   }
   const bar = document.getElementById("data-subtab-bar");
+  const wasHidden = Boolean(bar && (bar.hidden || bar.classList.contains("hidden")));
   if (bar) {
     bar.classList.toggle("hidden", !isData);
     bar.hidden = !isData;
@@ -484,6 +490,9 @@ function syncDataNavUi(viewName) {
     b.classList.toggle("active", active);
     b.setAttribute("aria-selected", active ? "true" : "false");
   });
+  if (bar && isData) {
+    syncRollingTabIndicator(bar, { immediate: wasHidden });
+  }
 }
 
 function syncGraphNavUi(viewName) {
@@ -509,6 +518,10 @@ function syncGraphNavUi(viewName) {
     b.classList.toggle("active", active);
     b.setAttribute("aria-selected", active ? "true" : "false");
   });
+  syncRollingTabIndicator(document.getElementById("main-nav"));
+  if (isCanvas) {
+    syncRollingTabIndicator(document.getElementById("canvas-mode-switcher"));
+  }
   syncSubgraphModeButton();
   syncDataNavUi(viewName);
 }
@@ -745,8 +758,14 @@ async function switchView(viewName) {
   const canvasStage = document.getElementById("canvas-stage");
   const secondary = document.getElementById("secondary-view");
   const isCanvas = GRAPH_MODES.has(viewName);
+  const wasCanvasHidden = canvasStage.classList.contains("hidden");
   canvasStage.classList.toggle("hidden", !isCanvas);
   secondary.classList.toggle("hidden", isCanvas);
+  if (isCanvas) {
+    syncRollingTabIndicator(document.getElementById("canvas-mode-switcher"), {
+      immediate: wasCanvasHidden,
+    });
+  }
   if (isCanvas) {
     const canvasTabInfo = document.getElementById("canvas-tab-info");
     if (canvasTabInfo) {
@@ -1102,6 +1121,10 @@ function bindEvents() {
     syncSelectionAffordance(null);
     syncHash();
   });
+
+  initRollingTabIndicator(document.getElementById("main-nav"));
+  initRollingTabIndicator(document.getElementById("canvas-mode-switcher"));
+  initRollingTabIndicator(document.getElementById("data-subtab-bar"));
 
   document.querySelectorAll(".nav-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
