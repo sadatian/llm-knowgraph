@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Release notes are managed by [release-please](https://github.com/googleapis/release-please).
 
+## [4.3.0](https://github.com/sadatian/llm-knowgraph/compare/v4.2.1...v4.3.0) (2026-12-30)
+
+
+### Features
+
+* **sources:** add unified multi-source graph loader (GitHub, Local, ZIP, Files, GDrive) (WS-4.8) ([15d7a94](https://github.com/sadatian/llm-knowgraph/commit/15d7a940107d9fe84ec720c5013d15dda18f66cf))
+
 ## [4.2.1](https://github.com/sadatian/llm-knowgraph/compare/v4.2.0...v4.2.1) (2026-12-30)
 
 
