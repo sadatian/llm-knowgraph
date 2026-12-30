@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Release notes are managed by [release-please](https://github.com/googleapis/release-please).
 
+## [4.5.3](https://github.com/sadatian/llm-knowgraph/compare/v4.5.2...v4.5.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* **ui:** polish segmented tab styling and add dynamic rolling selection indicator (WS-4.5.3) ([2252ccf](https://github.com/sadatian/llm-knowgraph/commit/2252ccfeb780827e2af8bf2d822b68f2a354f98b))
+
+
+### Documentation
+
+* **plan:** add WS-4.5.3 segmented tab polish and rolling indicator spec ([c130fe5](https://github.com/sadatian/llm-knowgraph/commit/c130fe5160cf3f1dcc2df79053b5c2a1cecaaab5))
+
 ## [4.5.2](https://github.com/sadatian/llm-knowgraph/compare/v4.4.0...v4.5.2) (2026-12-30)
 
 
