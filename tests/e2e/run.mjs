@@ -2157,6 +2157,56 @@ async function runSuite() {
       }
     });
 
+    // Test 17: Canvas background click/tap unselects & clears dimmed ego highlight to restore full subgraph
+    await runTest("17. Canvas background tap/click unselects node & restores full subgraph", async () => {
+      await cdp.send("Page.navigate", { url: `${baseUrl}/#view=graph&slug=alpha_pipeline` });
+      await cdp.waitFor(
+        `Boolean(document.querySelector('#cy canvas')) && document.getElementById('graph-mode-subgraph-btn')?.classList.contains('active')`,
+        { timeoutMs: 12000, label: "Subgraph ready for background tap test" },
+      );
+
+      // Select & highlight a single node via dbltap on the first node in Cytoscape
+      const before = await cdp.evalJs(`(async () => {
+        const mod = await import("/static/js/canvas.js");
+        const cy = mod.getCy();
+        if (!cy || cy.nodes().length < 2) return null;
+        const first = cy.nodes().first();
+        first.select();
+        first.emit("dbltap");
+        return { nodeId: first.id(), totalNodes: cy.nodes().length };
+      })()`);
+      assert.ok(before && before.totalNodes >= 2, "Expected at least 2 nodes in alpha_pipeline subgraph");
+
+      // Wait for dbltap /ego expansion to apply .highlighted (and/or .dimmed)
+      await cdp.waitFor(
+        `(async () => {
+          const mod = await import("/static/js/canvas.js");
+          const cy = mod.getCy();
+          return Boolean(cy && cy.elements(".highlighted").length > 0);
+        })()`,
+        { timeoutMs: 6000, label: "Node dbltap applied ego highlight" },
+      );
+
+      // Tap empty canvas background (outside any node or edge)
+      const after = await cdp.evalJs(`(async () => {
+        const mod = await import("/static/js/canvas.js");
+        const cy = mod.getCy();
+        cy.emit({ type: "tap", target: cy });
+        return {
+          dimmed: cy.elements(".dimmed").length,
+          highlighted: cy.elements(".highlighted").length,
+          pathHl: cy.elements(".path-hl").length,
+          selected: cy.elements(":selected").length,
+          chipHidden: document.getElementById("canvas-selection-chip")?.classList.contains("hidden"),
+        };
+      })()`);
+      assert.equal(after.dimmed, 0, "Background tap should clear all .dimmed elements");
+      assert.equal(after.highlighted, 0, "Background tap should clear all .highlighted elements");
+      assert.equal(after.pathHl, 0, "Background tap should clear all .path-hl elements");
+      assert.equal(after.selected, 0, "Background tap should unselect all elements");
+      assert.equal(after.chipHidden, true, "Background tap should hide selection chip");
+    });
+
     const passed = results.filter((r) => r.status === "PASS").length;
     const skipped = results.filter((r) => r.status === "SKIP").length;
     const failed = results.filter((r) => r.status === "FAIL").length;

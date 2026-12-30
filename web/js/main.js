@@ -1659,6 +1659,12 @@ async function bootstrap() {
       renderHubInspector(hub, (slug) => openGraph(slug));
     },
     onExpandEgo: handleExpandEgo,
+    onClearSelection: () => {
+      appState.selectedRecordId = null;
+      clearInspector();
+      syncSelectionAffordance(null);
+      persistUiState();
+    },
   });
   bindEvents();
   if (appState.renderer && appState.renderer !== "auto") {

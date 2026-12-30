@@ -81,6 +81,7 @@ let callbacks = {
   onInspectRecord: () => {},
   onInspectHub: () => {},
   onExpandEgo: () => {},
+  onClearSelection: () => {},
 };
 
 export function initCanvas(cbs) {
@@ -581,6 +582,8 @@ function mountWebGL(graphState) {
         return hitEdge;
       }
       renderer.setSelectedId(null);
+      clearHighlights();
+      callbacks.onClearSelection();
       return null;
     };
 
@@ -755,6 +758,12 @@ function mountCy(elements, { hideEdgesOnViewport = false, fallbackReason = "" } 
     wheelSensitivity: 0.25,
   });
   bindLodZoom(cy);
+  cy.on("tap", (evt) => {
+    if (evt.target !== cy) return;
+    clearHighlights();
+    cy.elements(":selected").unselect();
+    callbacks.onClearSelection();
+  });
 
   if (typeof ResizeObserver !== "undefined" && container) {
     let lastW = container.clientWidth;
@@ -1312,12 +1321,14 @@ export function highlightSubset(nodeIds, edgeIds, cls = "highlighted") {
 
 export function clearHighlights() {
   if (activeRenderer === "webgl" && webglRenderer && webglGraphState) {
-    webglGraphState.highlightNodeIds = null;
-    webglGraphState.highlightEdgeIds = null;
-    const payload = buildWebGLPayload(webglGraphState);
-    webglGraphState._visibleNodes = payload.nodes;
-    webglRenderer.setData(payload);
-    webglRenderer.render();
+    if (webglGraphState.highlightNodeIds || webglGraphState.highlightEdgeIds) {
+      webglGraphState.highlightNodeIds = null;
+      webglGraphState.highlightEdgeIds = null;
+      const payload = buildWebGLPayload(webglGraphState);
+      webglGraphState._visibleNodes = payload.nodes;
+      webglRenderer.setData(payload);
+      webglRenderer.render();
+    }
     return;
   }
   if (!cy) return;
