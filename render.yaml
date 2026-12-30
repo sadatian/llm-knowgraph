@@ -1,7 +1,7 @@
-# Render Free Tier Blueprint ($0/month) for knowgraph-rs v4.0.0
+# Render Free Tier Blueprint ($0/month) for KnowGraph v5.0.0 (knowgraph-rs)
 # Docs: https://render.com/docs/blueprint-spec
-# Note: Native Rust binary (~6.5 MB, ~10 MB RSS, <10 ms cold boot) with lock-free
-# in-memory ArcSwap<CompiledStore> and KNOWGRAPH_LAZY_BUILD=true for instant /healthz.
+# Note: Native Rust binary (opt-level=3, fat LTO, ~10 MB base RSS, <10 ms cold boot) with lock-free
+# in-memory ArcSwapOption<ServedWorkspace> (SoA + DualCSR + LZ4 slab) and KNOWGRAPH_LAZY_BUILD=true.
 services:
   - type: web
     name: knowgraph-app

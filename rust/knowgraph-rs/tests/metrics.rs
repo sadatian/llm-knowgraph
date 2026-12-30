@@ -61,8 +61,8 @@ async fn test_metrics_endpoint_and_health_summary_and_bearer_auth() {
     let health_json: Value = serde_json::from_str(&body_string(r_health).await).unwrap();
     assert_eq!(health_json["status"], "ok");
     assert_eq!(health_json["read_only"], true);
-    assert!(health_json["slug_count"].is_u64());
-    assert!(health_json["slugs"].is_array());
+    assert!(health_json["graph_count"].is_u64());
+    assert!(health_json["graphs"].is_array());
     assert!(health_json["metrics"].is_object());
     assert!(health_json["metrics"]["http_requests_total"].as_u64().unwrap() >= 1);
     assert!(health_json["metrics"]["compile_count"].as_u64().unwrap() >= 1);
@@ -267,8 +267,11 @@ impl Drop for EnvGuard {
     }
 }
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn test_config_from_env_parses_metrics_token() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     {
         let _guard = EnvGuard::remove("KNOWGRAPH_METRICS_TOKEN");
         assert_eq!(AppConfig::from_env().metrics_token, None);
@@ -284,6 +287,45 @@ fn test_config_from_env_parses_metrics_token() {
             Some("env-metrics-secret")
         );
     }
+}
+
+#[tokio::test]
+async fn test_metrics_exempt_from_dev_basic_gate_when_bearer_token_set() {
+    let cfg = AppConfig {
+        root: sample_kg_path(),
+        dev_password_gate: true,
+        dev_password: Some("dev-pass".to_string()),
+        metrics_token: Some("scrape-bearer".to_string()),
+        ..AppConfig::default()
+    };
+    let state = init_app_state(cfg, true).await;
+    let app = create_router(state);
+
+    // Without bearer token -> fails closed (401)
+    let r_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid bearer token bypasses dev Basic Auth gate -> 200 OK
+    let r_ok = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header("authorization", "Bearer scrape-bearer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
 }
 
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {

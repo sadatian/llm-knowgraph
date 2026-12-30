@@ -1,5 +1,7 @@
 //! Thread-safe server-side session manager with HMAC-SHA256 signed cookies, CSRF tokens, and PKCE state binding.
 
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use hmac::{Hmac, Mac};
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
@@ -17,7 +19,7 @@ const OAUTH_STATE_TTL_S: u64 = 600;
 const MAX_SESSIONS: usize = 512;
 const MAX_PENDING_STATES: usize = 512;
 const DEFAULT_LOCAL_CACHE_REVALIDATE_TTL: Duration = Duration::from_secs(5);
-const ENVELOPE_DOMAIN_TAG: &[u8] = b"knowgraph:envelope:v2";
+const ENVELOPE_AAD_PREFIX: &[u8] = b"knowgraph:aead:v5:";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -256,7 +258,7 @@ impl SessionManager {
     }
 
     fn sign(&self, value: &str) -> String {
-        let mut mac = HmacSha256::new_from_slice(&self.cookie_mac_key).unwrap();
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.cookie_mac_key).unwrap();
         mac.update(value.as_bytes());
         let sig = hex::encode(mac.finalize().into_bytes());
         format!("{value}.{sig}")
@@ -268,7 +270,7 @@ impl SessionManager {
         if val.is_empty() || mac_hex.is_empty() {
             return None;
         }
-        let mut mac = HmacSha256::new_from_slice(&self.cookie_mac_key).unwrap();
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.cookie_mac_key).unwrap();
         mac.update(val.as_bytes());
         let expected = hex::encode(mac.finalize().into_bytes());
         if expected.as_bytes().ct_eq(mac_hex.as_bytes()).into() {
@@ -357,39 +359,8 @@ impl SessionManager {
         Ok(tx)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_session(
-        &self,
-        user_sub: String,
-        email: String,
-        name: String,
-        picture: Option<String>,
-        access_token: String,
-        refresh_token: Option<String>,
-        expires_in: u64,
-    ) -> (Arc<UserSession>, String) {
-        let now = now_secs();
-        let session_id = random_urlsafe_token(32);
-        let csrf_token = random_urlsafe_token(32);
-        let sess = Arc::new(UserSession {
-            session_id: session_id.clone(),
-            csrf_token,
-            user_sub,
-            email,
-            name,
-            picture,
-            created_at: now,
-            inner: Mutex::new(UserSessionInner {
-                access_token,
-                refresh_token,
-                expires_at: now + expires_in.max(60).saturating_sub(30),
-                selected_folder_id: None,
-                selected_folder_name: None,
-                active_mode: "local".to_string(),
-                last_seen_at: now,
-            }),
-        });
-        self.spawn_persist_session(Arc::clone(&sess));
+    fn insert_session_local(&self, sess: Arc<UserSession>, now: u64) -> String {
+        let session_id = sess.session_id.clone();
         let orphaned = {
             let mut guard = self.sessions.write();
             let mut expired = self.prune_expired_locked(&mut guard, now);
@@ -408,11 +379,100 @@ impl SessionManager {
                     }
                 }
             }
-            guard.insert(session_id.clone(), (Arc::clone(&sess), Instant::now()));
+            guard.insert(session_id.clone(), (sess, Instant::now()));
             expired
         };
         self.notify_expired_users(orphaned);
-        (sess, self.sign(&session_id))
+        self.sign(&session_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_session(
+        user_sub: String,
+        email: String,
+        name: String,
+        picture: Option<String>,
+        access_token: String,
+        refresh_token: Option<String>,
+        expires_in: u64,
+        now: u64,
+    ) -> Arc<UserSession> {
+        let session_id = random_urlsafe_token(32);
+        let csrf_token = random_urlsafe_token(32);
+        Arc::new(UserSession {
+            session_id,
+            csrf_token,
+            user_sub,
+            email,
+            name,
+            picture,
+            created_at: now,
+            inner: Mutex::new(UserSessionInner {
+                access_token,
+                refresh_token,
+                expires_at: now + expires_in.max(60).saturating_sub(30),
+                selected_folder_id: None,
+                selected_folder_name: None,
+                active_mode: "local".to_string(),
+                last_seen_at: now,
+            }),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session(
+        &self,
+        user_sub: String,
+        email: String,
+        name: String,
+        picture: Option<String>,
+        access_token: String,
+        refresh_token: Option<String>,
+        expires_in: u64,
+    ) -> (Arc<UserSession>, String) {
+        let now = now_secs();
+        let sess = Self::build_session(
+            user_sub,
+            email,
+            name,
+            picture,
+            access_token,
+            refresh_token,
+            expires_in,
+            now,
+        );
+        self.spawn_persist_session(Arc::clone(&sess));
+        let signed = self.insert_session_local(Arc::clone(&sess), now);
+        (sess, signed)
+    }
+
+    /// Create a session and await persistence to the external store (if configured)
+    /// so subsequent requests routed to another replica immediately see the session.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_session_async(
+        &self,
+        user_sub: String,
+        email: String,
+        name: String,
+        picture: Option<String>,
+        access_token: String,
+        refresh_token: Option<String>,
+        expires_in: u64,
+    ) -> (Arc<UserSession>, String) {
+        let now = now_secs();
+        let sess = Self::build_session(
+            user_sub,
+            email,
+            name,
+            picture,
+            access_token,
+            refresh_token,
+            expires_in,
+            now,
+        );
+        let signed = self.insert_session_local(Arc::clone(&sess), now);
+        self.persist_session(&sess).await;
+        (sess, signed)
     }
 
     pub async fn get_session(&self, signed_cookie: Option<&str>) -> Option<Arc<UserSession>> {
@@ -669,89 +729,75 @@ pub trait SessionStore: Send + Sync {
     }
 }
 
-fn keystream_xor(key: &[u8; 32], nonce: &[u8; 16], input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    for (counter, chunk) in (0_u64..).zip(input.chunks(32)) {
-        let mut hasher = Sha256::new();
-        hasher.update(key);
-        hasher.update(nonce);
-        hasher.update(counter.to_le_bytes());
-        let block = hasher.finalize();
-        for (b, k) in chunk.iter().zip(block.iter()) {
-            out.push(b ^ k);
-        }
-    }
-    out
+fn build_aead_aad(aad_key: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(ENVELOPE_AAD_PREFIX.len() + aad_key.len());
+    aad.extend_from_slice(ENVELOPE_AAD_PREFIX);
+    aad.extend_from_slice(aad_key.as_bytes());
+    aad
 }
 
-/// Encrypt-then-MAC envelope with domain-separated `k_enc`/`k_mac` and AAD binding (`aad_key`):
-/// `base64url(nonce[16] || ciphertext || hmac_sha256[32])`.
+/// ChaCha20-Poly1305 AEAD envelope with domain-separated `k_enc` and AAD binding (`aad_key`):
+/// `base64url(nonce[12] || ciphertext_and_poly1305_tag)`.
 pub fn seal_session_json(
     k_enc: &[u8; 32],
-    k_mac: &[u8; 32],
     aad_key: &str,
     plaintext: &[u8],
 ) -> Result<String, String> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine as _;
 
-    let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce).map_err(|e| format!("CSPRNG error: {e}"))?;
-    let ciphertext = keystream_xor(k_enc, &nonce, plaintext);
-    let mut mac = HmacSha256::new_from_slice(k_mac).map_err(|e| e.to_string())?;
-    mac.update(ENVELOPE_DOMAIN_TAG);
-    mac.update(&(aad_key.len() as u64).to_le_bytes());
-    mac.update(aad_key.as_bytes());
-    mac.update(&nonce);
-    mac.update(&ciphertext);
-    let tag = mac.finalize().into_bytes();
+    let cipher = ChaCha20Poly1305::new(k_enc.into());
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::fill(&mut nonce_bytes).map_err(|e| format!("CSPRNG error: {e}"))?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let aad = build_aead_aad(aad_key);
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|e| format!("AEAD seal error: {e}"))?;
 
-    let mut blob = Vec::with_capacity(16 + ciphertext.len() + 32);
-    blob.extend_from_slice(&nonce);
+    let mut blob = Vec::with_capacity(12 + ciphertext.len());
+    blob.extend_from_slice(&nonce_bytes);
     blob.extend_from_slice(&ciphertext);
-    blob.extend_from_slice(&tag);
     Ok(URL_SAFE_NO_PAD.encode(blob))
 }
 
-/// Verify HMAC-SHA256 (including domain tag and `aad_key`) in constant time and decrypt a sealed envelope.
-pub fn open_session_json(
-    k_enc: &[u8; 32],
-    k_mac: &[u8; 32],
-    aad_key: &str,
-    encoded: &str,
-) -> Option<Vec<u8>> {
+/// Authenticate and decrypt a ChaCha20-Poly1305 sealed envelope using `k_enc` and `aad_key`.
+pub fn open_session_json(k_enc: &[u8; 32], aad_key: &str, encoded: &str) -> Option<Vec<u8>> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine as _;
 
     let blob = URL_SAFE_NO_PAD.decode(encoded.as_bytes()).ok()?;
-    if blob.len() < 16 + 32 {
+    if blob.len() < 12 + 16 {
         return None;
     }
-    let (nonce_bytes, rest) = blob.split_at(16);
-    let (ciphertext, tag) = rest.split_at(rest.len() - 32);
-    let mut mac = HmacSha256::new_from_slice(k_mac).ok()?;
-    mac.update(ENVELOPE_DOMAIN_TAG);
-    mac.update(&(aad_key.len() as u64).to_le_bytes());
-    mac.update(aad_key.as_bytes());
-    mac.update(nonce_bytes);
-    mac.update(ciphertext);
-    let expected = mac.finalize().into_bytes();
-    if expected.as_slice().ct_eq(tag).unwrap_u8() != 1 {
-        return None;
-    }
-    let mut nonce = [0u8; 16];
-    nonce.copy_from_slice(nonce_bytes);
-    Some(keystream_xor(k_enc, &nonce, ciphertext))
+    let (nonce_bytes, ciphertext) = blob.split_at(12);
+    let cipher = ChaCha20Poly1305::new(k_enc.into());
+    let nonce = Nonce::from_slice(nonce_bytes);
+    let aad = build_aead_aad(aad_key);
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
+        .ok()
 }
 
-/// Upstash Redis REST API `SessionStore` implementation with encrypted-at-rest OAuth tokens.
+/// Upstash Redis REST API `SessionStore` implementation with AEAD-encrypted OAuth tokens.
 /// Configured via `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
 pub struct UpstashRedisSessionStore {
     client: reqwest::Client,
     base_url: String,
     token: String,
     enc_key: [u8; 32],
-    mac_key: [u8; 32],
     key_prefix: String,
     oauth_key_prefix: String,
 }
@@ -763,28 +809,35 @@ impl UpstashRedisSessionStore {
         token: String,
         secret: &[u8; 32],
     ) -> Self {
-        let enc_key = derive_subkey(secret, b"knowgraph:session-enc:v1");
-        let mac_key = derive_subkey(secret, b"knowgraph:session-mac:v1");
+        let enc_key = derive_subkey(secret, b"knowgraph:session-aead:v5");
         Self {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
             enc_key,
-            mac_key,
             key_prefix: "kg:sid:".to_string(),
             oauth_key_prefix: "kg:oauth:".to_string(),
         }
     }
 
-    pub fn from_env(client: reqwest::Client, secret: &[u8; 32]) -> Option<Self> {
-        let url = std::env::var("UPSTASH_REDIS_REST_URL").ok()?;
-        let token = std::env::var("UPSTASH_REDIS_REST_TOKEN").ok()?;
-        let url = url.trim().to_string();
-        let token = token.trim().to_string();
+    pub fn from_config(
+        client: reqwest::Client,
+        url: Option<&str>,
+        token: Option<&str>,
+        secret: &[u8; 32],
+    ) -> Option<Self> {
+        let url = url?.trim();
+        let token = token?.trim();
         if url.is_empty() || token.is_empty() {
             return None;
         }
-        Some(Self::new(client, url, token, secret))
+        Some(Self::new(client, url.to_string(), token.to_string(), secret))
+    }
+
+    pub fn from_env(client: reqwest::Client, secret: &[u8; 32]) -> Option<Self> {
+        let url = std::env::var("UPSTASH_REDIS_REST_URL").ok()?;
+        let token = std::env::var("UPSTASH_REDIS_REST_TOKEN").ok()?;
+        Self::from_config(client, Some(&url), Some(&token), secret)
     }
 
     fn redis_key(&self, sid: &str) -> String {
@@ -803,7 +856,7 @@ impl SessionStore for UpstashRedisSessionStore {
     async fn put(&self, sid: &str, record: &SessionRecord, ttl_seconds: u64) -> Result<(), String> {
         let plaintext = serde_json::to_vec(record).map_err(|e| e.to_string())?;
         let key = self.redis_key(sid);
-        let sealed = seal_session_json(&self.enc_key, &self.mac_key, &key, &plaintext)?;
+        let sealed = seal_session_json(&self.enc_key, &key, &plaintext)?;
         let url = format!("{}/set/{key}?EX={ttl_seconds}", self.base_url);
         let resp = self
             .client
@@ -836,7 +889,7 @@ impl SessionStore for UpstashRedisSessionStore {
         let Some(encoded) = body.get("result").and_then(|v| v.as_str()) else {
             return Ok(None);
         };
-        let Some(plaintext) = open_session_json(&self.enc_key, &self.mac_key, &key, encoded) else {
+        let Some(plaintext) = open_session_json(&self.enc_key, &key, encoded) else {
             return Err("Failed to decrypt or authenticate session record".to_string());
         };
         let rec: SessionRecord = serde_json::from_slice(&plaintext).map_err(|e| e.to_string())?;
@@ -867,7 +920,7 @@ impl SessionStore for UpstashRedisSessionStore {
     ) -> Result<(), String> {
         let plaintext = serde_json::to_vec(pending).map_err(|e| e.to_string())?;
         let key = self.oauth_redis_key(state);
-        let sealed = seal_session_json(&self.enc_key, &self.mac_key, &key, &plaintext)?;
+        let sealed = seal_session_json(&self.enc_key, &key, &plaintext)?;
         let url = format!("{}/set/{key}?EX={ttl_seconds}", self.base_url);
         let resp = self
             .client
@@ -925,7 +978,7 @@ impl SessionStore for UpstashRedisSessionStore {
         if del_body.get("result").and_then(|v| v.as_u64()) != Some(1) {
             return Ok(None);
         }
-        let Some(plaintext) = open_session_json(&self.enc_key, &self.mac_key, &key, encoded) else {
+        let Some(plaintext) = open_session_json(&self.enc_key, &key, encoded) else {
             return Err("Failed to decrypt or authenticate OAuth state record".to_string());
         };
         let pending: PendingOAuthState =
@@ -1015,35 +1068,30 @@ mod tests {
     #[test]
     fn session_envelope_roundtrip_tamper_and_aad_swap_rejection() {
         let master = [0x42u8; 32];
-        let k_enc = derive_subkey(&master, b"knowgraph:session-enc:v1");
-        let k_mac = derive_subkey(&master, b"knowgraph:session-mac:v1");
+        let k_aead = derive_subkey(&master, b"knowgraph:session-aead:v5");
         let k_cookie = derive_subkey(&master, b"knowgraph:cookie-mac:v1");
-        assert_ne!(k_enc, k_mac);
-        assert_ne!(k_enc, k_cookie);
-        assert_ne!(k_mac, k_cookie);
+        assert_ne!(k_aead, k_cookie);
 
         let payload = br#"{"session_id":"sid-1","access_token":"secret-oauth-tok"}"#;
-        let sealed = seal_session_json(&k_enc, &k_mac, "kg:sid:A", payload).expect("seal succeeds");
+        let sealed = seal_session_json(&k_aead, "kg:sid:A", payload).expect("seal succeeds");
         assert!(!sealed.contains("secret-oauth-tok"));
 
-        let opened = open_session_json(&k_enc, &k_mac, "kg:sid:A", &sealed).expect("open succeeds");
+        let opened = open_session_json(&k_aead, "kg:sid:A", &sealed).expect("open succeeds");
         assert_eq!(opened, payload);
 
         // Moving a valid ciphertext blob from kg:sid:A to kg:sid:B MUST fail AAD authentication
-        assert!(open_session_json(&k_enc, &k_mac, "kg:sid:B", &sealed).is_none());
+        assert!(open_session_json(&k_aead, "kg:sid:B", &sealed).is_none());
 
-        // Wrong MAC key fails authentication; wrong encryption key does not recover plaintext
+        // Wrong key MUST fail Poly1305 authentication
         let bad_key = [0x99u8; 32];
-        assert!(open_session_json(&k_enc, &bad_key, "kg:sid:A", &sealed).is_none());
-        let wrong_plain = open_session_json(&bad_key, &k_mac, "kg:sid:A", &sealed);
-        assert_ne!(wrong_plain.as_deref(), Some(payload.as_slice()));
+        assert!(open_session_json(&bad_key, "kg:sid:A", &sealed).is_none());
 
-        // Tampered ciphertext fails MAC check
+        // Tampered ciphertext/tag MUST fail authentication
         let mut tampered = sealed.clone();
         let last = if tampered.ends_with('a') { 'b' } else { 'a' };
         tampered.pop();
         tampered.push(last);
-        assert!(open_session_json(&k_enc, &k_mac, "kg:sid:A", &tampered).is_none());
+        assert!(open_session_json(&k_aead, "kg:sid:A", &tampered).is_none());
     }
 
     struct InMemorySessionStore {

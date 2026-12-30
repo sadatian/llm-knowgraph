@@ -253,15 +253,18 @@ async fn gdrive_oauth_callback(
         state.session_manager.delete_session(Some(&old_cookie)).await;
     }
 
-    let (_, signed_sid) = state.session_manager.create_session(
-        profile.sub,
-        profile.email,
-        profile.name,
-        profile.picture,
-        access_token,
-        refresh_token,
-        expires_in,
-    );
+    let (_, signed_sid) = state
+        .session_manager
+        .create_session_async(
+            profile.sub,
+            profile.email,
+            profile.name,
+            profile.picture,
+            access_token,
+            refresh_token,
+            expires_in,
+        )
+        .await;
 
     let mut resp = redirect_response("/#gdrive-picker");
     resp.headers_mut().append(
@@ -296,9 +299,6 @@ async fn gdrive_oauth_logout(
     Query(q): Query<LogoutQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = reject_cross_site(&headers) {
-        return r;
-    }
     let raw_cookie = extract_cookie(&headers, SESSION_COOKIE);
     if let Some(sess) = state.session_manager.get_session(raw_cookie.as_deref()).await {
         if let Err(r) = require_csrf(&state, &headers, &sess) {
@@ -313,6 +313,8 @@ async fn gdrive_oauth_logout(
                 state.tenant_manager.purge_user_caches(&deleted.user_sub);
             }
         }
+    } else if let Err(r) = reject_cross_site(&headers) {
+        return r;
     }
 
     let secure = cookie_secure_flag(&state.config, &headers);
@@ -417,9 +419,6 @@ async fn post_gdrive_select_folder(
     headers: HeaderMap,
     Json(body): Json<SelectFolderRequest>,
 ) -> Response {
-    if let Err(r) = reject_cross_site(&headers) {
-        return r;
-    }
     let sess = match require_session(&state, &headers).await {
         Ok(s) => s,
         Err(r) => return r,
@@ -492,7 +491,7 @@ async fn post_gdrive_select_folder(
             "active_mode": "gdrive",
             "selected_folder": { "id": safe_folder_id, "name": folder_name },
             "cache_hit": rep.cache_hit,
-            "total_slugs": rep.total_slugs,
+            "total_partitions": rep.total_partitions,
             "elapsed_ms": rep.elapsed_ms,
         }),
         StatusCode::OK,
@@ -503,9 +502,6 @@ async fn post_gdrive_use_local(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = reject_cross_site(&headers) {
-        return r;
-    }
     let sess = match require_session(&state, &headers).await {
         Ok(s) => s,
         Err(r) => return r,
@@ -563,14 +559,26 @@ mod tests {
         );
         assert!(secure_from_cfg.to_str().unwrap().contains("; Secure"));
 
-        let cfg_auto = AppConfig::default();
+        // Untrusted proxy header must NOT set Secure when trust_proxy == false
+        let cfg_untrusted = AppConfig::default();
         let mut https_headers = HeaderMap::new();
         https_headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(!cookie_secure_flag(&cfg_untrusted, &https_headers));
+
+        // Trusted proxy uses rightmost X-Forwarded-Proto token
+        let cfg_trusted = AppConfig {
+            trust_proxy: true,
+            ..AppConfig::default()
+        };
         let secure_from_proto = delete_cookie_header(
             SESSION_COOKIE,
             "/",
-            cookie_secure_flag(&cfg_auto, &https_headers),
+            cookie_secure_flag(&cfg_trusted, &https_headers),
         );
         assert!(secure_from_proto.to_str().unwrap().contains("; Secure"));
+
+        let mut spoofed_headers = HeaderMap::new();
+        spoofed_headers.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        assert!(!cookie_secure_flag(&cfg_trusted, &spoofed_headers));
     }
 }

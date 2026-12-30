@@ -1,10 +1,6 @@
-//! Lock-free in-memory CompiledStore, pre-compressed artifacts, and full-text search index.
+//! Lock-free in-memory `ServedWorkspace` store and pre-compressed immutable byte artifacts.
 
-pub mod cold_store;
-pub mod compiled;
 pub mod precompressed;
-pub mod search;
+pub mod workspace_store;
 
-pub use cold_store::{ColdRecordStore, CsrTopology, InMemoryColdStore};
-#[cfg(feature = "sqlite-cold-store")]
-pub use cold_store::SqliteColdStore;
+pub use workspace_store::{BuildReport, ListRecordsParams, ServedWorkspace, StoreHandle};

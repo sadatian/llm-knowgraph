@@ -1,4 +1,4 @@
-name: knowgraph-app CI
+name: KnowGraph CI
 
 on:
   push:
@@ -39,8 +39,8 @@ jobs:
           cargo test
       - name: Rust knowgraph-core WASM check & artifact verification
         run: |
-          cargo check --manifest-path rust/Cargo.toml -p knowgraph-core --features wasm --target wasm32-unknown-unknown
-          cargo test --manifest-path rust/Cargo.toml -p knowgraph-core --features wasm
+          cargo check --manifest-path rust/Cargo.toml -p knowgraph-core --no-default-features --features wasm --target wasm32-unknown-unknown
+          cargo test --manifest-path rust/Cargo.toml -p knowgraph-core --no-default-features --features wasm --lib
           test -s web/vendor/knowgraph_core_bg.wasm
           node --check web/vendor/knowgraph_core.js
       - name: Rust clippy & tests (default features)
@@ -57,13 +57,8 @@ jobs:
       - name: Rust clippy & tests (--no-default-features)
         working-directory: rust/knowgraph-rs
         run: |
-          cargo clippy --no-default-features --all-targets -- -D warnings
-          cargo test --no-default-features
-      - name: Rust clippy & tests (--features sqlite-cold-store)
-        working-directory: rust/knowgraph-rs
-        run: |
-          cargo clippy --features sqlite-cold-store --all-targets -- -D warnings
-          cargo test --features sqlite-cold-store
+          cargo clippy --no-default-features --lib --bins -- -D warnings
+          cargo test --no-default-features --lib --bins
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build Docker image

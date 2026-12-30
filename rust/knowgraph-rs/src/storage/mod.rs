@@ -1,4 +1,4 @@
-//! Strictly read-only storage backends (LocalFS, async HTTP/2 Google Drive, and GitHub Trees/Blobs).
+//! Strictly read-only storage backends (LocalFS, async HTTP/2 Google Drive, and concurrent GitHub Trees/Raw API).
 
 pub mod gdrive;
 pub mod github;
@@ -13,7 +13,27 @@ use std::sync::Arc;
 use crate::config::{AppConfig, BackendType};
 
 #[derive(Debug, Clone)]
+pub enum StorageErrorKind {
+    NotFound,
+    Upstream,
+    Forbidden,
+    InvalidPath,
+}
+
+#[derive(Debug, Clone)]
 pub struct StorageError(pub String);
+
+impl StorageError {
+    pub fn is_not_found(&self) -> bool {
+        let low = self.0.to_ascii_lowercase();
+        low.contains("not found") || low.contains("http 404")
+    }
+
+    pub fn is_forbidden(&self) -> bool {
+        let low = self.0.to_ascii_lowercase();
+        low.contains("traversal") || low.contains("escapes root") || low.contains("http 403")
+    }
+}
 
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -23,31 +43,41 @@ impl fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
-pub use knowgraph_core::models::FileStat;
+pub use knowgraph_core::schema::FileStat;
 
-/// Slice 1-indexed lines from raw UTF-8 bytes.
+/// Shared MIME inference across LocalFS and GitHub backends.
+pub fn mime_for_path(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".jsonl") || lower.ends_with(".ndjson") {
+        "application/x-ndjson"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".txt") {
+        "text/plain"
+    } else if lower.ends_with(".md") {
+        "text/markdown"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Slice 1-indexed lines from raw UTF-8 bytes without collecting the entire file unnecessarily.
 pub fn slice_lines(
     raw: &[u8],
     line_start: usize,
     line_end: Option<usize>,
 ) -> (Vec<(usize, String)>, usize) {
     let text = String::from_utf8_lossy(raw);
-    let all_lines: Vec<&str> = text.lines().collect();
-    let total = all_lines.len();
-    if total == 0 {
-        return (Vec::new(), 0);
-    }
     let start = line_start.max(1);
-    let end = match line_end {
-        Some(e) => total.min(start.max(e)),
-        None => total,
-    };
-    if start > total {
-        return (Vec::new(), total);
+    let max_end = line_end.map(|e| start.max(e));
+    let mut sliced = Vec::new();
+    let mut total = 0usize;
+    for line in text.lines() {
+        total += 1;
+        if total >= start && max_end.is_none_or(|e| total <= e) {
+            sliced.push((total, line.to_string()));
+        }
     }
-    let sliced = (start..=end)
-        .map(|idx| (idx, all_lines[idx - 1].to_string()))
-        .collect();
     (sliced, total)
 }
 

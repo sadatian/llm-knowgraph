@@ -1,376 +1,278 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="color-scheme" content="light dark" />
-  <title>knowgraph-app — Read-Only Knowledge Graph Explorer</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f172a'/%3E%3Ccircle cx='10' cy='11' r='3.5' fill='%2338bdf8'/%3E%3Ccircle cx='22' cy='10' r='3.5' fill='%23a78bfa'/%3E%3Ccircle cx='16' cy='22' r='3.5' fill='%2322d3ee'/%3E%3Cpath d='M12.5 11L19.5 10.2M11.5 13.8L14.8 19.3M20.6 13L17.3 19.3' stroke='%2394a3b8' stroke-width='1.8'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/css/styles.css" />
-  <!-- Vendored Cytoscape.js core (layout plugins fcose & dagre are lazy-loaded on demand in canvas.js) -->
-  <script src="/static/vendor/cytoscape.min.js" defer></script>
-  <script type="module" src="/static/js/main.js"></script>
-</head>
-<body>
-  <header class="topbar">
-    <div class="topbar-left">
-      <div class="brand" id="brand-home" title="Return to Level 0 Meta-Graph">
-        <span class="brand-dot"></span>
-        <span class="brand-name">knowgraph-app <span class="brand-version" id="brand-version"></span></span>
-        <span class="badge-ro" id="app-version">READ-ONLY</span>
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <title>KnowGraph v5 — Scientific Knowledge Graph Observatory</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-workspace">Skip to workspace</a>
+
+    <header class="topbar" role="banner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">KG</span>
+        <div class="brand-text">
+          <h1 class="brand-title">KnowGraph</h1>
+          <span class="brand-meta">
+            <span class="version-pill">v5.0.0</span>
+            <span id="source-chip" class="source-chip">Server</span>
+          </span>
+        </div>
       </div>
-      <nav class="nav-tabs" id="main-nav" role="tablist" aria-label="Primary views">
-        <button type="button" class="nav-btn active" role="tab" aria-selected="true" data-view="graph-view" id="nav-graph-workspace-btn">Graph</button>
-        <button type="button" class="nav-btn" role="tab" aria-selected="false" data-view="data" id="nav-data-btn">Data</button>
-        <button type="button" class="nav-btn nav-btn-accent" role="tab" aria-selected="false" data-view="delta-studio">Delta Studio</button>
+
+      <nav class="primary-tabs" id="primary-tabs" role="tablist" aria-label="Workspaces">
+        <button type="button" class="tab-btn" role="tab" id="tab-graph" aria-selected="true" aria-controls="panel-graph" data-workspace="graph" tabindex="0">Graph</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-data" aria-selected="false" aria-controls="panel-data" data-workspace="data" tabindex="-1">Data</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-insights" aria-selected="false" aria-controls="panel-insights" data-workspace="insights" tabindex="-1">Insights</button>
       </nav>
-    </div>
 
-    <div class="topbar-right">
-      <button type="button" class="btn btn-sm panel-toggle-btn" id="btn-toggle-sidebar" aria-expanded="false" aria-controls="left-sidebar" title="Toggle controls panel">
-        Controls
-      </button>
-      <button type="button" class="btn btn-sm panel-toggle-btn" id="btn-toggle-inspector" aria-expanded="false" aria-controls="right-inspector" title="Toggle inspector panel">
-        <span>Inspector</span>
-        <span class="toggle-badge hidden" id="inspector-selection-badge" aria-hidden="true"></span>
-      </button>
-      <button class="search-trigger" id="open-search-btn" title="Cross-graph BM25 Search (Ctrl+K)">
-        <span>Search all graphs...</span>
-        <kbd>Ctrl+K</kbd>
-      </button>
-      <button type="button" class="btn btn-sm btn-primary" id="btn-open-sources" title="Load graphs from GitHub, ZIP, local folder, files, Google Drive, or server">
-        Sources
-      </button>
-      <button type="button" class="btn btn-sm" id="btn-open-local-folder" title="Open a local knowledge-graphs/ directory strictly read-only in your browser via knowgraph-core WASM">
-        Open Local Folder (WASM)
-      </button>
-      <button type="button" class="btn btn-sm gdrive-btn" id="gdrive-btn" title="Sign in to Google Drive &amp; pick a knowledge-graphs directory">
-        Google Drive
-      </button>
-      <div class="cache-pill" id="cache-telemetry" title="AOT Cache Status">
-        Cache: loading...
-      </div>
-      <button class="btn btn-sm" id="reload-btn" title="Run incremental fingerprint check & recompile dirty slugs">
-        Refresh
-      </button>
-      <button type="button" class="btn btn-sm theme-toggle" id="theme-toggle" aria-label="Theme: System (auto)" title="Theme: System (auto)">
-        <svg class="theme-icon theme-icon-system" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="2" y="2.5" width="12" height="8.5" rx="1.5"></rect>
-          <path d="M5.5 13.5h5M8 11v2.5"></path>
-        </svg>
-        <svg class="theme-icon theme-icon-light hidden" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="8" cy="8" r="3"></circle>
-          <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M12.42 3.58l-1.06 1.06M4.64 11.36l-1.06 1.06"></path>
-        </svg>
-        <svg class="theme-icon theme-icon-dark hidden" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7z"></path>
-        </svg>
-      </button>
-    </div>
-  </header>
-
-  <div class="drift-banner error-banner hidden" id="build-error-banner" role="alert">
-    <span id="build-error-banner-text"></span>
-  </div>
-
-  <div class="reconnect-banner hidden" id="reconnect-local-banner" role="status">
-    <span id="reconnect-local-text"></span>
-    <div class="reconnect-banner-actions">
-      <button type="button" class="btn btn-xs btn-primary" id="btn-reconnect-local">Reconnect</button>
-      <button type="button" class="btn btn-xs" id="btn-dismiss-reconnect">Dismiss</button>
-    </div>
-  </div>
-
-  <main class="workspace">
-    <div class="drawer-backdrop hidden" id="drawer-backdrop" aria-hidden="true"></div>
-    <!-- Left Controls Rail (visible on Canvas / Subgraph views; slide-over drawer on mobile) -->
-    <aside class="sidebar" id="left-sidebar" aria-label="Graph controls">
-      <div class="drawer-mobile-header mobile-only">
-        <span class="section-title">Controls</span>
-        <button type="button" class="btn btn-xs" id="sidebar-close" aria-label="Close controls drawer">Close</button>
-      </div>
-      <div class="panel-section">
-        <div class="section-title">Active Graph</div>
-        <select id="graph-selector" class="select-input"></select>
-        <div class="kpi-mini-grid" id="graph-kpis"></div>
-      </div>
-
-      <div class="panel-section" id="layout-controls">
-        <div class="section-title">AOT Preset Layout</div>
-        <div class="segmented" id="layout-toggle">
-          <button class="seg-btn active" data-layout="force">Force</button>
-          <button class="seg-btn" data-layout="hierarchical">Hier</button>
-          <button class="seg-btn" data-layout="concentric">Ring</button>
-        </div>
-        <div class="btn-row">
-          <button class="btn btn-xs" id="btn-live-fcose">Dynamic fCoSE</button>
-          <button class="btn btn-xs" id="btn-live-dagre">Dynamic Dagre</button>
-          <button class="btn btn-xs" id="btn-fit">Fit</button>
-        </div>
-      </div>
-
-      <div class="panel-section" id="renderer-controls">
-        <div class="section-title">Canvas Renderer</div>
-        <div class="segmented" id="renderer-toggle" role="group" aria-label="Canvas renderer mode">
-          <button type="button" class="seg-btn active" data-renderer="auto" title="Auto-switch to WebGL when visible elements &ge; 2,000">Auto</button>
-          <button type="button" class="seg-btn" data-renderer="canvas2d" title="Force Cytoscape Canvas2D renderer">Canvas2D</button>
-          <button type="button" class="seg-btn" data-renderer="webgl" title="Force GPU-accelerated WebGL renderer">WebGL</button>
-        </div>
-        <div id="renderer-status" class="muted-note">Active: Canvas2D (Auto)</div>
-      </div>
-
-      <div class="panel-section" id="filter-controls">
-        <div class="section-title">Filters</div>
-        <input type="text" id="local-filter-input" class="text-input" placeholder="Filter visible labels/IDs..." />
-        <label class="check-row"><input type="checkbox" id="flt-only-conflicts" /><span>Open conflicts only</span></label>
-        <label class="check-row"><input type="checkbox" id="flt-hide-inactive" /><span>Hide superseded/retracted</span></label>
-        <div id="node-type-chips" class="chip-grid"></div>
-      </div>
-
-      <div class="panel-section" id="ego-controls">
-        <div class="section-title">Neighborhood &amp; Path</div>
-        <div class="btn-row">
-          <button class="btn btn-xs" id="btn-ego-1" title="1-hop ego around selected node (Key: 1)">1-Hop Ego</button>
-          <button class="btn btn-xs" id="btn-ego-2" title="2-hop ego around selected node (Key: 2)">2-Hop Ego</button>
-          <button class="btn btn-xs" id="btn-ego-reset" title="Clear highlight (Key: Esc)">Reset</button>
-        </div>
-        <div class="path-box">
-          <input type="text" id="path-target-input" class="text-input" placeholder="Shortest path to node ID..." />
-          <button class="btn btn-xs" id="btn-find-path">Find Path</button>
-        </div>
-        <div id="path-result" class="muted-note"></div>
-      </div>
-
-      <div class="panel-section sidebar-footer-section">
-        <button type="button" class="btn btn-xs" id="btn-reset-client-state" title="Clear saved view, layout, filter, and folder preferences">
-          Reset Saved State
+      <div class="topbar-actions">
+        <button type="button" id="btn-search" class="btn btn-sm btn-ghost" aria-label="Search knowledge graph (Ctrl+K)" title="Search (Ctrl+K)">
+          <span class="btn-icon" aria-hidden="true">&#8981;</span>
+          <span class="hide-sm">Search</span>
+          <kbd class="kbd hide-md">Ctrl K</kbd>
         </button>
+        <button type="button" id="btn-open-sources" class="btn btn-sm" aria-label="Open data sources" title="Switch data source">Sources</button>
+        <button type="button" id="btn-refresh" class="btn btn-sm btn-icon-only" aria-label="Refresh workspace" title="Refresh workspace">&#8635;</button>
+        <button type="button" id="btn-info" class="btn btn-sm btn-icon-only" aria-label="Guide for current workspace" title="Workspace guide">?</button>
+        <button type="button" id="btn-theme" class="btn btn-sm btn-icon-only" aria-label="Toggle color theme" title="Toggle theme (Dark / Light / System)">&#9680;</button>
       </div>
-    </aside>
+    </header>
 
-    <!-- Center Viewport -->
-    <section class="viewport">
-      <div id="canvas-stage" class="canvas-stage">
-        <div id="cy" class="cy-container"></div>
-        <div class="canvas-mode-switcher" id="canvas-mode-switcher" role="tablist" aria-label="Graph view mode">
-          <button type="button" class="canvas-mode-btn active" role="tab" aria-selected="true" data-graph-mode="meta" id="graph-mode-meta-btn">Meta-Graph</button>
-          <button type="button" class="canvas-mode-btn" role="tab" aria-selected="false" data-graph-mode="overview" id="graph-mode-overview-btn">Big Image</button>
-          <button type="button" class="canvas-mode-btn" role="tab" aria-selected="false" data-graph-mode="graph" id="graph-mode-subgraph-btn" disabled title="Select a cluster or node subgraph first">Subgraph</button>
-        </div>
-        <div id="canvas-truncation-hud" class="canvas-truncation-hud hidden" role="status" aria-live="polite">
-          <span id="canvas-truncation-text"></span>
-          <button type="button" class="btn btn-xs" id="btn-truncation-rank" title="Switch hub ranking between degree and PageRank">Rank: degree</button>
-          <button type="button" class="btn btn-xs" id="btn-truncation-full" title="Load all nodes without top-K truncation">Load Full</button>
-        </div>
-        <div class="canvas-hud" id="canvas-hud"></div>
-        <button type="button" class="selection-chip hidden" id="canvas-selection-chip" aria-label="Open inspector for selected item">
-          <span class="selection-chip-dot" aria-hidden="true"></span>
-          <span class="selection-chip-label" id="canvas-selection-chip-label"></span>
-          <span class="selection-chip-cta">Inspect</span>
-        </button>
-        <div id="canvas-tab-info" class="canvas-tab-info"></div>
-      </div>
+    <div id="status-toast" class="status-toast" role="status" aria-live="polite" aria-atomic="true"></div>
 
-      <div id="data-subtab-bar" class="workspace-subtab-bar hidden" role="tablist" aria-label="Data views" hidden>
-        <button type="button" class="workspace-subtab-btn active" role="tab" aria-selected="true" data-data-subtab="table" id="data-subtab-table-btn">
-          <span>Table</span>
-          <span class="subtab-badge hidden" id="data-subtab-table-badge"></span>
-        </button>
-        <button type="button" class="workspace-subtab-btn" role="tab" aria-selected="false" data-data-subtab="audit" id="data-subtab-audit-btn">
-          <span>Audit</span>
-          <span class="subtab-badge hidden" id="data-subtab-audit-badge"></span>
-        </button>
-        <button type="button" class="workspace-subtab-btn" role="tab" aria-selected="false" data-data-subtab="schema" id="data-subtab-schema-btn">
-          <span>Schema</span>
-        </button>
-      </div>
+    <main id="main-workspace" class="main-shell">
+      <!-- ==================== GRAPH WORKSPACE ==================== -->
+      <section id="panel-graph" class="workspace workspace-graph" role="tabpanel" aria-labelledby="tab-graph">
+        <div class="graph-toolbar" role="toolbar" aria-label="Graph controls">
+          <div class="toolbar-group">
+            <button type="button" id="btn-toggle-explorer" class="btn btn-xs btn-mobile-only" aria-expanded="false" aria-controls="explorer-drawer">Controls</button>
+            <div class="segmented" id="graph-mode-tabs" role="tablist" aria-label="Graph view mode">
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-graph-mode="catalog" tabindex="-1">Catalog</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-graph-mode="universe" tabindex="-1">Universe</button>
+              <button type="button" class="seg-btn" role="tab" aria-selected="true" data-graph-mode="partition" tabindex="0">Partition</button>
+            </div>
+            <label class="sr-only" for="graph-select">Active graph partition</label>
+            <select id="graph-select" class="select select-sm" aria-label="Select graph partition"></select>
+          </div>
 
-      <div id="secondary-view" class="secondary-view hidden"></div>
-    </section>
-
-    <!-- Right Lazy-Hydrated Inspector (slide-over drawer on mobile) -->
-    <aside class="inspector" id="right-inspector" aria-label="Record inspector">
-      <div class="inspector-header">
-        <span class="section-title" id="inspector-title">Inspector</span>
-        <div class="inspector-header-actions">
-          <button type="button" class="btn btn-xs" id="inspector-close" title="Clear selection">Clear</button>
-          <button type="button" class="btn btn-xs mobile-only" id="inspector-drawer-close" aria-label="Close inspector drawer">Close</button>
-        </div>
-      </div>
-      <div id="inspector-body" class="inspector-body">
-        <div class="empty-state">
-          Click any graph hub, node, edge, or conflict to inspect full lazy-hydrated metadata, properties, metrics, lineage, and raw JSONL.
-        </div>
-      </div>
-    </aside>
-  </main>
-
-  <!-- Global Ctrl+K BM25 Search Modal -->
-  <dialog class="modal-backdrop hidden" id="search-modal" closedby="any" aria-label="Global cross-graph search">
-    <div class="modal-card">
-      <div class="modal-header">
-        <input type="text" id="global-search-input" class="modal-search-input" placeholder="Search nodes, edges, conflicts, properties across all graphs (BM25 full-text search)..." autocomplete="off" />
-        <button class="btn btn-xs" id="close-search-btn">Esc</button>
-      </div>
-      <div class="modal-filters">
-        <select id="search-type-filter" class="select-input-sm">
-          <option value="">All record types</option>
-          <option value="node">Nodes</option>
-          <option value="edge">Edges</option>
-          <option value="conflict">Conflicts</option>
-        </select>
-        <select id="search-status-filter" class="select-input-sm">
-          <option value="">All statuses</option>
-          <option value="active">active</option>
-          <option value="disputed">disputed</option>
-          <option value="superseded">superseded</option>
-          <option value="retracted">retracted</option>
-          <option value="open">open</option>
-        </select>
-        <span id="search-latency" class="muted-note"></span>
-      </div>
-      <div id="search-results" class="search-results"></div>
-    </div>
-  </dialog>
-
-  <!-- Google Drive OAuth Login & Directory Picker Modal -->
-  <dialog id="gdrive-dialog" class="gdrive-dialog" closedby="any" aria-labelledby="gdrive-dialog-title">
-    <div class="gdrive-dialog-header">
-      <h1 id="gdrive-dialog-title">Google Drive — Read-Only Directory Source</h1>
-      <button type="button" class="btn btn-xs" id="gdrive-close-btn" aria-label="Close Google Drive dialog">Close</button>
-    </div>
-
-    <div class="gdrive-dialog-body">
-      <div id="gdrive-status-banner" class="gdrive-banner hidden"></div>
-
-      <!-- Unauthenticated Pane -->
-      <div id="gdrive-unauth-pane" class="meta-card">
-        <div>
-          <strong>Sign in to browse your Google Drive directories</strong>
-          <p class="muted-note" style="margin:6px 0 0;">
-            Uses strictly read-only <code>drive.readonly</code> OAuth2 PKCE authentication.
-            Your session and compiled AOT cache are completely isolated per user and per directory.
-          </p>
-        </div>
-        <div class="btn-row" style="margin-top:6px;">
-          <button type="button" class="btn btn-primary" id="gdrive-login-btn" autofocus>
-            Sign in with Google Drive
-          </button>
-        </div>
-        <div id="gdrive-unconfigured-note" class="gdrive-banner gdrive-banner-warn hidden">
-          Google Drive OAuth is not configured on this server yet. Set
-          <code>KNOWGRAPH_GDRIVE_CLIENT_ID</code> &amp; <code>KNOWGRAPH_GDRIVE_CLIENT_SECRET</code>
-          (or place a Google OAuth <code>credentials.json</code> file) and restart the server.
-        </div>
-      </div>
-
-      <!-- Authenticated Directory Picker Pane -->
-      <div id="gdrive-auth-pane" class="gdrive-auth-pane hidden">
-        <div class="gdrive-user-bar">
-          <span id="gdrive-user-label">Signed in</span>
-          <div class="btn-row">
-            <button type="button" class="btn btn-xs hidden" id="gdrive-use-local-btn">Switch to Local</button>
-            <button type="button" class="btn btn-xs" id="gdrive-logout-btn">Sign Out</button>
+          <div class="toolbar-group">
+            <span id="canvas-hud" class="hud-chip" aria-live="polite">0 nodes · 0 edges</span>
+            <button type="button" id="btn-labels" class="btn btn-xs" aria-pressed="true" title="Toggle node labels">Labels</button>
+            <button type="button" id="renderer-toggle" class="btn btn-xs" aria-label="Switch renderer" title="Switch WebGL2 / Canvas2D">WebGL2</button>
+            <button type="button" id="btn-fit" class="btn btn-xs" title="Fit graph to view (0)">Fit</button>
+            <button type="button" id="btn-toggle-inspector" class="btn btn-xs btn-mobile-only" aria-expanded="false" aria-controls="inspector-drawer">Inspect</button>
           </div>
         </div>
 
-        <div class="gdrive-toolbar">
-          <button type="button" class="btn btn-xs" id="gdrive-tab-mydrive">My Drive</button>
-          <button type="button" class="btn btn-xs" id="gdrive-tab-shared">Shared with me</button>
-          <input type="search" id="gdrive-search-input" class="text-input" style="flex:1; min-width:160px;" placeholder="Search Drive folders by name..." aria-label="Search Google Drive folders" />
-          <button type="button" class="btn btn-xs" id="gdrive-search-btn">Search</button>
-          <button type="button" class="btn btn-xs btn-primary" id="gdrive-use-current-btn" disabled>Select Current Folder</button>
-        </div>
+        <div class="graph-grid">
+          <aside id="explorer-drawer" class="side-panel explorer-panel" aria-label="Explorer controls"></aside>
 
-        <div id="gdrive-breadcrumbs" class="gdrive-breadcrumbs"></div>
-        <div id="gdrive-folder-list" class="gdrive-folder-list"></div>
-
-        <div class="gdrive-manual-row">
-          <input type="text" id="gdrive-manual-id-input" class="text-input" style="flex:1;" placeholder="Or paste a Google Drive folder ID directly..." aria-label="Google Drive folder ID" />
-          <button type="button" class="btn btn-xs" id="gdrive-manual-select-btn">Open Folder ID</button>
-        </div>
-      </div>
-    </div>
-  </dialog>
-
-  <!-- Multi-Source Graph Loader Modal -->
-  <dialog id="sources-dialog" class="gdrive-dialog sources-dialog" closedby="any" aria-labelledby="sources-dialog-title">
-    <div class="gdrive-dialog-header">
-      <h1 id="sources-dialog-title">Graph Sources — Read-Only Loader</h1>
-      <button type="button" class="btn btn-xs" id="sources-close-btn" aria-label="Close Graph Sources dialog">Close</button>
-    </div>
-
-    <div class="gdrive-dialog-body">
-      <div id="sources-status-banner" class="gdrive-banner hidden" role="status" aria-live="polite"></div>
-
-      <section class="source-section" aria-label="Quick Sources">
-        <div class="section-title">Quick Sources</div>
-        <div class="sources-grid">
-          <div class="source-card">
-            <div class="source-card-title">Server Workspace</div>
-            <p class="muted-note">Use the active server-hosted knowledge-graphs directory.</p>
-            <button type="button" class="btn btn-sm" id="src-btn-server">Use Server Workspace</button>
+          <div id="graph-stage" class="graph-stage">
+            <div id="canvas-host" class="canvas-host"></div>
+            <div id="catalog-overlay" class="catalog-overlay hidden" aria-label="Graph catalog"></div>
+            <div id="graph-empty" class="empty-overlay hidden">
+              <p class="empty-title">No knowledge graph loaded</p>
+              <p class="empty-sub">Open Sources to load a local directory, ZIP archive, GitHub repository, or Google Drive folder.</p>
+              <button type="button" id="btn-empty-sources" class="btn btn-primary btn-sm">Open Sources</button>
+            </div>
+            <div id="node-tooltip" class="node-tooltip hidden" role="tooltip"></div>
+            <div id="canvas-truncation-hud" class="truncation-hud hidden"></div>
+            <div class="canvas-fab" role="group" aria-label="Zoom controls">
+              <button type="button" id="btn-zoom-in" class="btn btn-xs btn-icon-only" aria-label="Zoom in" title="Zoom in (+)">+</button>
+              <button type="button" id="btn-zoom-out" class="btn btn-xs btn-icon-only" aria-label="Zoom out" title="Zoom out (-)">&minus;</button>
+              <button type="button" id="btn-clear-focus" class="btn btn-xs hidden" aria-label="Clear highlight">Reset Focus</button>
+            </div>
           </div>
-          <div class="source-card">
-            <div class="source-card-title">Google Drive</div>
-            <p class="muted-note">Browse a read-only Google Drive knowledge-graphs folder.</p>
-            <button type="button" class="btn btn-sm" id="src-btn-gdrive">Open Google Drive</button>
-          </div>
-          <div class="source-card">
-            <div class="source-card-title">Local Folder (FSAPI)</div>
-            <p class="muted-note">Pick a local folder directly in Chrome/Edge via WASM.</p>
-            <button type="button" class="btn btn-sm" id="src-btn-local-dir">Pick Local Folder</button>
-          </div>
-          <div class="source-card">
-            <div class="source-card-title">Local Folder (Browser Fallback)</div>
-            <p class="muted-note">Compatible with Firefox/Safari via directory file input.</p>
-            <label for="src-input-webkitdir" class="btn btn-sm source-file-label">Choose Folder...</label>
-            <input type="file" id="src-input-webkitdir" webkitdirectory multiple class="hidden" />
-          </div>
+
+          <aside id="inspector-drawer" class="side-panel inspector-panel" aria-label="Record inspector"></aside>
         </div>
       </section>
 
-      <section class="source-section" aria-label="Upload ZIP or JSONL Files">
-        <div class="section-title">Upload ZIP Archive or .jsonl Files (WASM, Browser-Only)</div>
-        <div id="src-drop-zone" class="drop-zone" tabindex="0" role="region" aria-label="Drop a .zip archive or .jsonl/.json files here">
-          <div class="drop-zone-title">Drop a <code>.zip</code> archive or <code>.jsonl</code> / <code>.json</code> files here</div>
-          <div class="muted-note">Compiled strictly read-only in your browser with zero server uploads.</div>
-          <div class="btn-row drop-zone-actions">
-            <label for="src-input-zip" class="btn btn-sm btn-primary source-file-label">Select .zip Archive</label>
-            <label for="src-input-files" class="btn btn-sm source-file-label">Select .jsonl / .json Files</label>
+      <!-- ==================== DATA WORKSPACE ==================== -->
+      <section id="panel-data" class="workspace workspace-data hidden" role="tabpanel" aria-labelledby="tab-data">
+        <div class="data-header">
+          <div class="segmented" id="data-subtabs" role="tablist" aria-label="Data views">
+            <button type="button" class="seg-btn" role="tab" aria-selected="true" data-subtab="records" tabindex="0">Records</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-subtab="diagnostics" tabindex="-1">Diagnostics</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-subtab="schema" tabindex="-1">Schema</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-subtab="archive" tabindex="-1">Archive</button>
           </div>
-          <input type="file" id="src-input-zip" accept=".zip" class="hidden" />
-          <input type="file" id="src-input-files" multiple accept=".jsonl,.json" class="hidden" />
+          <label class="sr-only" for="data-graph-select">Filter data by graph partition</label>
+          <select id="data-graph-select" class="select select-sm" aria-label="Data graph partition"></select>
         </div>
+        <div id="data-view-host" class="data-view-host"></div>
       </section>
 
-      <section class="source-section" aria-label="GitHub Repository">
-        <div class="section-title">GitHub Repository (Read-Only, WASM)</div>
-        <form id="src-github-form" class="source-card source-github-card">
-          <div class="source-form-grid">
-            <label class="source-field">
-              <span class="source-field-label">Repository (<code>owner/repo</code>)</span>
-              <input type="text" id="src-gh-repo" class="text-input" placeholder="owner/repo" autocomplete="off" required />
+      <!-- ==================== INSIGHTS WORKSPACE ==================== -->
+      <section id="panel-insights" class="workspace workspace-insights hidden" role="tabpanel" aria-labelledby="tab-insights">
+        <div class="data-header">
+          <div class="insights-title-row">
+            <h2 class="section-heading">Graph Science &amp; Epistemic Insights</h2>
+            <span id="insights-subtitle" class="muted-note"></span>
+          </div>
+          <label class="sr-only" for="insights-graph-select">Select graph partition for insights</label>
+          <select id="insights-graph-select" class="select select-sm" aria-label="Insights graph partition"></select>
+        </div>
+        <div id="insights-host" class="insights-host"></div>
+      </section>
+    </main>
+
+    <!-- ==================== SEARCH DIALOG (Ctrl+K) ==================== -->
+    <dialog id="search-modal" class="modal modal-search" closedby="any" aria-labelledby="search-modal-title">
+      <div class="modal-head">
+        <h2 id="search-modal-title" class="modal-title">BM25F Full-Text Search</h2>
+        <button type="button" id="search-close-btn" class="btn btn-xs btn-icon-only" aria-label="Close search">&times;</button>
+      </div>
+      <div class="modal-body">
+        <label class="sr-only" for="search-input">Search query</label>
+        <input id="search-input" class="input" type="search" placeholder="Search nodes, edges, conflicts, aliases (supports synonyms like bc/because)..." autocomplete="off" />
+        <div class="search-filters">
+          <label class="sr-only" for="search-type-filter">Record type</label>
+          <select id="search-type-filter" class="select select-xs">
+            <option value="">All records</option>
+            <option value="node">Nodes</option>
+            <option value="edge">Edges</option>
+            <option value="conflict">Conflicts</option>
+          </select>
+          <label class="sr-only" for="search-scope-filter">Graph scope</label>
+          <select id="search-scope-filter" class="select select-xs">
+            <option value="">All graphs</option>
+          </select>
+          <span id="search-count" class="muted-note">Type to search</span>
+        </div>
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+    </dialog>
+
+    <!-- ==================== SOURCES DIALOG ==================== -->
+    <dialog id="sources-dialog" class="modal modal-sources" closedby="any" aria-labelledby="sources-modal-title">
+      <div class="modal-head">
+        <h2 id="sources-modal-title" class="modal-title">Data Sources (Read-Only)</h2>
+        <button type="button" id="sources-close-btn" class="btn btn-xs btn-icon-only" aria-label="Close sources">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="sources-status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+        <div class="source-grid">
+          <div class="source-card">
+            <h3 class="source-card-title">Connected Server</h3>
+            <p class="muted-note">Binary KGB1 streaming with ETag caching and server-side indexing.</p>
+            <div class="btn-row">
+              <button type="button" id="src-btn-server" class="btn btn-sm btn-primary">Use Server</button>
+              <button type="button" id="src-btn-gdrive" class="btn btn-sm">Google Drive</button>
+            </div>
+          </div>
+
+          <div class="source-card">
+            <h3 class="source-card-title">Browser Local (WASM Worker)</h3>
+            <p class="muted-note">Strictly read-only (<code>mode: "read"</code>). Zero server uploads.</p>
+            <div class="btn-row">
+              <button type="button" id="src-btn-local-dir" class="btn btn-sm">Open Folder</button>
+              <label class="btn btn-sm file-label" for="src-input-webkitdir">Browse Dir</label>
+              <input id="src-input-webkitdir" class="sr-only" type="file" webkitdirectory multiple />
+            </div>
+          </div>
+        </div>
+
+        <div id="src-drop-zone" class="drop-zone">
+          <p class="drop-title">Drop a <code>.zip</code>, <code>.jsonl</code>, or <code>.json</code> archive here</p>
+          <div class="btn-row">
+            <label class="btn btn-xs file-label" for="src-input-zip">Choose ZIP</label>
+            <input id="src-input-zip" class="sr-only" type="file" accept=".zip" />
+            <label class="btn btn-xs file-label" for="src-input-files">Choose JSONL/JSON</label>
+            <input id="src-input-files" class="sr-only" type="file" accept=".jsonl,.json" multiple />
+          </div>
+        </div>
+
+        <form id="src-github-form" class="gh-form">
+          <h3 class="source-card-title">GitHub Repository (Read-Only)</h3>
+          <div class="gh-grid">
+            <label class="field">
+              <span>Repository</span>
+              <input id="src-gh-repo" class="input input-sm" type="text" placeholder="owner/repo or URL" required />
             </label>
-            <label class="source-field">
-              <span class="source-field-label">Branch / Ref</span>
-              <input type="text" id="src-gh-branch" class="text-input" value="main" placeholder="main" autocomplete="off" />
+            <label class="field">
+              <span>Branch</span>
+              <input id="src-gh-branch" class="input input-sm" type="text" value="main" />
             </label>
-            <label class="source-field">
-              <span class="source-field-label">Subdirectory (optional)</span>
-              <input type="text" id="src-gh-path" class="text-input" placeholder="knowledge-graphs" autocomplete="off" />
+            <label class="field">
+              <span>Subpath</span>
+              <input id="src-gh-path" class="input input-sm" type="text" placeholder="knowledge-graphs" />
             </label>
-            <label class="source-field">
-              <span class="source-field-label">GitHub Token (optional, in-memory only)</span>
-              <input type="password" id="src-gh-token" class="text-input" placeholder="ghp_... (for private repos or higher rate limits)" autocomplete="off" />
+            <label class="field">
+              <span>PAT (memory only)</span>
+              <input id="src-gh-token" class="input input-sm" type="password" placeholder="Optional for private repos" autocomplete="off" />
             </label>
           </div>
           <div class="btn-row">
-            <button type="submit" class="btn btn-sm btn-primary" id="src-btn-gh-load">Load from GitHub</button>
+            <button type="submit" id="src-btn-gh-load" class="btn btn-sm btn-primary">Load from GitHub</button>
           </div>
         </form>
-      </section>
-    </div>
-  </dialog>
-</body>
+      </div>
+    </dialog>
+
+    <!-- ==================== GOOGLE DRIVE DIALOG ==================== -->
+    <dialog id="gdrive-dialog" class="modal modal-gdrive" closedby="any" aria-labelledby="gdrive-modal-title">
+      <div class="modal-head">
+        <h2 id="gdrive-modal-title" class="modal-title">Google Drive (Read-Only)</h2>
+        <button type="button" id="gdrive-close-btn" class="btn btn-xs btn-icon-only" aria-label="Close Google Drive">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="gdrive-status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+        <div id="gdrive-unauth-pane" class="gdrive-pane">
+          <p class="muted-note">Sign in with read-only Google Drive access to browse and load your <code>knowledge-graphs/</code> folder in an isolated session cache.</p>
+          <p id="gdrive-unconfigured-note" class="muted-note hidden">Google Drive OAuth is not configured on this server.</p>
+          <div class="btn-row">
+            <button type="button" id="gdrive-login-btn" class="btn btn-sm btn-primary">Sign in with Google</button>
+          </div>
+        </div>
+
+        <div id="gdrive-auth-pane" class="gdrive-pane hidden">
+          <div class="gdrive-bar">
+            <span id="gdrive-user-label" class="muted-note"></span>
+            <div class="btn-row">
+              <button type="button" id="gdrive-use-local-btn" class="btn btn-xs hidden">Switch to Local</button>
+              <button type="button" id="gdrive-logout-btn" class="btn btn-xs">Sign Out</button>
+            </div>
+          </div>
+          <div class="gdrive-controls">
+            <div class="btn-row">
+              <button type="button" id="gdrive-tab-mydrive" class="btn btn-xs">My Drive</button>
+              <button type="button" id="gdrive-tab-shared" class="btn btn-xs">Shared</button>
+            </div>
+            <div class="gdrive-search">
+              <label class="sr-only" for="gdrive-search-input">Search Drive folders</label>
+              <input id="gdrive-search-input" class="input input-xs" type="search" placeholder="Search folders..." />
+              <button type="button" id="gdrive-search-btn" class="btn btn-xs">Search</button>
+            </div>
+          </div>
+          <nav id="gdrive-breadcrumbs" class="breadcrumbs" aria-label="Drive folder path"></nav>
+          <div id="gdrive-folder-list" class="gdrive-list"></div>
+          <div class="gdrive-footer">
+            <button type="button" id="gdrive-use-current-btn" class="btn btn-xs btn-primary" disabled>Select Current Folder</button>
+            <div class="gdrive-manual">
+              <label class="sr-only" for="gdrive-manual-id-input">Folder ID</label>
+              <input id="gdrive-manual-id-input" class="input input-xs" type="text" placeholder="Or paste folder ID..." />
+              <button type="button" id="gdrive-manual-select-btn" class="btn btn-xs">Load ID</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- ==================== GUIDE DIALOG ==================== -->
+    <dialog id="info-dialog" class="modal modal-info" closedby="any" aria-labelledby="info-modal-title">
+      <div class="modal-head">
+        <h2 id="info-modal-title" class="modal-title">Workspace Guide</h2>
+        <button type="button" id="info-close-btn" class="btn btn-xs btn-icon-only" aria-label="Close guide">&times;</button>
+      </div>
+      <div id="info-modal-body" class="modal-body"></div>
+    </dialog>
+
+    <script type="module" src="/static/js/main.js"></script>
+  </body>
 </html>

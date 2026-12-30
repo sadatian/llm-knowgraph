@@ -1,6 +1,6 @@
 //! Strictly read-only Model Context Protocol (MCP) server for `knowgraph-rs`.
 //!
-//! Exposes 6 in-memory read-only tools over either stdio (default) or Streamable HTTP
+//! Exposes 7 in-memory read-only tools over either stdio (default) or Streamable HTTP
 //! transports, sharing a single JSON-RPC 2.0 dispatcher with zero write-back.
 
 pub mod http;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::config::{AppConfig, BackendType};
 use crate::storage::create_storage_backend;
-use crate::store::compiled::StoreHandle;
+use crate::store::workspace_store::StoreHandle;
 
 pub use tools::{handle_jsonrpc_message, tool_definitions, MCP_PROTOCOL_VERSION};
 
@@ -53,19 +53,19 @@ pub async fn run(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
     let store_handle = StoreHandle::new(storage, false);
     let report = store_handle.build(true).await?;
     tracing::info!(
-        total_slugs = report.total_slugs,
+        total_partitions = report.total_partitions,
         elapsed_ms = report.elapsed_ms,
         backend = cfg.backend.as_str(),
-        "Compiled read-only store for MCP server"
+        "Compiled read-only workspace for MCP server"
     );
 
-    let store: Arc<_> = store_handle
+    let workspace: Arc<_> = store_handle
         .load()
         .ok_or("Store compilation succeeded without producing a snapshot")?;
 
     match args.transport.trim().to_ascii_lowercase().as_str() {
-        "stdio" => stdio::serve_stdio(store).await,
-        "http" => http::serve_http(store, &args.host, args.port).await,
+        "stdio" => stdio::serve_stdio(workspace).await,
+        "http" => http::serve_http(workspace, &args.host, args.port, &cfg).await,
         other => Err(format!(
             "Unsupported MCP transport '{other}': expected 'stdio' or 'http'"
         )

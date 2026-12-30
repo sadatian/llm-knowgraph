@@ -11,7 +11,7 @@ use crate::auth::session::{SessionManager, UserSession};
 use crate::config::AppConfig;
 use crate::storage::gdrive::{validate_drive_id, AccessTokenProvider, GDriveBackend};
 use crate::storage::{StorageBackend, StorageError};
-use crate::store::compiled::{BuildReport, StoreHandle};
+use crate::store::workspace_store::{BuildReport, StoreHandle};
 
 pub fn hash_tenant_component(prefix: &str, value: &str) -> String {
     let mut h = Sha256::new();

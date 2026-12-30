@@ -35,13 +35,13 @@ use crate::auth::session::{SessionManager, UpstashRedisSessionStore, SESSION_COO
 use crate::auth::tenant::{TenantContext, TenantManager};
 use crate::config::{AppConfig, BackendType};
 use crate::storage::create_storage_backend;
-use crate::store::compiled::StoreHandle;
+use crate::store::workspace_store::StoreHandle;
 use crate::VERSION;
 
 pub const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 const RATE_LIMIT_MAX_BUCKETS: usize = 4096;
 const RATE_LIMIT_STALE_DURATION: Duration = Duration::from_secs(600);
-pub const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+pub const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://api.github.com https://raw.githubusercontent.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 /// Thread-safe bounded in-memory token-bucket rate limiter.
 pub struct TokenBucketLimiter {
@@ -134,13 +134,22 @@ const DEV_PASS_REFILL_PER_SEC: f64 = 10.0 / 60.0;
 pub fn rate_limit_rule(method: &Method, path: &str) -> Option<(&'static str, f64, f64)> {
     if *method == Method::POST && path == "/api/v1/reload" {
         Some(("reload", 6.0, 6.0 / 60.0))
+    } else if *method == Method::GET && path == "/api/v1/search" {
+        Some(("search", 120.0, 2.0))
     } else if *method == Method::GET
         && path.starts_with("/api/v1/graphs/")
-        && path.ends_with("/replay")
+        && path.ends_with("/path")
     {
-        Some(("replay", 60.0, 1.0))
-    } else if *method == Method::POST && path == "/api/v1/delta-studio/validate" {
-        Some(("validate", 30.0, 30.0 / 60.0))
+        Some(("path", 60.0, 1.0))
+    } else if *method == Method::GET
+        && path.starts_with("/api/v1/graphs/")
+        && path.ends_with("/raw")
+    {
+        Some(("raw", 60.0, 1.0))
+    } else if *method == Method::GET && path.starts_with("/api/v1/archive/") {
+        Some(("archive", 60.0, 1.0))
+    } else if *method == Method::GET && path == "/api/v1/auth/gdrive/login" {
+        Some(("oauth_login", 20.0, 20.0 / 60.0))
     } else {
         None
     }
@@ -263,11 +272,14 @@ pub async fn init_app_state(config: AppConfig, auto_build: bool) -> Arc<AppState
         config.session_ttl_seconds,
         oauth_client.clone(),
     ));
-    if let Some(redis_store) =
-        UpstashRedisSessionStore::from_env(http_client.clone(), session_manager.secret_bytes())
-    {
+    if let Some(redis_store) = UpstashRedisSessionStore::from_config(
+        http_client.clone(),
+        config.upstash_redis_rest_url.as_deref(),
+        config.upstash_redis_rest_token.as_deref(),
+        session_manager.secret_bytes(),
+    ) {
         session_manager.set_external_store(Arc::new(redis_store));
-        tracing::info!("External encrypted Upstash Redis session store active");
+        tracing::info!("External AEAD-encrypted Upstash Redis session store active");
     }
     let tenant_manager = Arc::new(TenantManager::new(
         &config,
@@ -301,8 +313,8 @@ pub async fn run_lazy_initial_build(state: Arc<AppState>) {
         match def_ctx.store_handle.build(false).await {
             Ok(rep) => {
                 tracing::info!(
-                    "Background AOT build ready: {} slug(s) in {:.2} ms",
-                    rep.total_slugs,
+                    "Background AOT build ready: {} partition(s) in {:.2} ms",
+                    rep.total_partitions,
                     rep.elapsed_ms
                 );
                 state.ready.store(true, Ordering::Relaxed);
@@ -391,8 +403,15 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     .with_state(state)
 }
 
-fn is_dev_password_gate_exempt(path: &str) -> bool {
-    matches!(path, "/healthz" | "/readyz")
+fn is_dev_password_gate_exempt(path: &str, config: &AppConfig) -> bool {
+    if matches!(path, "/healthz" | "/readyz") {
+        return true;
+    }
+    path == "/metrics"
+        && config
+            .metrics_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
 }
 
 fn client_ip_key(
@@ -492,7 +511,9 @@ async fn dev_password_gate_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    if state.config.dev_password_gate && !is_dev_password_gate_exempt(req.uri().path()) {
+    if state.config.dev_password_gate
+        && !is_dev_password_gate_exempt(req.uri().path(), &state.config)
+    {
         if is_cleartext_forwarded_http(&state.config, req.headers()) {
             let mut resp = error_response(
                 StatusCode::UPGRADE_REQUIRED,
@@ -867,6 +888,28 @@ pub fn json_bytes_response(
     resp
 }
 
+pub fn binary_bytes_response(
+    req_headers: &HeaderMap,
+    payload: Bytes,
+    etag: Option<&str>,
+    content_encoding: Option<&str>,
+    is_private: bool,
+) -> Response {
+    let inm = req_headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+    if etag_matches(inm, etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        apply_cache_headers(resp.headers_mut(), is_private, true, etag, None);
+        return resp;
+    }
+    let mut resp = Response::new(Body::from(payload));
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    apply_cache_headers(resp.headers_mut(), is_private, true, etag, content_encoding);
+    resp
+}
+
 pub fn json_obj_response(
     req_headers: &HeaderMap,
     obj: &Value,
@@ -1028,10 +1071,14 @@ pub fn cookie_secure_flag(config: &AppConfig, headers: &HeaderMap) -> bool {
     if let Some(sec) = config.cookie_secure {
         return sec;
     }
+    if !config.trust_proxy {
+        return false;
+    }
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.eq_ignore_ascii_case("https"))
+        .and_then(|s| s.split(',').rev().map(str::trim).find(|p| !p.is_empty()))
+        .map(|proto| proto.eq_ignore_ascii_case("https"))
         .unwrap_or(false)
 }
 
@@ -1052,6 +1099,9 @@ mod tests {
     #[test]
     fn csp_enforces_script_src_self_without_unpkg() {
         assert!(CSP_HEADER_VALUE.contains("script-src 'self' 'wasm-unsafe-eval';"));
+        assert!(CSP_HEADER_VALUE.contains("worker-src 'self';"));
+        assert!(CSP_HEADER_VALUE.contains("https://api.github.com"));
+        assert!(CSP_HEADER_VALUE.contains("https://raw.githubusercontent.com"));
         assert!(!CSP_HEADER_VALUE.contains("'unsafe-eval'"));
         assert!(!CSP_HEADER_VALUE.contains("unpkg.com"));
     }
@@ -1065,7 +1115,7 @@ mod tests {
         assert!(is_auth_exempt_path("/api/v1/health"));
         assert!(is_auth_exempt_path("/api/v1/auth/gdrive/status"));
         assert!(is_auth_exempt_path("/api/v1/auth/gdrive/login"));
-        assert!(!is_auth_exempt_path("/api/v1/meta"));
+        assert!(!is_auth_exempt_path("/api/v1/catalog"));
         assert!(!is_auth_exempt_path("/api/v1/graphs"));
         assert!(!is_auth_exempt_path("/api/v1/reload"));
     }
@@ -1077,14 +1127,60 @@ mod tests {
             Some(("reload", 6.0, 6.0 / 60.0))
         );
         assert_eq!(
-            rate_limit_rule(&Method::GET, "/api/v1/graphs/demo/replay"),
-            Some(("replay", 60.0, 60.0 / 60.0))
+            rate_limit_rule(&Method::GET, "/api/v1/search"),
+            Some(("search", 120.0, 2.0))
         );
         assert_eq!(
-            rate_limit_rule(&Method::POST, "/api/v1/delta-studio/validate"),
-            Some(("validate", 30.0, 30.0 / 60.0))
+            rate_limit_rule(&Method::GET, "/api/v1/graphs/demo/path"),
+            Some(("path", 60.0, 1.0))
         );
-        assert_eq!(rate_limit_rule(&Method::GET, "/api/v1/meta"), None);
+        assert_eq!(
+            rate_limit_rule(&Method::GET, "/api/v1/graphs/demo/raw"),
+            Some(("raw", 60.0, 1.0))
+        );
+        assert_eq!(
+            rate_limit_rule(&Method::GET, "/api/v1/archive/snap.jsonl"),
+            Some(("archive", 60.0, 1.0))
+        );
+        assert_eq!(
+            rate_limit_rule(&Method::GET, "/api/v1/auth/gdrive/login"),
+            Some(("oauth_login", 20.0, 20.0 / 60.0))
+        );
+        assert_eq!(rate_limit_rule(&Method::GET, "/api/v1/catalog"), None);
+    }
+
+    #[tokio::test]
+    async fn dev_password_gate_exempts_metrics_with_metrics_token() {
+        let cfg = AppConfig {
+            root: std::path::PathBuf::from("/nonexistent-passgate-metrics-root"),
+            dev_password_gate: true,
+            dev_password: Some("s3cr3t!".to_string()),
+            metrics_token: Some("scrape-tok".to_string()),
+            ..AppConfig::default()
+        };
+        let state = init_app_state(cfg, false).await;
+        let app = create_router(state);
+
+        // /metrics bypasses Basic dev gate and enforces Bearer metrics_token
+        let no_tok = app
+            .clone()
+            .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(no_tok.status(), StatusCode::UNAUTHORIZED);
+        assert!(!no_tok.headers().contains_key(WWW_AUTHENTICATE));
+
+        let with_tok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header(AUTHORIZATION, "Bearer scrape-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_tok.status(), StatusCode::OK);
     }
 
     #[test]

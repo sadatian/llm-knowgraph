@@ -5,7 +5,6 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
-use subtle::ConstantTimeEq;
 
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
@@ -184,14 +183,25 @@ pub fn parse_proc_status_vm_rss_bytes(status: &str) -> u64 {
     0
 }
 
-/// Read current process resident set size (RSS) in bytes from `/proc/self/status` (`VmRSS:`) on Linux.
-/// Returns `0` on non-Linux platforms or if unreadable.
+/// Read current process resident set size (RSS) in bytes from `/proc/self/status` (`VmRSS:`) on Linux,
+/// cached for 1 second to avoid per-request synchronous procfs reads.
 #[cfg(target_os = "linux")]
 pub fn process_resident_memory_bytes() -> u64 {
-    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
-        return 0;
-    };
-    parse_proc_status_vm_rss_bytes(&status)
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    static CACHE: OnceLock<Mutex<(Instant, u64)>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(10), 0)));
+    let mut guard = lock.lock();
+    if guard.0.elapsed() >= Duration::from_secs(1) {
+        let val = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .map(|s| parse_proc_status_vm_rss_bytes(&s))
+            .unwrap_or(0);
+        *guard = (Instant::now(), val);
+    }
+    guard.1
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -201,24 +211,7 @@ pub fn process_resident_memory_bytes() -> u64 {
 
 /// Check `Authorization: Bearer <token>` against `expected` in constant time.
 pub fn verify_metrics_bearer(headers: &HeaderMap, expected: &str) -> bool {
-    let auth_hdr = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let mut parts = auth_hdr.split_whitespace();
-    let Some(scheme) = parts.next() else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return false;
-    }
-    let Some(provided) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-    !provided.is_empty() && bool::from(provided.as_bytes().ct_eq(expected.as_bytes()))
+    crate::auth::token::verify_bearer_header(headers, expected)
 }
 
 #[cfg(test)]

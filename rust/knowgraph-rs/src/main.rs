@@ -1,4 +1,4 @@
-//! CLI entrypoint for knowgraph-rs (`serve`, `audit`, `build`, `validate-delta`, `mcp`).
+//! CLI entrypoint for knowgraph-rs v5 (`serve`, `build`, `audit`, `mcp`).
 
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
@@ -8,17 +8,20 @@ use tokio::net::TcpListener;
 use tracing::info;
 
 use knowgraph_rs::api::{build_http_client, create_router, init_app_state};
-use knowgraph_rs::cli::audit::{format_audit_report, should_fail, AuditFormat, FailOn};
-use knowgraph_rs::compiler::loader::parse_delta_jsonl;
+use knowgraph_rs::cli::audit::{
+    count_failures, format_audit_report, should_fail, AuditFormat, FailOn,
+};
 use knowgraph_rs::config::{AppConfig, BackendType};
-use knowgraph_rs::engine::delta_studio::validate_and_preview_delta;
 use knowgraph_rs::mcp::McpArgs;
-use knowgraph_rs::models::{DeltaActor, DeltaDraftRequest};
 use knowgraph_rs::storage::create_storage_backend;
-use knowgraph_rs::store::compiled::StoreHandle;
+use knowgraph_rs::store::workspace_store::StoreHandle;
 
 #[derive(Parser)]
-#[command(name = "knowgraph-rs", version = knowgraph_rs::VERSION, about = "High-performance read-only AOT explorer & auditor for knowledge-graphs/")]
+#[command(
+    name = "knowgraph-rs",
+    version = knowgraph_rs::VERSION,
+    about = "KnowGraph v5 — high-performance read-only knowledge graph server, diagnostics CLI, and MCP server"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -43,28 +46,26 @@ enum Commands {
         #[arg(long)]
         lazy_build: bool,
     },
-    /// Run AOT compilation and print build telemetry
+    /// Compile the workspace and print build telemetry
     Build {
         #[arg(long)]
         root: Option<PathBuf>,
         #[arg(long)]
         backend: Option<String>,
-        #[arg(long)]
+        #[arg(long, alias = "graph")]
         slug: Option<String>,
         #[arg(long)]
         strict: bool,
         #[arg(long)]
         force: bool,
     },
-    /// Run Section 7 hygiene audit and print text, JSON, or SARIF 2.1.0 output
+    /// Run workspace diagnostics and print text, JSON, or SARIF 2.1.0 output
     Audit {
         #[arg(long)]
         root: Option<PathBuf>,
         #[arg(long)]
         backend: Option<String>,
-        #[arg(long, default_value = "folded")]
-        mode: String,
-        #[arg(long)]
+        #[arg(long, alias = "graph")]
         slug: Option<String>,
         #[arg(long)]
         strict: bool,
@@ -90,29 +91,14 @@ enum Commands {
         #[arg(long, default_value_t = 8421)]
         port: u16,
     },
-    /// Validate a local delta JSONL file against a compiled graph without starting HTTP
-    ValidateDelta {
-        /// Optional positional path to the delta JSONL file (alternative to --file / --delta)
-        file_pos: Option<PathBuf>,
-        #[arg(long)]
-        root: Option<PathBuf>,
-        #[arg(long)]
-        backend: Option<String>,
-        #[arg(long)]
-        slug: Option<String>,
-        #[arg(long, alias = "delta")]
-        file: Option<PathBuf>,
-        /// Exit non-zero on validation warnings as well as errors
-        #[arg(long, default_value_t = false)]
-        strict: bool,
-    },
 }
 
 fn init_tracing(cfg: &AppConfig, to_stderr: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(cfg.log_level.clone()));
-    let log_format = std::env::var("KNOWGRAPH_LOG_FORMAT")
-        .ok()
+    let log_format = cfg
+        .log_format
+        .as_deref()
         .map(|v| v.trim().to_ascii_lowercase())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| {
@@ -149,14 +135,6 @@ fn init_tracing(cfg: &AppConfig, to_stderr: bool) {
     }
 }
 
-fn audit_fail_count(report: &serde_json::Value, has_slug: bool) -> u64 {
-    if has_slug {
-        report["summary"]["fail_count"].as_u64().unwrap_or(0)
-    } else {
-        report["fail_count"].as_u64().unwrap_or(0)
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cfg = AppConfig::from_env();
@@ -183,14 +161,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let storage = create_storage_backend(&cfg, build_http_client())?;
             let handle = StoreHandle::new(storage, cfg.precompress_gzip);
             let rep = handle.build(force).await?;
-            let store = handle.load().expect("Store built");
+            let ws = handle.load().expect("Workspace built");
             if let Some(ref s) = slug {
-                if !store.slugs.contains_key(s) {
+                if !ws.index.partitions.contains_key(s) {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "status": "error",
-                            "detail": format!("Slug '{s}' not found in compiled store"),
+                            "detail": format!("Graph '{s}' not found in compiled workspace"),
                         }))?
                     );
                     std::process::exit(1);
@@ -198,20 +176,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let mut out = serde_json::json!({
                 "status": "ok",
-                "total_slugs": rep.total_slugs,
+                "total_partitions": rep.total_partitions,
                 "elapsed_ms": rep.elapsed_ms,
                 "global_hash": rep.global_hash,
                 "built_at": rep.built_at,
-                "slug": slug,
+                "graph_id": slug,
                 "force": force,
             });
             let mut fail_count = 0u64;
             if strict {
-                let audit = store.get_audit(slug.as_deref(), "folded");
-                fail_count = audit_fail_count(&audit, slug.is_some());
-                out["strict_fail_count"] = serde_json::json!(fail_count);
-                if fail_count > 0 {
-                    out["status"] = serde_json::json!("fail");
+                if let Some(diag) = ws.index.diagnostics_for(slug.as_deref()) {
+                    fail_count = count_failures(&diag);
+                    out["strict_fail_count"] = serde_json::json!(fail_count);
+                    if fail_count > 0 {
+                        out["status"] = serde_json::json!("fail");
+                    }
                 }
             }
             println!("{}", serde_json::to_string_pretty(&out)?);
@@ -222,7 +201,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Commands::Audit {
             root,
             backend,
-            mode,
             slug,
             strict,
             ci,
@@ -239,16 +217,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let storage = create_storage_backend(&cfg, build_http_client())?;
             let handle = StoreHandle::new(storage, false);
             handle.build(force).await?;
-            let store = handle.load().expect("Store built");
-            let report = store.get_audit(slug.as_deref(), &mode);
-            let has_slug = slug.is_some();
-            println!("{}", format_audit_report(&report, format, has_slug));
-            if has_slug && report["summary"].is_null() {
+            let ws = handle.load().expect("Workspace built");
+            let Some(report) = ws.index.diagnostics_for(slug.as_deref()) else {
+                eprintln!(
+                    "Graph '{}' not found in workspace",
+                    slug.as_deref().unwrap_or("")
+                );
                 std::process::exit(1);
-            }
+            };
+            println!("{}", format_audit_report(&report, format));
             let enforce = strict || ci || fail_on.is_some();
             let effective_fail_on = fail_on.unwrap_or(FailOn::Error);
-            if should_fail(&report, has_slug, effective_fail_on, enforce) {
+            if should_fail(&report, effective_fail_on, enforce) {
                 std::process::exit(1);
             }
         }
@@ -270,122 +250,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 port,
             };
             knowgraph_rs::mcp::run(args).await?;
-        }
-        Some(Commands::ValidateDelta {
-            file_pos,
-            root,
-            backend,
-            slug,
-            file,
-            strict,
-        }) => {
-            let file = file
-                .or(file_pos)
-                .ok_or("validate-delta requires a delta file path (positional or --file <PATH>)")?;
-            if let Some(r) = root {
-                cfg.root = r;
-            }
-            if let Some(b) = backend {
-                cfg.backend = BackendType::parse(&b);
-            }
-            let raw = std::fs::read(&file)?;
-            let file_display = file.display().to_string();
-            let slug_hint = slug.as_deref().unwrap_or("");
-            let parsed = parse_delta_jsonl(slug_hint, &file_display, &raw);
-
-            let storage = create_storage_backend(&cfg, build_http_client())?;
-            let handle = StoreHandle::new(storage, false);
-            handle.build(false).await?;
-            let store = handle.load().expect("Store built");
-
-            let meta = parsed.meta.as_ref().map(|m| &m.data);
-            let target_graph = slug
-                .clone()
-                .or_else(|| {
-                    meta.and_then(|m| m.get("target_graph"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_default();
-            let actor = match meta
-                .and_then(|m| m.get("actor"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("user")
-            {
-                "gemini" => DeltaActor::Gemini,
-                "script" => DeltaActor::Script,
-                _ => DeltaActor::User,
-            };
-            let source_chat = meta
-                .and_then(|m| m.get("source_chat"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("knowgraph-rs:cli")
-                .to_string();
-            let summary = meta
-                .and_then(|m| m.get("summary"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let ops: Vec<serde_json::Value> = parsed
-                .ops
-                .iter()
-                .map(|r| serde_json::Value::Object(r.data.clone()))
-                .collect();
-
-            let draft = DeltaDraftRequest {
-                target_graph: target_graph.clone(),
-                actor,
-                source_chat,
-                summary,
-                ops,
-                auto_canonicalize_symmetric: false,
-            };
-
-            let result = validate_and_preview_delta(&draft, &store);
-            let mut errors: Vec<serde_json::Value> = parsed
-                .parse_errors
-                .iter()
-                .map(|e| {
-                    serde_json::json!({
-                        "index": -1,
-                        "line": e.line_no,
-                        "field": "jsonl",
-                        "message": e.error,
-                    })
-                })
-                .collect();
-            if parsed.meta.is_none() {
-                errors.push(serde_json::json!({
-                    "index": -1,
-                    "line": 1,
-                    "field": "_delta_meta",
-                    "message": "Missing _delta_meta header record",
-                }));
-            }
-            if let Some(arr) = result["errors"].as_array() {
-                errors.extend(arr.iter().cloned());
-            }
-            let warnings = result["warnings"].as_array().cloned().unwrap_or_default();
-            let valid = errors.is_empty();
-
-            let output = serde_json::json!({
-                "valid": valid,
-                "strict": strict,
-                "file": file_display,
-                "target_graph": target_graph,
-                "op_count": parsed.ops.len(),
-                "error_count": errors.len(),
-                "warning_count": warnings.len(),
-                "errors": errors,
-                "warnings": warnings,
-                "dry_run": result["dry_run"],
-                "preview": result["preview"],
-            });
-            println!("{}", serde_json::to_string_pretty(&output)?);
-            if !valid || (strict && !warnings.is_empty()) {
-                std::process::exit(1);
-            }
         }
         Some(Commands::Serve {
             root,
@@ -430,7 +294,6 @@ async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
     let state = init_app_state(cfg.clone(), true).await;
 
-    // Spawn background lazy initial build if enabled (with Cloud ADC auth_required fallback)
     if cfg.lazy_build && state.tenant_manager.has_default_context() {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
@@ -438,26 +301,29 @@ async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Spawn optional local filesystem watcher
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
     #[cfg(feature = "watch")]
-    if cfg.watch && cfg.backend == BackendType::Local {
-        if let Some(def_ctx) = state.tenant_manager.default_context() {
+    let watcher_handle = if cfg.watch && cfg.backend == BackendType::Local {
+        state.tenant_manager.default_context().map(|def_ctx| {
             let root = cfg.resolved_root();
             let handle = Arc::clone(&def_ctx.store_handle);
             let interval = cfg.watch_interval_ms;
+            let wrx = shutdown_rx.clone();
             tokio::spawn(async move {
-                knowgraph_rs::engine::watcher::watch_and_recompile(root, handle, interval).await;
-            });
-        }
-    }
+                knowgraph_rs::engine::watcher::watch_and_recompile(root, handle, interval, wrx)
+                    .await;
+            })
+        })
+    } else {
+        None
+    };
 
-    // Spawn periodic background session & idle tenant reaper (60s interval), wired to graceful shutdown
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let reaper_state = Arc::clone(&state);
     let reaper_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await; // consume immediate first tick
+        ticker.tick().await;
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
@@ -484,7 +350,12 @@ async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         let _ = shutdown_tx.send(true);
     })
     .await?;
+
     let _ = reaper_handle.await;
+    #[cfg(feature = "watch")]
+    if let Some(wh) = watcher_handle {
+        let _ = wh.await;
+    }
     Ok(())
 }
 

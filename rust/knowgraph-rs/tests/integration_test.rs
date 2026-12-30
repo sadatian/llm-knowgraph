@@ -1,10 +1,10 @@
-//! Integration tests for knowgraph-rs verifying REST contracts, ETag/304, precompressed serving,
-//! Delta Studio, security headers, reload token auth, and GDrive OAuth status.
+//! Integration tests for knowgraph-rs v5 verifying REST + KGB1 binary contracts,
+//! ETag/304, precompressed serving, legacy aliases, security headers, reload token auth, and GDrive OAuth status.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::PathBuf;
 use tower::ServiceExt;
 
@@ -18,13 +18,17 @@ fn sample_kg_path() -> PathBuf {
         .expect("sample_kg fixture must exist")
 }
 
+async fn body_bytes(resp: axum::response::Response) -> bytes::Bytes {
+    resp.into_body().collect().await.unwrap().to_bytes()
+}
+
 async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bytes = body_bytes(resp).await;
     serde_json::from_slice(&bytes).expect("valid JSON response")
 }
 
 #[tokio::test]
-async fn test_full_rest_api_contracts_and_etag_304() {
+async fn test_full_v5_rest_and_binary_contracts_and_etag_304() {
     let cfg = AppConfig {
         root: sample_kg_path(),
         ..AppConfig::default()
@@ -32,7 +36,7 @@ async fn test_full_rest_api_contracts_and_etag_304() {
     let state = init_app_state(cfg, true).await;
     let app = create_router(state);
 
-    // 1. /healthz and /readyz + security headers
+    // 1. /healthz and /readyz + security headers + v5 CSP
     let r = app
         .clone()
         .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
@@ -66,9 +70,44 @@ async fn test_full_rest_api_contracts_and_etag_304() {
     assert_eq!(r_health.status(), StatusCode::OK);
     let h = body_json(r_health).await;
     assert_eq!(h["read_only"], true);
-    assert_eq!(h["slug_count"], 2);
+    assert_eq!(h["graph_count"], 2);
 
-    // 3. /api/v1/meta + ETag / 304
+    // 3. /api/v1/catalog (+ legacy /api/v1/meta alias) + ETag / 304
+    let r_cat = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/catalog")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cat.status(), StatusCode::OK);
+    let etag = r_cat
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let cat = body_json(r_cat).await;
+    assert_eq!(cat["kpis"]["graph_count"], 2);
+    assert_eq!(cat["graphs"].as_array().unwrap().len(), 2);
+
+    let r_cat_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/catalog")
+                .header("If-None-Match", &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cat_304.status(), StatusCode::NOT_MODIFIED);
+
     let r_meta = app
         .clone()
         .oneshot(
@@ -80,31 +119,8 @@ async fn test_full_rest_api_contracts_and_etag_304() {
         .await
         .unwrap();
     assert_eq!(r_meta.status(), StatusCode::OK);
-    let etag = r_meta
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    let meta = body_json(r_meta).await;
-    assert_eq!(meta["kpis"]["graph_count"], 2);
-    assert!(!meta["edges"].as_array().unwrap().is_empty());
 
-    let r_meta_304 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/meta")
-                .header("If-None-Match", &etag)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_meta_304.status(), StatusCode::NOT_MODIFIED);
-
-    // 4. /api/v1/overview
+    // 4. /api/v1/overview JSON and binary KGB1
     let r_ov = app
         .clone()
         .oneshot(
@@ -116,36 +132,64 @@ async fn test_full_rest_api_contracts_and_etag_304() {
         .await
         .unwrap();
     assert_eq!(r_ov.status(), StatusCode::OK);
-    assert_eq!(body_json(r_ov).await["graph_count"], 2);
+    assert_eq!(body_json(r_ov).await["clusters"].as_array().unwrap().len(), 2);
 
-    // 5. /api/v1/graphs/alpha_pipeline/skeleton (force + hierarchical + gzip)
-    let r_sk = app
+    let r_ov_bin = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/graphs/alpha_pipeline/skeleton?mode=folded&layout=force")
+                .uri("/api/v1/overview?format=bin")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(r_sk.status(), StatusCode::OK);
-    let sk_etag = r_sk
+    assert_eq!(r_ov_bin.status(), StatusCode::OK);
+    let ov_bytes = body_bytes(r_ov_bin).await;
+    assert_eq!(&ov_bytes[..4], b"KGB1", "expected KGB1 magic header");
+
+    // 5. /api/v1/graphs/alpha_pipeline/topology (JSON, binary KGB1, hierarchical, gzip) + /skeleton alias
+    let r_topo = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/graphs/alpha_pipeline/topology?layout=force")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_topo.status(), StatusCode::OK);
+    let sk_etag = r_topo
         .headers()
         .get("etag")
         .unwrap()
         .to_str()
         .unwrap()
         .to_string();
-    let sk = body_json(r_sk).await;
+    let sk = body_json(r_topo).await;
     assert_eq!(sk["layout"], "force");
     assert_eq!(sk["meta"]["node_count"], 4);
+
+    let r_topo_bin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/graphs/alpha_pipeline/topology?format=bin&layout=force")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_topo_bin.status(), StatusCode::OK);
+    let topo_bytes = body_bytes(r_topo_bin).await;
+    assert_eq!(&topo_bytes[..4], b"KGB1");
 
     let r_sk_h = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/graphs/alpha_pipeline/skeleton?mode=folded&layout=hierarchical")
+                .uri("/api/v1/graphs/alpha_pipeline/skeleton?layout=hierarchical")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -162,7 +206,7 @@ async fn test_full_rest_api_contracts_and_etag_304() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/graphs/alpha_pipeline/skeleton?mode=folded&layout=force")
+                .uri("/api/v1/graphs/alpha_pipeline/topology?layout=force")
                 .header("Accept-Encoding", "gzip")
                 .body(Body::empty())
                 .unwrap(),
@@ -172,12 +216,56 @@ async fn test_full_rest_api_contracts_and_etag_304() {
     assert_eq!(r_gz.status(), StatusCode::OK);
     assert_eq!(r_gz.headers().get("content-encoding").unwrap(), "gzip");
 
-    // 6. Lazy record hydration + incident_edges
+    // 6. Insights + Diagnostics (+ /audit alias)
+    let r_ins = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/graphs/alpha_pipeline/insights")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ins.status(), StatusCode::OK);
+    let ins = body_json(r_ins).await;
+    assert_eq!(ins["summary"]["node_count"], 4);
+    assert!(ins["centrality"]["pagerank"].is_array());
+    assert!(ins["communities"].is_array());
+
+    let r_diag = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/diagnostics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_diag.status(), StatusCode::OK);
+    let diag = body_json(r_diag).await;
+    assert_eq!(diag["overall_status"], "fail");
+
+    let r_audit_alias = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/audit?graph_id=alpha_pipeline")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_audit_alias.status(), StatusCode::OK);
+    assert_eq!(body_json(r_audit_alias).await["fail_count"], 0);
+
+    // 7. Lazy record hydration + batch + missing graph returns 404
     let r_rec = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/graphs/alpha_pipeline/records/tool:xgboost?mode=folded")
+                .uri("/api/v1/graphs/alpha_pipeline/records/tool:xgboost")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -186,10 +274,37 @@ async fn test_full_rest_api_contracts_and_etag_304() {
     assert_eq!(r_rec.status(), StatusCode::OK);
     let rec = body_json(r_rec).await;
     assert_eq!(rec["record"]["id"], "tool:xgboost");
-    assert!(!rec["lineage"].as_array().unwrap().is_empty());
     assert!(!rec["incident_edges"].as_array().unwrap().is_empty());
+    assert!(rec["analytics"]["pagerank"].is_number());
 
-    // 7. Full-text search
+    let r_batch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/graphs/alpha_pipeline/records/batch?ids=tool:xgboost,tool:lightgbm,missing:x")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_batch.status(), StatusCode::OK);
+    let batch = body_json(r_batch).await;
+    assert_eq!(batch["count"], 2);
+    assert_eq!(batch["missing"][0], "missing:x");
+
+    let r_missing_g = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/graphs/nonexistent_graph/records")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_missing_g.status(), StatusCode::NOT_FOUND);
+
+    // 8. BM25F Full-text search
     let r_search = app
         .clone()
         .oneshot(
@@ -203,7 +318,7 @@ async fn test_full_rest_api_contracts_and_etag_304() {
     assert_eq!(r_search.status(), StatusCode::OK);
     assert!(body_json(r_search).await["count"].as_u64().unwrap() >= 1);
 
-    // 8. Ego + shortest path + replay + raw + archive
+    // 9. Ego + shortest path + raw + archive
     let r_ego = app
         .clone()
         .oneshot(
@@ -234,19 +349,6 @@ async fn test_full_rest_api_contracts_and_etag_304() {
         .unwrap();
     assert_eq!(r_path.status(), StatusCode::OK);
     assert_eq!(body_json(r_path).await["found"], true);
-
-    let r_rep0 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/graphs/alpha_pipeline/replay?up_to_delta=0")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_rep0.status(), StatusCode::OK);
-    assert_eq!(body_json(r_rep0).await["meta"]["node_count"], 3);
 
     let r_raw = app
         .clone()
@@ -289,21 +391,7 @@ async fn test_full_rest_api_contracts_and_etag_304() {
     assert_eq!(r_af.status(), StatusCode::OK);
     assert!(!body_json(r_af).await["diff"].is_null());
 
-    // 9. Delta Draft Studio validate
-    let draft = json!({
-        "target_graph": "alpha_pipeline",
-        "summary": "Add test node",
-        "ops": [{
-            "op": "add_node",
-            "target_id": "concept:test_rust",
-            "reason": "Testing Rust Delta Studio",
-            "data": {
-                "type": "concept",
-                "label": "Test Rust",
-                "summary": "Dry-run test node"
-            }
-        }]
-    });
+    // 10. Removed v4 delta endpoints return 404/405
     let r_ds = app
         .clone()
         .oneshot(
@@ -311,18 +399,14 @@ async fn test_full_rest_api_contracts_and_etag_304() {
                 .method("POST")
                 .uri("/api/v1/delta-studio/validate")
                 .header("Content-Type", "application/json")
-                .body(Body::from(serde_json::to_vec(&draft).unwrap()))
+                .body(Body::from("{}"))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(r_ds.status(), StatusCode::OK);
-    let ds = body_json(r_ds).await;
-    assert_eq!(ds["valid"], true);
-    assert_eq!(ds["dry_run"]["before"]["nodes"], 4);
-    assert_eq!(ds["dry_run"]["after"]["nodes"], 5);
+    assert_eq!(r_ds.status(), StatusCode::NOT_FOUND);
 
-    // 10. Reload (cache hit)
+    // 11. Reload (cache hit)
     let r_rel = app
         .clone()
         .oneshot(
@@ -337,12 +421,12 @@ async fn test_full_rest_api_contracts_and_etag_304() {
     assert_eq!(r_rel.status(), StatusCode::OK);
     assert_eq!(body_json(r_rel).await["cache_hit"], true);
 
-    // 11. Invalid slug -> 400
+    // 12. Invalid slug -> 400
     let r_bad = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/graphs/bad..slug!/skeleton")
+                .uri("/api/v1/graphs/bad..slug!/topology")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -350,7 +434,7 @@ async fn test_full_rest_api_contracts_and_etag_304() {
         .unwrap();
     assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
 
-    // 12. GDrive OAuth status
+    // 13. GDrive OAuth status
     let r_auth = app
         .oneshot(
             Request::builder()

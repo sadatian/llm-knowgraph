@@ -38,6 +38,10 @@ impl PrecompressedBytes {
         }
         (self.raw.clone(), None)
     }
+
+    pub fn raw_len(&self) -> usize {
+        self.raw.len()
+    }
 }
 
 fn compress_gzip(raw: &[u8]) -> Option<Bytes> {

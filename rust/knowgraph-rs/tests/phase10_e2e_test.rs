@@ -121,7 +121,7 @@ async fn test_top_k_truncation_etags_304_and_422_validation() {
     let ov_deg = body_json(resp_ov_deg).await;
     assert_eq!(ov_deg["truncated"], true);
     assert_eq!(ov_deg["rank"], "degree");
-    assert_eq!(ov_deg["max_nodes"], 2);
+    assert_eq!(ov_deg["shown_nodes"], 2);
     assert_eq!(ov_deg["total_nodes"], ov_full_count);
     assert!(ov_deg["nodes"].as_array().unwrap().len() <= 2);
     assert_eq!(ov_deg["nodes"].as_array().unwrap().len(), 2);
@@ -147,7 +147,7 @@ async fn test_top_k_truncation_etags_304_and_422_validation() {
     let ov_pr = body_json(resp_ov_pr).await;
     assert_eq!(ov_pr["truncated"], true);
     assert_eq!(ov_pr["rank"], "pagerank");
-    assert_eq!(ov_pr["max_nodes"], 2);
+    assert_eq!(ov_pr["shown_nodes"], 2);
     assert!(ov_pr["nodes"].as_array().unwrap().len() <= 2);
     assert_eq!(ov_pr["nodes"].as_array().unwrap().len(), 2);
 

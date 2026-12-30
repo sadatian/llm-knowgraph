@@ -4,31 +4,25 @@ use async_trait::async_trait;
 use chrono::DateTime;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use parking_lot::RwLock;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use url::Url;
 
+pub use crate::auth::oauth::GOOGLE_TOKEN_URI;
+use crate::auth::oauth::is_allowed_google_host;
 use crate::config::{expand_tilde, AppConfig};
 use crate::storage::{FileStat, StorageBackend, StorageError};
 
 pub const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 pub const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
-pub const GOOGLE_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 pub const DRIVE_READONLY_SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
 const KNOWN_SUBDIRS: &[&str] = &["graphs", "deltas", "archive"];
-const ALLOWED_GOOGLE_HOSTS: &[&str] = &[
-    "accounts.google.com",
-    "oauth2.googleapis.com",
-    "openidconnect.googleapis.com",
-    "www.googleapis.com",
-];
 
 fn validate_google_endpoint_url(url_str: &str) -> Result<String, StorageError> {
     let parsed = Url::parse(url_str)
@@ -38,8 +32,8 @@ fn validate_google_endpoint_url(url_str: &str) -> Result<String, StorageError> {
             "Blocked untrusted token_uri: HTTPS is required".to_string(),
         ));
     }
-    let host = parsed.host_str().unwrap_or("");
-    if !ALLOWED_GOOGLE_HOSTS.contains(&host) {
+    if !is_allowed_google_host(url_str) {
+        let host = parsed.host_str().unwrap_or("");
         return Err(StorageError(format!(
             "Blocked untrusted token_uri host: {host}"
         )));
@@ -47,17 +41,17 @@ fn validate_google_endpoint_url(url_str: &str) -> Result<String, StorageError> {
     Ok(url_str.to_string())
 }
 
-fn drive_id_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{1,128}$").unwrap())
-}
-
 pub fn validate_drive_id(file_id: &str, allow_root: bool) -> Result<String, StorageError> {
     let cleaned = file_id.trim();
     if allow_root && cleaned == "root" {
         return Ok("root".to_string());
     }
-    if !drive_id_re().is_match(cleaned) {
+    let valid = !cleaned.is_empty()
+        && cleaned.len() <= 128
+        && cleaned
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !valid {
         return Err(StorageError(
             "Invalid Google Drive folder or file ID".to_string(),
         ));
@@ -517,13 +511,17 @@ impl GDriveBackend {
         Ok(results)
     }
 
-    async fn download_by_meta(&self, meta: &DriveFileMeta) -> Result<Vec<u8>, StorageError> {
+    fn download_url_for_meta(meta: &DriveFileMeta) -> Result<String, StorageError> {
         let safe_id = validate_drive_id(&meta.file_id, false)?;
-        let url = if meta.mime_type.starts_with("application/vnd.google-apps.") {
+        Ok(if meta.mime_type.starts_with("application/vnd.google-apps.") {
             format!("{DRIVE_API_BASE}/files/{safe_id}/export?mimeType=text%2Fplain")
         } else {
             format!("{DRIVE_API_BASE}/files/{safe_id}?alt=media&supportsAllDrives=true")
-        };
+        })
+    }
+
+    async fn download_by_meta(&self, meta: &DriveFileMeta) -> Result<Vec<u8>, StorageError> {
+        let url = Self::download_url_for_meta(meta)?;
         let tok = self.token_provider.access_token().await?;
         drive_http_get(&self.client, &url, &tok).await
     }
@@ -684,11 +682,15 @@ impl StorageBackend for GDriveBackend {
         let mut set: JoinSet<Result<(String, Vec<u8>), StorageError>> = JoinSet::new();
         let sem = Arc::new(tokio::sync::Semaphore::new(6));
         for rp in relpaths {
-            let norm = rp.replace('\\', "/").trim_start_matches('/').to_string();
+            let norm = rp.replace('\\', "/");
+            let norm = norm.trim_start_matches('/');
+            if norm.split('/').any(|p| p == "..") {
+                return Err(StorageError(format!("Path traversal blocked: {rp}")));
+            }
             let meta = self
                 .file_index
                 .read()
-                .get(&norm)
+                .get(norm)
                 .cloned()
                 .ok_or_else(|| StorageError(format!("Drive file not found: {norm}")))?;
             let client = self.client.clone();
@@ -697,12 +699,7 @@ impl StorageBackend for GDriveBackend {
             let permit = sem.clone();
             set.spawn(async move {
                 let _p = permit.acquire_owned().await.map_err(|_| StorageError("Semaphore closed".into()))?;
-                let safe_id = validate_drive_id(&meta.file_id, false)?;
-                let url = if meta.mime_type.starts_with("application/vnd.google-apps.") {
-                    format!("{DRIVE_API_BASE}/files/{safe_id}/export?mimeType=text%2Fplain")
-                } else {
-                    format!("{DRIVE_API_BASE}/files/{safe_id}?alt=media&supportsAllDrives=true")
-                };
+                let url = Self::download_url_for_meta(&meta)?;
                 let tok = tp.access_token().await?;
                 let bytes = drive_http_get(&client, &url, &tok).await?;
                 Ok((rp_owned, bytes))

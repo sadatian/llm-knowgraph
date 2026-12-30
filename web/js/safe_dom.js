@@ -1,14 +1,17 @@
-//! Zero-dependency safe DOM helpers to replace raw innerHTML string interpolation (Task 10.2.1).
-//! Strict CSP compatible (`script-src 'self'`).
+//! Zero-dependency safe DOM helpers preventing XSS sinks under strict CSP (`script-src 'self'`).
+
+const URL_ATTRS = new Set(["href", "src", "formaction", "action", "poster", "xlink:href"]);
 
 /**
- * Sanitize URL attribute values, permitting only safe protocols and relative paths.
+ * Sanitize URL attribute values.
+ * Permits `https:`, `http:`, `mailto:`, `#anchors`, and single-slash relative paths (`/foo`).
+ * Explicitly rejects protocol-relative URLs (`//evil.com`), `javascript:`, `data:`, and `vbscript:`.
  */
 export function sanitizeUrl(val) {
   const s = String(val ?? "").trim();
-  if (/^(https?:|mailto:|\/|#)/i.test(s)) {
-    return s;
-  }
+  if (!s || s.startsWith("//")) return null;
+  if (/^(https?:|mailto:|#)/i.test(s)) return s;
+  if (s.startsWith("/") && !s.startsWith("//")) return s;
   return null;
 }
 
@@ -26,19 +29,26 @@ export function el(tag, attrs = null, ...children) {
         node.className = String(val);
       } else if (key === "dataset" && typeof val === "object") {
         for (const [dk, dv] of Object.entries(val)) {
-          node.dataset[dk] = String(dv);
+          if (dv !== null && dv !== undefined) {
+            node.dataset[dk] = String(dv);
+          }
         }
       } else if (lowerKey.startsWith("on")) {
         if (typeof val === "function") {
           node.addEventListener(lowerKey.slice(2), val);
         }
-        // Never fall through to setAttribute for string-valued on* handlers.
         continue;
       } else if (lowerKey === "srcdoc") {
         continue;
-      } else if (lowerKey === "href" || lowerKey === "src" || lowerKey === "formaction") {
+      } else if (URL_ATTRS.has(lowerKey)) {
         const safeUrl = sanitizeUrl(val);
-        if (safeUrl) node.setAttribute(key, safeUrl);
+        if (safeUrl) {
+          if (lowerKey === "xlink:href") {
+            node.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", safeUrl);
+          } else {
+            node.setAttribute(key, safeUrl);
+          }
+        }
         continue;
       } else if (val === true) {
         node.setAttribute(key, "");
@@ -57,7 +67,7 @@ export function el(tag, attrs = null, ...children) {
 }
 
 /**
- * Replace all children of `target` safely without using `innerHTML`.
+ * Replace all children of `target` safely without HTML parsing sinks.
  */
 export function replaceChildrenSafe(target, ...children) {
   if (!target) return;

@@ -1,9 +1,9 @@
-//! Hierarchical metadata fingerprinting & dirty-slug diffing (RULE_TRUTH compliant).
+//! Hierarchical metadata fingerprinting and incremental dirty-partition diffing.
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 
-use crate::models::{delta_filename_re, FileStat};
+use crate::schema::{parse_delta_filename, FileStat};
 use crate::COMPILER_VERSION;
 
 fn hash_lines(lines: &[String]) -> String {
@@ -21,6 +21,7 @@ pub struct RepoInventory {
     pub schema_file: Option<FileStat>,
     pub index_file: Option<FileStat>,
     pub graph_files: BTreeMap<String, FileStat>,
+    /// Legacy v1.1/v1.2 delta logs auto-merged read-only at load time if present.
     pub delta_files: BTreeMap<String, Vec<FileStat>>,
     pub orphan_deltas: Vec<FileStat>,
     pub malformed_deltas: Vec<FileStat>,
@@ -35,15 +36,15 @@ pub struct RepoFingerprint {
     pub index_hash: String,
     pub archive_hash: String,
     pub repo_meta_hash: String,
-    pub slug_hashes: BTreeMap<String, String>,
+    pub partition_hashes: BTreeMap<String, String>,
     pub global_hash: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct CacheDiff {
     pub full_rebuild: bool,
-    pub dirty_slugs: HashSet<String>,
-    pub deleted_slugs: HashSet<String>,
+    pub dirty_partitions: HashSet<String>,
+    pub deleted_partitions: HashSet<String>,
     pub index_dirty: bool,
     pub archive_dirty: bool,
     pub repo_meta_dirty: bool,
@@ -52,8 +53,8 @@ pub struct CacheDiff {
 impl CacheDiff {
     pub fn is_clean_hit(&self) -> bool {
         !self.full_rebuild
-            && self.dirty_slugs.is_empty()
-            && self.deleted_slugs.is_empty()
+            && self.dirty_partitions.is_empty()
+            && self.deleted_partitions.is_empty()
             && !self.index_dirty
             && !self.archive_dirty
             && !self.repo_meta_dirty
@@ -81,7 +82,10 @@ pub fn scan_inventory(mut files: Vec<FileStat>) -> RepoInventory {
             inv.schema_file = Some(st);
         } else if rel == "index.json" {
             inv.index_file = Some(st);
-        } else if let Some(rest) = rel.strip_prefix("graphs/").and_then(|r| r.strip_suffix(".jsonl")) {
+        } else if let Some(rest) = rel
+            .strip_prefix("graphs/")
+            .and_then(|r| r.strip_suffix(".jsonl"))
+        {
             inv.graph_files.insert(rest.to_string(), st);
         } else if rel.starts_with("deltas/") && rel.ends_with(".jsonl") {
             raw_deltas.push(st);
@@ -92,26 +96,26 @@ pub fn scan_inventory(mut files: Vec<FileStat>) -> RepoInventory {
         }
     }
 
-    let d_re = delta_filename_re();
-    let known_slugs: HashSet<String> = inv.graph_files.keys().cloned().collect();
+    let known_ids: HashSet<String> = inv.graph_files.keys().cloned().collect();
     for st in raw_deltas {
         let fname = st.relpath.strip_prefix("deltas/").unwrap_or(&st.relpath);
-        if let Some(caps) = d_re.captures(fname) {
-            let slug = caps.name("slug").unwrap().as_str().to_string();
-            inv.delta_files.entry(slug).or_default().push(st);
+        if let Some((graph_id, _, _)) = parse_delta_filename(fname) {
+            inv.delta_files
+                .entry(graph_id.to_string())
+                .or_default()
+                .push(st);
         } else {
             inv.malformed_deltas.push(st.clone());
-            // P2-6: Prefer longest known graph slug prefix before splitting on first "__".
-            let matched_slug = known_slugs
+            let matched = known_ids
                 .iter()
                 .filter(|s| fname.starts_with(&format!("{s}__")))
                 .max_by_key(|s| s.len())
                 .cloned();
-            if let Some(slug) = matched_slug {
-                inv.delta_files.entry(slug).or_default().push(st);
-            } else if let Some((slug, _)) = fname.split_once("__") {
+            if let Some(gid) = matched {
+                inv.delta_files.entry(gid).or_default().push(st);
+            } else if let Some((gid, _)) = fname.split_once("__") {
                 inv.delta_files
-                    .entry(slug.to_string())
+                    .entry(gid.to_string())
                     .or_default()
                     .push(st);
             } else {
@@ -136,29 +140,29 @@ pub fn compute_fingerprint(inv: &RepoInventory) -> RepoFingerprint {
         Some(f) => hash_lines(&[f.fingerprint_key()]),
         None => hash_lines(&["missing_index".to_string()]),
     };
-    let archive_lines: Vec<String> = inv.archive_files.iter().map(|f| f.fingerprint_key()).collect();
+    let archive_lines: Vec<String> = inv.archive_files.iter().map(FileStat::fingerprint_key).collect();
     let archive_hash = hash_lines(&archive_lines);
 
-    let repo_meta_lines: Vec<String> = inv.all_files.iter().map(|f| f.fingerprint_key()).collect();
+    let repo_meta_lines: Vec<String> = inv.all_files.iter().map(FileStat::fingerprint_key).collect();
     let repo_meta_hash = hash_lines(&repo_meta_lines);
 
-    let mut all_slugs: HashSet<String> = inv.graph_files.keys().cloned().collect();
-    all_slugs.extend(inv.delta_files.keys().cloned());
-    let mut sorted_slugs: Vec<String> = all_slugs.into_iter().collect();
-    sorted_slugs.sort();
+    let mut all_ids: HashSet<String> = inv.graph_files.keys().cloned().collect();
+    all_ids.extend(inv.delta_files.keys().cloned());
+    let mut sorted_ids: Vec<String> = all_ids.into_iter().collect();
+    sorted_ids.sort();
 
-    let mut slug_hashes = BTreeMap::new();
-    for slug in sorted_slugs {
+    let mut partition_hashes = BTreeMap::new();
+    for gid in sorted_ids {
         let mut parts = vec![format!("schema|{schema_hash}")];
-        if let Some(gf) = inv.graph_files.get(&slug) {
+        if let Some(gf) = inv.graph_files.get(&gid) {
             parts.push(format!("graph|{}", gf.fingerprint_key()));
         }
-        if let Some(deltas) = inv.delta_files.get(&slug) {
+        if let Some(deltas) = inv.delta_files.get(&gid) {
             for d in deltas {
                 parts.push(format!("delta|{}", d.fingerprint_key()));
             }
         }
-        slug_hashes.insert(slug, hash_lines(&parts));
+        partition_hashes.insert(gid, hash_lines(&parts));
     }
 
     let mut global_parts = vec![
@@ -168,8 +172,8 @@ pub fn compute_fingerprint(inv: &RepoInventory) -> RepoFingerprint {
         format!("archive|{archive_hash}"),
         format!("repo_meta|{repo_meta_hash}"),
     ];
-    for (s, h) in &slug_hashes {
-        global_parts.push(format!("slug|{s}|{h}"));
+    for (gid, h) in &partition_hashes {
+        global_parts.push(format!("part|{gid}|{h}"));
     }
     let global_hash = hash_lines(&global_parts);
 
@@ -179,7 +183,7 @@ pub fn compute_fingerprint(inv: &RepoInventory) -> RepoFingerprint {
         index_hash,
         archive_hash,
         repo_meta_hash,
-        slug_hashes,
+        partition_hashes,
         global_hash,
     }
 }
@@ -188,8 +192,8 @@ pub fn diff_manifest(current: &RepoFingerprint, prev: Option<&RepoFingerprint>) 
     let Some(cached) = prev else {
         return CacheDiff {
             full_rebuild: true,
-            dirty_slugs: current.slug_hashes.keys().cloned().collect(),
-            deleted_slugs: HashSet::new(),
+            dirty_partitions: current.partition_hashes.keys().cloned().collect(),
+            deleted_partitions: HashSet::new(),
             index_dirty: true,
             archive_dirty: true,
             repo_meta_dirty: true,
@@ -201,32 +205,32 @@ pub fn diff_manifest(current: &RepoFingerprint, prev: Option<&RepoFingerprint>) 
     {
         return CacheDiff {
             full_rebuild: true,
-            dirty_slugs: current.slug_hashes.keys().cloned().collect(),
-            deleted_slugs: HashSet::new(),
+            dirty_partitions: current.partition_hashes.keys().cloned().collect(),
+            deleted_partitions: HashSet::new(),
             index_dirty: true,
             archive_dirty: true,
             repo_meta_dirty: true,
         };
     }
 
-    let dirty_slugs: HashSet<String> = current
-        .slug_hashes
+    let dirty_partitions: HashSet<String> = current
+        .partition_hashes
         .iter()
-        .filter(|(slug, h)| cached.slug_hashes.get(*slug) != Some(*h))
-        .map(|(slug, _)| slug.clone())
+        .filter(|(gid, h)| cached.partition_hashes.get(*gid) != Some(*h))
+        .map(|(gid, _)| gid.clone())
         .collect();
 
-    let deleted_slugs: HashSet<String> = cached
-        .slug_hashes
+    let deleted_partitions: HashSet<String> = cached
+        .partition_hashes
         .keys()
-        .filter(|slug| !current.slug_hashes.contains_key(*slug))
+        .filter(|gid| !current.partition_hashes.contains_key(*gid))
         .cloned()
         .collect();
 
     CacheDiff {
         full_rebuild: false,
-        dirty_slugs,
-        deleted_slugs,
+        dirty_partitions,
+        deleted_partitions,
         index_dirty: cached.index_hash != current.index_hash,
         archive_dirty: cached.archive_hash != current.archive_hash,
         repo_meta_dirty: cached.repo_meta_hash != current.repo_meta_hash,

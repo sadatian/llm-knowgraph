@@ -1,215 +1,86 @@
-// Collapsible per-tab documentation & usage guide blocks (collapsed by default).
-// Strict CSP / safe DOM: uses safe_dom el() exclusively.
+//! Accurate v5 workspace guides rendered safely inside <dialog id="info-dialog">.
 
-import { el } from "./safe_dom.js";
+import { el, replaceChildrenSafe } from "./safe_dom.js";
 
-const TAB_GUIDES = {
-  meta: {
-    title: "Meta-Graph (Level 0)",
-    summaryLabel: "About Meta-Graph",
-    lead: "Top-level directory of every knowledge graph in the workspace, showing cross-graph links, node/edge counts, and uncompacted delta status at a glance.",
-    sections: [
-      {
-        heading: "How to Use",
-        items: [
-          "Click any graph hub to inspect its metadata, counts, and health in the right-hand Inspector.",
-          "Double-click a graph hub (or use the Active Graph selector in Controls) to drill into its Level 1 Big Image supergraph.",
-          "Edges between hubs represent cross-graph references and shared entities.",
-        ],
-      },
-      {
-        heading: "Key Controls & Shortcuts",
-        items: [
-          "Press Ctrl+K anywhere to run cross-graph BM25 full-text search across all nodes, edges, and conflicts.",
-          "Use Open Local Folder (WASM) or Google Drive in the top bar to switch read-only data sources without uploading files.",
-          "Scroll or pinch to zoom; drag the background to pan; click Fit in Controls to recenter.",
-        ],
-      },
-    ],
-  },
-  overview: {
-    title: "Big Image (Level 1 Supergraph)",
-    summaryLabel: "About Big Image",
-    lead: "Clustered supergraph of the active knowledge graph, grouping nodes by type or community so large graphs stay legible and fast to navigate.",
-    sections: [
-      {
-        heading: "How to Use",
-        items: [
-          "Click a cluster supernode to inspect its member breakdown and top hubs in the Inspector.",
-          "Double-click any cluster supernode to open its detailed Level 2 Subgraph.",
-          "Use AOT Preset Layout (Force, Hier, Ring) or Dynamic fCoSE / Dagre in Controls to reorganize the view.",
-        ],
-      },
-      {
-        heading: "Key Controls & Tips",
-        items: [
-          "Switch Canvas Renderer (Auto, Canvas2D, WebGL) in Controls when exploring very large graphs.",
-          "Use the Filters panel to narrow by label/ID, hide superseded/retracted records, or isolate open conflicts.",
-          "On touch screens, tap a node to reveal the bottom selection chip, then tap Inspect to open the drawer.",
-        ],
-      },
-    ],
-  },
+const GUIDES = {
   graph: {
-    title: "Subgraph Explorer (Level 2)",
-    summaryLabel: "About Subgraph",
-    lead: "Detailed node-and-edge canvas for a selected cluster, ego neighborhood, search result, or historical delta replay snapshot.",
+    title: "Graph Observatory",
     sections: [
       {
-        heading: "How to Use",
-        items: [
-          "Click any node or edge to lazy-hydrate its full properties, provenance, metrics, and raw JSONL in the Inspector.",
-          "Use 1-Hop Ego (key 1) or 2-Hop Ego (key 2) to focus on the selected node's immediate neighborhood; press Esc to reset.",
-          "Enter a target node ID in Shortest Path and click Find Path to highlight the shortest route from the selected node.",
-        ],
+        heading: "Modes",
+        body: "Switch between Catalog (partition overview cards + KPIs), Universe (combined cross-partition KGB1 layout), and Partition (single graph deep-dive).",
       },
       {
-        heading: "Truncation & Delta Overlays",
-        items: [
-          "Large subgraphs start with top-K hub truncation for speed; use the top HUD to switch ranking (degree vs. PageRank) or Load Full.",
-          "Delta additions/edits and Delta Studio dry-run previews are highlighted directly on the canvas.",
-        ],
+        heading: "Layouts & Color-By",
+        body: "Choose Force (WCC shelf-packed Barnes-Hut), Hierarchical (Sugiyama layered DAG), Radial (centrality concentric), or Clustered (Louvain communities). Color nodes by Entity Type, Community, PageRank, Betweenness, Confidence, or Status.",
+      },
+      {
+        heading: "Subgraph Analysis",
+        body: "Inspect k-hop Ego neighborhoods (1–4 hops, both/out/in) and run Shortest Path using Unweighted Bidirectional BFS or Confidence-Weighted Dijkstra (-ln(confidence)). Scrub temporal state with the as_of date filter.",
+      },
+      {
+        heading: "Shortcuts & Renderer",
+        body: "Press Ctrl+K / Cmd+K for BM25F search, +/- to zoom, 0 to fit, and arrow keys to pan. Toggle between GPU-instanced WebGL2 SDF shaders and the HiDPI Canvas2D fallback at any time.",
       },
     ],
   },
-  table: {
-    title: "Table Explorer",
-    summaryLabel: "About Table Explorer",
-    lead: "High-speed virtualized tabular browser for inspecting, sorting, and filtering every node, edge, and conflict in the active graph.",
+  data: {
+    title: "Data, Diagnostics & Schema",
     sections: [
       {
-        heading: "How to Use",
-        items: [
-          "Filter by record type (Nodes, Edges, Conflicts), status, delta state, or live text query.",
-          "Click any column header (or press Enter/Space when focused) to sort ascending or descending.",
-          "Click any row (or navigate with ArrowUp / ArrowDown + Enter) to open the full record in the Inspector.",
-        ],
+        heading: "Records",
+        body: "Browse nodes, edges, and conflicts in a recycled-row virtual table with live filtering and sorting. Full record JSON is hydrated lazily from the LZ4 property slab.",
       },
       {
-        heading: "Tips",
-        items: [
-          "Switch page size to All (up to 5,000 rows) to scroll smoothly through the virtualized table without pagination.",
-          "Materialization mode (Folded Live vs. Canonical Base) is controlled in Delta Studio and reflected here.",
-        ],
+        heading: "Diagnostics",
+        body: "Unified structural, schema, Gregorian date, validity window, epistemic contradiction, orphan, and dangling-edge validation checks. Click any finding to jump directly to the graph node.",
+      },
+      {
+        heading: "Schema & Archive",
+        body: "Schema v2.0.0 displays live observed counts and palette mappings (with legacy isomorphic_to read alias -> analogous_to). Archive previews historical snapshots and computes live structural diffs read-only.",
       },
     ],
   },
-  audit: {
-    title: "Hygiene Audit",
-    summaryLabel: "About Hygiene Audit",
-    lead: "Automated structural and semantic health report for the workspace, surfacing index drift, dangling references, open conflicts, and schema anomalies.",
+  insights: {
+    title: "Graph Science & Epistemic Insights",
     sections: [
       {
-        heading: "What It Checks",
-        items: [
-          "Index drift between index.json and live graph/delta files on disk.",
-          "Open or unresolved conflicts, low-confidence assertions, and superseded/retracted chains.",
-          "Per-graph hygiene metrics and actionable issue lists.",
-        ],
+        heading: "Directed Confidence-Weighted PageRank",
+        body: "Computes importance over active, non-refuted edges with proper dangling-node mass redistribution and L1 convergence checks.",
       },
       {
-        heading: "Tips",
-        items: [
-          "Click any flagged record ID to inspect its provenance and raw JSONL.",
-          "Use Refresh in the top bar (or Refresh Deltas in Delta Studio) after updating files to re-run incremental checks.",
-        ],
-      },
-    ],
-  },
-  schema: {
-    title: "Schema Explorer",
-    summaryLabel: "About Schema Explorer",
-    lead: "Interactive reference of node types, relationship predicates, property keys, and status distributions observed in the active graph.",
-    sections: [
-      {
-        heading: "How to Use",
-        items: [
-          "Inspect the frequency and structure of node types and edge relations to understand the graph's ontology.",
-          "Use observed types and predicates as a reference when composing new operations in Delta Studio.",
-        ],
-      },
-    ],
-  },
-  archive: {
-    title: "Archive Diff",
-    summaryLabel: "About Archive Diff",
-    lead: "Stem-grouped comparison of archived graph snapshots against current state, showing added, updated, and retired records over time.",
-    sections: [
-      {
-        heading: "How to Use",
-        items: [
-          "Select an archive stem or snapshot pair to inspect structural deltas and record-level changes.",
-          "Click record IDs to cross-check their current materialized state in the Inspector.",
-        ],
-      },
-    ],
-  },
-  "delta-studio": {
-    title: "Delta Studio (Live Deltas, Timeline & Draft Composer)",
-    summaryLabel: "About Delta Studio",
-    lead: "Unified workspace for live delta status, materialization mode, time-travel replay, and strictly read-only Schema v1.2.0 delta drafting.",
-    sections: [
-      {
-        heading: "Live Deltas & Materialization",
-        items: [
-          "View live index drift status, trigger Refresh Deltas, or jump to Hygiene Audit.",
-          "Toggle between Folded Live (canonical + uncompacted deltas) and Canonical Base, and control canvas delta highlighting.",
-        ],
+        heading: "Louvain Communities & Modularity (Q)",
+        body: "Deterministic multi-level Louvain clustering maximizes modularity Q. Click any community row to isolate it on the Graph canvas.",
       },
       {
-        heading: "Time-Travel Scrubber & Draft Composer",
-        items: [
-          "Drag the Time-Travel Scrubber to preview historical node/edge/conflict counts at any delta step and render that snapshot on the Canvas.",
-          "Compose add/update/supersede/retract/conflict ops, run Validate & Dry-Run Fold with zero writes to storage, preview the diff on Canvas, and download the compiled .jsonl file.",
-        ],
+        heading: "Centrality & Structural Resilience",
+        body: "Brandes Betweenness centrality (exact for <=1,500 nodes, 128-pivot sampled above), iterative Tarjan bridges and articulation points, and Watts-Strogatz clustering coefficients identify structural bottlenecks.",
+      },
+      {
+        heading: "Epistemic Calibration",
+        body: "Detects opposing asserted/refuted polarities, unflagged contradicts edges, supersession anomalies, causal cycles, and confidence/evidence-tier distributions.",
       },
     ],
   },
 };
 
-/**
- * Create a collapsible `<details>` guide block for a given view key.
- * Always collapsed by default (no `open` attribute).
- */
-export function createTabInfoBlock(viewKey, { compact = false } = {}) {
-  const info = TAB_GUIDES[viewKey] || {
-    title: "View Guide",
-    summaryLabel: "About this view",
-    lead: "Inspect and navigate knowledge graph records in read-only mode.",
-    sections: [],
-  };
-
-  const sectionNodes = info.sections.map((sec) =>
-    el(
-      "div",
-      { class: "tab-info-section" },
-      el("div", { class: "tab-info-heading" }, sec.heading),
+export function showWorkspaceGuide(workspace = "graph") {
+  const dlg = document.getElementById("info-dialog");
+  const titleEl = document.getElementById("info-modal-title");
+  const bodyEl = document.getElementById("info-modal-body");
+  if (!dlg || !bodyEl) return;
+  const info = GUIDES[workspace] || GUIDES.graph;
+  if (titleEl) titleEl.textContent = info.title;
+  replaceChildrenSafe(
+    bodyEl,
+    info.sections.map((sec) =>
       el(
-        "ul",
-        { class: "tab-info-list" },
-        sec.items.map((item) => el("li", null, item)),
+        "div",
+        { class: "panel-section" },
+        el("h3", { class: "source-card-title" }, sec.heading),
+        el("p", { class: "muted-note" }, sec.body),
       ),
     ),
   );
-
-  return el(
-    "details",
-    {
-      class: compact ? "tab-info-details tab-info-compact" : "tab-info-details",
-      dataset: { tabInfo: viewKey },
-    },
-    el(
-      "summary",
-      { class: "tab-info-summary" },
-      el("span", { class: "tab-info-icon", "aria-hidden": "true" }, "ⓘ"),
-      el("span", { class: "tab-info-label" }, compact ? "Guide" : info.summaryLabel),
-    ),
-    el(
-      "div",
-      { class: "tab-info-body" },
-      el("div", { class: "tab-info-title" }, info.title),
-      el("p", { class: "tab-info-lead" }, info.lead),
-      ...sectionNodes,
-    ),
-  );
+  if (!dlg.open) dlg.showModal();
 }

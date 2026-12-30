@@ -1,12 +1,14 @@
-// Safe client-side persistence (localStorage UI preferences + IndexedDB FileSystemDirectoryHandle).
-// Hard invariant: NEVER store secrets, OAuth tokens, or passwords here.
+//! Safe client-side persistence (localStorage UI preferences + IndexedDB read-only directory handle).
+//! Hard invariant: NEVER store secrets, OAuth tokens, GitHub PATs, or passwords here.
 
-export const STORAGE_KEY = "knowgraph_client_state_v1";
+export const STORAGE_KEY = "knowgraph_client_state_v5";
 export const THEME_STORAGE_KEY = "knowgraph_theme_v1";
 const VALID_THEMES = new Set(["system", "light", "dark"]);
-const VALID_GRAPH_MODES = new Set(["meta", "overview", "graph"]);
-const VALID_DATA_SUBTABS = new Set(["table", "audit", "schema"]);
-const VALID_DELTA_STUDIO_TABS = new Set(["draft", "archive"]);
+const VALID_WORKSPACES = new Set(["graph", "data", "insights"]);
+const VALID_GRAPH_MODES = new Set(["catalog", "universe", "partition"]);
+const VALID_DATA_SUBTABS = new Set(["records", "diagnostics", "schema", "archive"]);
+const VALID_LAYOUTS = new Set(["force", "hierarchical", "radial", "clustered"]);
+const VALID_COLOR_BY = new Set(["type", "community", "pagerank", "betweenness", "confidence", "status"]);
 const DB_NAME = "knowgraph_client_store";
 const DB_VERSION = 1;
 const STORE_NAME = "handles";
@@ -14,11 +16,11 @@ const LOCAL_DIR_KEY = "last_local_dir";
 
 export function loadThemePreference() {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return "system";
+    if (typeof window === "undefined" || !window.localStorage) return "dark";
     const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return raw && VALID_THEMES.has(raw) ? raw : "system";
+    return raw && VALID_THEMES.has(raw) ? raw : "dark";
   } catch {
-    return "system";
+    return "dark";
   }
 }
 
@@ -26,16 +28,23 @@ export function saveThemePreference(pref) {
   const normalized = VALID_THEMES.has(pref) ? pref : "system";
   try {
     if (typeof window !== "undefined" && window.localStorage) {
-      if (normalized === "system") {
-        window.localStorage.removeItem(THEME_STORAGE_KEY);
-      } else {
-        window.localStorage.setItem(THEME_STORAGE_KEY, normalized);
-      }
+      if (normalized === "system") window.localStorage.removeItem(THEME_STORAGE_KEY);
+      else window.localStorage.setItem(THEME_STORAGE_KEY, normalized);
     }
   } catch {
-    // Ignore SecurityError / QuotaExceededError in restricted contexts
+    // Ignore storage errors in restricted contexts
   }
   return normalized;
+}
+
+function sanitizeState(obj) {
+  const out = { ...(obj && typeof obj === "object" && !Array.isArray(obj) ? obj : {}) };
+  if (out.workspace !== undefined && !VALID_WORKSPACES.has(out.workspace)) delete out.workspace;
+  if (out.graphMode !== undefined && !VALID_GRAPH_MODES.has(out.graphMode)) delete out.graphMode;
+  if (out.dataSubtab !== undefined && !VALID_DATA_SUBTABS.has(out.dataSubtab)) delete out.dataSubtab;
+  if (out.layout !== undefined && !VALID_LAYOUTS.has(out.layout)) delete out.layout;
+  if (out.colorBy !== undefined && !VALID_COLOR_BY.has(out.colorBy)) delete out.colorBy;
+  return out;
 }
 
 export function loadClientState() {
@@ -43,18 +52,7 @@ export function loadClientState() {
     if (typeof window === "undefined" || !window.localStorage) return {};
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    if (parsed.graphMode !== undefined && !VALID_GRAPH_MODES.has(parsed.graphMode)) {
-      delete parsed.graphMode;
-    }
-    if (parsed.dataSubtab !== undefined && !VALID_DATA_SUBTABS.has(parsed.dataSubtab)) {
-      delete parsed.dataSubtab;
-    }
-    if (parsed.deltaStudioTab !== undefined && !VALID_DELTA_STUDIO_TABS.has(parsed.deltaStudioTab)) {
-      delete parsed.deltaStudioTab;
-    }
-    return parsed;
+    return sanitizeState(JSON.parse(raw));
   } catch {
     return {};
   }
@@ -62,22 +60,13 @@ export function loadClientState() {
 
 export function saveClientState(patch) {
   if (!patch || typeof patch !== "object") return loadClientState();
-  const next = { ...loadClientState(), ...patch };
-  if (next.graphMode !== undefined && !VALID_GRAPH_MODES.has(next.graphMode)) {
-    delete next.graphMode;
-  }
-  if (next.dataSubtab !== undefined && !VALID_DATA_SUBTABS.has(next.dataSubtab)) {
-    delete next.dataSubtab;
-  }
-  if (next.deltaStudioTab !== undefined && !VALID_DELTA_STUDIO_TABS.has(next.deltaStudioTab)) {
-    delete next.deltaStudioTab;
-  }
+  const next = sanitizeState({ ...loadClientState(), ...patch });
   try {
     if (typeof window !== "undefined" && window.localStorage) {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     }
   } catch {
-    // Ignore SecurityError / QuotaExceededError in restricted contexts
+    // Ignore storage errors
   }
   return next;
 }
@@ -85,16 +74,11 @@ export function saveClientState(patch) {
 function openHandleDb() {
   return new Promise((resolve) => {
     try {
-      if (typeof indexedDB === "undefined") {
-        resolve(null);
-        return;
-      }
+      if (typeof indexedDB === "undefined") { resolve(null); return; }
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.createObjectStore(STORE_NAME);
-        }
+        if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME);
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => resolve(null);
@@ -117,16 +101,10 @@ export async function saveLocalDirHandle(handle) {
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
         tx.onabort = () => resolve();
-      } catch {
-        resolve();
-      }
+      } catch { resolve(); }
     });
   } finally {
-    try {
-      db.close();
-    } catch {
-      // ignore
-    }
+    try { db.close(); } catch { /* ignore */ }
   }
 }
 
@@ -140,16 +118,10 @@ export async function loadLocalDirHandle() {
         const req = tx.objectStore(STORE_NAME).get(LOCAL_DIR_KEY);
         req.onsuccess = () => resolve(req.result || null);
         req.onerror = () => resolve(null);
-      } catch {
-        resolve(null);
-      }
+      } catch { resolve(null); }
     });
   } finally {
-    try {
-      db.close();
-    } catch {
-      // ignore
-    }
+    try { db.close(); } catch { /* ignore */ }
   }
 }
 
@@ -164,26 +136,9 @@ export async function clearLocalDirHandle() {
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
         tx.onabort = () => resolve();
-      } catch {
-        resolve();
-      }
+      } catch { resolve(); }
     });
   } finally {
-    try {
-      db.close();
-    } catch {
-      // ignore
-    }
+    try { db.close(); } catch { /* ignore */ }
   }
-}
-
-export async function clearClientState() {
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      window.localStorage.removeItem(STORAGE_KEY);
-    }
-  } catch {
-    // ignore
-  }
-  await clearLocalDirHandle();
 }

@@ -1,31 +1,15 @@
-//! Fast LocalFSBackend with strict read-only path-traversal and symlink containment protection.
+//! Cross-platform read-only LocalFSBackend with symlink containment and batched parallel reads.
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
-use crate::storage::{FileStat, StorageBackend, StorageError};
+use crate::storage::{mime_for_path, FileStat, StorageBackend, StorageError};
 
 const KNOWN_SUBDIRS: &[&str] = &["graphs", "deltas", "archive"];
-
-fn infer_mime(name: &str) -> String {
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".jsonl") || lower.ends_with(".ndjson") {
-        return "application/jsonl".to_string();
-    }
-    if lower.ends_with(".json") {
-        return "application/json".to_string();
-    }
-    if lower.ends_with(".txt") {
-        return "text/plain".to_string();
-    }
-    if lower.ends_with(".md") {
-        return "text/markdown".to_string();
-    }
-    "application/octet-stream".to_string()
-}
 
 pub struct LocalFSBackend {
     root: PathBuf,
@@ -56,7 +40,6 @@ impl LocalFSBackend {
             return Err(StorageError(format!("Path traversal blocked: {relpath}")));
         }
         let candidate = root.join(trimmed);
-        // Reject parent traversal components before canonicalize
         if candidate
             .components()
             .any(|c| matches!(c, Component::ParentDir))
@@ -91,11 +74,7 @@ impl LocalFSBackend {
     ) -> Result<(), StorageError> {
         let entries = fs::read_dir(dir)
             .map_err(|e| StorageError(format!("Failed scanning {}: {e}", dir.display())))?;
-        for entry_res in entries {
-            let entry = match entry_res {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
+        for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with('.') {
                 continue;
@@ -112,13 +91,19 @@ impl LocalFSBackend {
                 Some(p) => format!("{p}/{name}"),
                 None => name.clone(),
             };
-            let mtime_ns = meta.mtime().saturating_mul(1_000_000_000) + meta.mtime_nsec();
+            // Cross-platform mtime in nanoseconds (no std::os::unix dependency).
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
             out.push(FileStat {
                 relpath,
                 size_bytes: meta.len(),
                 mtime_ns,
                 checksum: None,
-                mime_type: infer_mime(&name),
+                mime_type: mime_for_path(&name).to_string(),
                 file_id: None,
                 duplicate_count: 1,
             });
@@ -163,6 +148,29 @@ impl StorageBackend for LocalFSBackend {
         })
         .await
         .map_err(|e| StorageError(format!("LocalFS read_bytes worker failed: {e}")))?
+    }
+
+    async fn read_bytes_batch(
+        &self,
+        relpaths: &[String],
+    ) -> Result<HashMap<String, Vec<u8>>, StorageError> {
+        let root = self.root.clone();
+        let paths = relpaths.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut out = HashMap::with_capacity(paths.len());
+            for rel in paths {
+                let path = Self::safe_resolve_from(&root, &rel)?;
+                if !path.is_file() {
+                    return Err(StorageError(format!("File not found: {rel}")));
+                }
+                let bytes = fs::read(&path)
+                    .map_err(|e| StorageError(format!("Failed reading {rel}: {e}")))?;
+                out.insert(rel, bytes);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| StorageError(format!("LocalFS batch read worker failed: {e}")))?
     }
 
     fn describe(&self) -> Value {

@@ -1,12 +1,12 @@
-//! Optional Streamable HTTP transport for the read-only knowgraph-rs MCP server.
+//! Streamable HTTP transport for the read-only knowgraph-rs MCP server.
 //!
 //! Exposes:
-//! - `POST /mcp` accepting a JSON-RPC 2.0 request or notification body
+//! - `POST /mcp` accepting a JSON-RPC 2.0 request or notification body (capped at 1 MiB)
 //! - `GET /healthz` returning `{"status":"ok","transport":"http","read_only":true}`
 
 use axum::body::{Body, Bytes};
-use axum::extract::State;
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ORIGIN};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ORIGIN};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -14,24 +14,24 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 use std::sync::Arc;
-use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tower_http::cors::{Any, CorsLayer};
 
+use crate::auth::token::verify_bearer_header;
 use crate::config::AppConfig;
 use crate::mcp::tools::handle_jsonrpc_message;
-use crate::store::compiled::CompiledStore;
+use crate::store::workspace_store::ServedWorkspace;
+
+pub const MCP_MAX_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone)]
 struct McpHttpState {
-    store: Arc<CompiledStore>,
+    workspace: Arc<ServedWorkspace>,
     mcp_token: Option<String>,
     cors_origins: Vec<String>,
 }
 
 /// Validate MCP Streamable HTTP `Origin` header to defeat browser DNS rebinding.
-/// Permits localhost/loopback origins (`http://localhost[:port]`, `http://127.0.0.1[:port]`,
-/// `http://[::1][:port]`) and any origin explicitly configured in `KNOWGRAPH_CORS_ORIGINS`.
 pub fn is_allowed_mcp_origin(origin: &str, allowed_origins: &[String]) -> bool {
     let trimmed = origin.trim();
     if trimmed.is_empty() {
@@ -68,26 +68,6 @@ pub fn is_allowed_mcp_origin(origin: &str, allowed_origins: &[String]) -> bool {
     host_ok && port_ok
 }
 
-fn verify_bearer_token(headers: &HeaderMap, expected: &str) -> bool {
-    let Some(raw) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    let mut parts = raw.split_whitespace();
-    let Some(scheme) = parts.next() else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return false;
-    }
-    let Some(provided) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-    provided.as_bytes().ct_eq(expected.as_bytes()).into()
-}
-
 async fn mcp_security_headers_middleware(req: Request<Body>, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
@@ -95,19 +75,22 @@ async fn mcp_security_headers_middleware(req: Request<Body>, next: Next) -> Resp
         .entry(HeaderName::from_static("x-content-type-options"))
         .or_insert_with(|| HeaderValue::from_static("nosniff"));
     headers
+        .entry(HeaderName::from_static("x-frame-options"))
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
         .entry(CACHE_CONTROL)
         .or_insert_with(|| HeaderValue::from_static("no-store"));
     resp
 }
 
 /// Build the Axum router for Streamable HTTP MCP serving with default config.
-pub fn build_router(store: Arc<CompiledStore>) -> Router {
-    build_router_with_config(store, None, Vec::new())
+pub fn build_router(workspace: Arc<ServedWorkspace>) -> Router {
+    build_router_with_config(workspace, None, Vec::new())
 }
 
 /// Build the Axum router for Streamable HTTP MCP serving with explicit token and CORS allowlist.
 pub fn build_router_with_config(
-    store: Arc<CompiledStore>,
+    workspace: Arc<ServedWorkspace>,
     mcp_token: Option<String>,
     cors_origins: Vec<String>,
 ) -> Router {
@@ -115,7 +98,7 @@ pub fn build_router_with_config(
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
     let state = McpHttpState {
-        store,
+        workspace,
         mcp_token: normalized_token,
         cors_origins: cors_origins.clone(),
     };
@@ -123,6 +106,7 @@ pub fn build_router_with_config(
         .route("/mcp", post(post_mcp))
         .route("/healthz", get(get_healthz))
         .with_state(state)
+        .layer(DefaultBodyLimit::max(MCP_MAX_BODY_BYTES))
         .layer(middleware::from_fn(mcp_security_headers_middleware));
 
     if !cors_origins.is_empty() {
@@ -170,7 +154,7 @@ async fn post_mcp(
     }
 
     if let Some(ref expected) = state.mcp_token {
-        if !verify_bearer_token(&headers, expected) {
+        if !verify_bearer_header(&headers, expected) {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "detail": "Invalid or missing MCP bearer token" })),
@@ -179,9 +163,9 @@ async fn post_mcp(
         }
     }
 
-    let store = Arc::clone(&state.store);
+    let workspace = Arc::clone(&state.workspace);
     let raw = String::from_utf8_lossy(&body).into_owned();
-    let result = tokio::task::spawn_blocking(move || handle_jsonrpc_message(&store, &raw)).await;
+    let result = tokio::task::spawn_blocking(move || handle_jsonrpc_message(&workspace, &raw)).await;
     match result {
         Ok(Some(resp)) => {
             let payload = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
@@ -203,17 +187,17 @@ async fn post_mcp(
 
 /// Bind and serve the MCP Streamable HTTP transport until terminated.
 pub async fn serve_http(
-    store: Arc<CompiledStore>,
+    workspace: Arc<ServedWorkspace>,
     host: &str,
     port: u16,
+    cfg: &AppConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = AppConfig::from_env();
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).await?;
     tracing::info!(addr = %addr, "Starting knowgraph-rs MCP server on Streamable HTTP transport (read-only)");
     axum::serve(
         listener,
-        build_router_with_config(store, cfg.mcp_token, cfg.cors_origins),
+        build_router_with_config(workspace, cfg.mcp_token.clone(), cfg.cors_origins.clone()),
     )
     .await?;
     Ok(())

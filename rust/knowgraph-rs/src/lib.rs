@@ -1,9 +1,8 @@
-//! knowgraph-rs: High-performance read-only AOT explorer, auditor, and Delta Draft Studio.
+//! knowgraph-rs: KnowGraph v5 high-performance read-only knowledge graph server, CLI diagnostics, and MCP server.
 
 pub mod api;
 pub mod auth;
 pub mod cli;
-pub mod compiler;
 pub mod config;
 pub mod engine;
 pub mod mcp;
@@ -11,8 +10,6 @@ pub mod metrics;
 pub mod storage;
 pub mod store;
 
-pub use knowgraph_core::models;
-pub use knowgraph_core::COMPILER_VERSION;
+pub use knowgraph_core::{COMPILER_VERSION, SCHEMA_VERSION};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const SUPPORTED_SCHEMA_PREFIX: &str = "1.1";

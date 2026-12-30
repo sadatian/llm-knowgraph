@@ -31,18 +31,6 @@ impl BackendType {
     }
 }
 
-/// Default record-count threshold above which a slug's cold record payloads are
-/// offloaded to a [`crate::store::cold_store::ColdRecordStore`].
-pub const DEFAULT_COLD_STORE_THRESHOLD: usize = 50_000;
-
-/// Parse `KNOWGRAPH_COLD_STORE_THRESHOLD` from the environment, defaulting to
-/// [`DEFAULT_COLD_STORE_THRESHOLD`] (`50_000`).
-pub fn cold_store_threshold_from_env() -> usize {
-    env_non_empty("KNOWGRAPH_COLD_STORE_THRESHOLD")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_COLD_STORE_THRESHOLD)
-}
-
 #[derive(Clone)]
 pub struct AppConfig {
     pub root: PathBuf,
@@ -72,6 +60,7 @@ pub struct AppConfig {
     pub host: String,
     pub port: u16,
     pub log_level: String,
+    pub log_format: Option<String>,
     pub precompress_gzip: bool,
     pub cors_origins: Vec<String>,
     pub reload_token: Option<String>,
@@ -80,12 +69,13 @@ pub struct AppConfig {
     pub require_auth: bool,
     pub max_tenants: usize,
     pub tenant_idle_ttl_seconds: u64,
-    pub cold_store_threshold: usize,
     pub trust_proxy: bool,
     pub mcp_token: Option<String>,
     pub metrics_token: Option<String>,
     pub dev_password_gate: bool,
     pub dev_password: Option<String>,
+    pub upstash_redis_rest_url: Option<String>,
+    pub upstash_redis_rest_token: Option<String>,
 }
 
 impl std::fmt::Debug for AppConfig {
@@ -119,6 +109,7 @@ impl std::fmt::Debug for AppConfig {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("log_level", &self.log_level)
+            .field("log_format", &self.log_format)
             .field("precompress_gzip", &self.precompress_gzip)
             .field("cors_origins", &self.cors_origins)
             .field("reload_token", &redact(&self.reload_token))
@@ -127,12 +118,13 @@ impl std::fmt::Debug for AppConfig {
             .field("require_auth", &self.require_auth)
             .field("max_tenants", &self.max_tenants)
             .field("tenant_idle_ttl_seconds", &self.tenant_idle_ttl_seconds)
-            .field("cold_store_threshold", &self.cold_store_threshold)
             .field("trust_proxy", &self.trust_proxy)
             .field("mcp_token", &redact(&self.mcp_token))
             .field("metrics_token", &redact(&self.metrics_token))
             .field("dev_password_gate", &self.dev_password_gate)
             .field("dev_password", &redact(&self.dev_password))
+            .field("upstash_redis_rest_url", &self.upstash_redis_rest_url)
+            .field("upstash_redis_rest_token", &redact(&self.upstash_redis_rest_token))
             .finish()
     }
 }
@@ -167,6 +159,7 @@ impl Default for AppConfig {
             host: "127.0.0.1".to_string(),
             port: 8420,
             log_level: "info".to_string(),
+            log_format: None,
             precompress_gzip: true,
             cors_origins: Vec::new(),
             reload_token: None,
@@ -175,12 +168,13 @@ impl Default for AppConfig {
             require_auth: false,
             max_tenants: 8,
             tenant_idle_ttl_seconds: 1800,
-            cold_store_threshold: DEFAULT_COLD_STORE_THRESHOLD,
             trust_proxy: false,
             mcp_token: None,
             metrics_token: None,
             dev_password_gate: false,
             dev_password: None,
+            upstash_redis_rest_url: None,
+            upstash_redis_rest_token: None,
         }
     }
 }
@@ -264,6 +258,7 @@ impl AppConfig {
 
         let log_level = env_non_empty("KNOWGRAPH_LOG_LEVEL")
             .unwrap_or_else(|| "info".to_string());
+        let log_format = env_non_empty("KNOWGRAPH_LOG_FORMAT");
 
         let precompress_gzip = env_non_empty("KNOWGRAPH_PRECOMPRESS_GZIP")
             .and_then(|v| parse_bool_str(&v))
@@ -286,8 +281,6 @@ impl AppConfig {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(1800);
 
-        let cold_store_threshold = cold_store_threshold_from_env();
-
         let trust_proxy = env_non_empty("KNOWGRAPH_TRUST_PROXY")
             .and_then(|v| parse_bool_str(&v))
             .unwrap_or(false);
@@ -298,6 +291,8 @@ impl AppConfig {
             .and_then(|v| parse_bool_str(&v))
             .unwrap_or(false);
         let dev_password = env_non_empty("KNOWGRAPH_PASS");
+        let upstash_redis_rest_url = env_non_empty("UPSTASH_REDIS_REST_URL");
+        let upstash_redis_rest_token = env_non_empty("UPSTASH_REDIS_REST_TOKEN");
 
         Self {
             root,
@@ -335,6 +330,7 @@ impl AppConfig {
             host,
             port,
             log_level,
+            log_format,
             precompress_gzip,
             cors_origins,
             reload_token: env_non_empty("KNOWGRAPH_RELOAD_TOKEN"),
@@ -343,12 +339,13 @@ impl AppConfig {
             require_auth,
             max_tenants,
             tenant_idle_ttl_seconds,
-            cold_store_threshold,
             trust_proxy,
             mcp_token,
             metrics_token,
             dev_password_gate,
             dev_password,
+            upstash_redis_rest_url,
+            upstash_redis_rest_token,
         }
     }
 

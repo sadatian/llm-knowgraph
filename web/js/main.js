@@ -1,1790 +1,881 @@
-// Main application bootstrap, keyboard shortcuts, Ctrl+K FTS5 search, and view orchestration
+//! KnowGraph v5.0.0 — Main application orchestrator.
+//! Wires `AppStore`, `ServerTransport`/`WorkerTransport`, GPU-first `GraphCanvas`,
+//! rolling tab indicators, mobile `inert` drawers, and all workspaces (Graph · Data · Insights).
 
-import { api, clearClientCache, getLocalModeProvider, setLocalModeProvider } from "./api.js";
-import {
-  applyCanvasFilters,
-  applyDeltaPreviewDiff,
-  clearDeltaPreviewDiff,
-  clearHighlights,
-  fitCanvas,
-  focusElement,
-  getCy,
-  highlightSubset,
-  initCanvas,
-  LARGE_GRAPH_NODE_THRESHOLD,
-  LARGE_GRAPH_TOP_K,
-  mergeEgoExpansion,
-  refreshCanvasTheme,
-  renderMetaGraph,
-  renderOverviewSupergraph,
-  renderSubgraph,
-  resizeActiveCanvas,
-  runDynamicLayout,
-  setRendererPreference,
-  switchPresetLayout,
-  updateTruncationHud,
-} from "./canvas.js";
-import { renderDeltaStudioView } from "./delta_studio.js";
+import { ServerTransport } from "./client.js";
+import { renderDataSubtab } from "./data_views.js";
+import { renderExplorerPanel } from "./explorer_panel.js";
 import { initGDriveModal, openGDriveModal, refreshGDriveStatus } from "./gdrive_modal.js";
-import { clearInspector, inspectRecord, renderHubInspector } from "./inspector.js";
 import {
-  isLocalFsSupported,
-  loadLocalKnowledgeGraphsWorkspace,
-  pickKnowledgeGraphsDirectory,
-} from "./local_fs_adapter.js";
-import {
-  clearClientState,
-  loadClientState,
-  loadLocalDirHandle,
-  loadThemePreference,
-  saveClientState,
-  saveLocalDirHandle,
-  saveThemePreference,
-  THEME_STORAGE_KEY,
-} from "./persistence.js";
+  renderInspectorEmpty,
+  renderInspectorError,
+  renderInspectorLoading,
+  renderInspectorRecord,
+} from "./inspector.js";
+import { renderInsightsView } from "./insights_view.js";
+import { loadThemePreference, saveThemePreference } from "./persistence.js";
+import { GraphCanvas } from "./renderer.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
-import { initRollingTabIndicator, syncRollingTabIndicator } from "./tab_indicator.js";
-import { initSourcesModal, openSourcesModal } from "./sources_modal.js";
-import { appState, DATA_SUBTABS, DELTA_STUDIO_TABS, GRAPH_MODES, parseInitialHash, syncHash } from "./state.js";
-import { createTabInfoBlock } from "./tab_info.js";
-import {
-  renderAuditView,
-  renderSchemaView,
-  renderTableView,
-} from "./views.js";
+import { initSearchModal } from "./search_modal.js";
+import { initSourcesModal } from "./sources_modal.js";
+import { AppStore } from "./store.js";
+import { initRollingTabIndicator } from "./tab_indicator.js";
+import { showWorkspaceGuide } from "./tab_info.js";
 
-const VALID_VIEWS = new Set([
-  "graph-view",
-  "meta",
-  "overview",
-  "graph",
-  "data",
-  "table",
-  "audit",
-  "schema",
-  "delta-studio",
-]);
-const VALID_LAYOUTS = new Set(["force", "hierarchical", "concentric"]);
-const VALID_RENDERERS = new Set(["auto", "canvas2d", "webgl"]);
-const VALID_MODES = new Set(["folded", "canonical"]);
-const THEME_CYCLE = ["system", "light", "dark"];
-const prefersLightMq =
-  typeof window !== "undefined" && typeof window.matchMedia === "function"
-    ? window.matchMedia("(prefers-color-scheme: light)")
-    : null;
+const serverClient = new ServerTransport();
+let activeClient = serverClient;
+const store = new AppStore();
 
-let _currentThemePreference = loadThemePreference();
+let graphCanvas = null;
+let searchModal = null;
+let cleanupDataView = () => {};
+let cleanupInsightsView = () => {};
+let toastTimer = 0;
+let currentTopoAbort = null;
+let currentGraphKey = "";
+let tabIndicators = [];
+let themePref = loadThemePreference();
+const mobileQuery = window.matchMedia?.("(max-width: 1080px)");
+const systemDarkQuery = window.matchMedia?.("(prefers-color-scheme: dark)");
 
-function syncThemeToggleUi(pref) {
-  if (typeof document === "undefined") return;
-  const btn = document.getElementById("theme-toggle");
-  if (!btn) return;
-  btn.dataset.themeMode = pref;
-  btn.querySelector(".theme-icon-system")?.classList.toggle("hidden", pref !== "system");
-  btn.querySelector(".theme-icon-light")?.classList.toggle("hidden", pref !== "light");
-  btn.querySelector(".theme-icon-dark")?.classList.toggle("hidden", pref !== "dark");
-
-  const osMode = prefersLightMq?.matches ? "Light" : "Dark";
-  const label =
-    pref === "light"
-      ? "Theme: Light (click for Dark)"
-      : pref === "dark"
-        ? "Theme: Dark (click for System)"
-        : `Theme: System (auto — ${osMode}; click for Light)`;
-  btn.setAttribute("aria-label", label);
-  btn.setAttribute("title", label);
+// ---------------------------------------------------------------------------
+// Utilities
+// ---------------------------------------------------------------------------
+function showToast(message, durationMs = 2400) {
+  const toast = document.getElementById("status-toast");
+  if (!toast || !message) return;
+  toast.textContent = message;
+  toast.classList.add("visible");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove("visible"), durationMs);
 }
 
-function applyThemePreference(pref, { persist = false, refreshCanvas = true } = {}) {
-  const normalized = THEME_CYCLE.includes(pref) ? pref : "system";
-  _currentThemePreference = persist ? saveThemePreference(normalized) : normalized;
+function resolveEffectiveTheme(pref) {
+  if (pref === "light" || pref === "dark") return pref;
+  return systemDarkQuery?.matches ? "dark" : "light";
+}
 
-  if (typeof document !== "undefined") {
-    const root = document.documentElement;
-    if (normalized === "light" || normalized === "dark") {
-      root.dataset.theme = normalized;
-    } else {
-      delete root.dataset.theme;
-    }
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    if (meta) {
-      meta.setAttribute("content", normalized === "system" ? "light dark" : normalized);
-    }
+function applyTheme(pref) {
+  themePref = pref;
+  const eff = resolveEffectiveTheme(pref);
+  document.documentElement.dataset.theme = eff;
+  const btn = document.getElementById("btn-theme");
+  if (btn) {
+    const label = pref === "system" ? `System (${eff})` : eff;
+    btn.title = `Theme: ${label} — click to cycle`;
+    btn.setAttribute("aria-label", `Toggle color theme (current: ${label})`);
   }
-
-  syncThemeToggleUi(_currentThemePreference);
-  if (refreshCanvas) {
-    refreshCanvasTheme();
-  }
+  graphCanvas?.refreshTheme();
 }
 
-function cycleThemePreference() {
-  const idx = THEME_CYCLE.indexOf(_currentThemePreference);
-  const next = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length];
-  applyThemePreference(next, { persist: true, refreshCanvas: true });
-}
-
-// Apply persisted theme immediately on module load for zero-flash startup
-applyThemePreference(_currentThemePreference, { persist: false, refreshCanvas: false });
-
-prefersLightMq?.addEventListener?.("change", () => {
-  if (_currentThemePreference === "system") {
-    syncThemeToggleUi("system");
-    refreshCanvasTheme();
-  }
-});
-
-if (typeof window !== "undefined") {
-  window.addEventListener("storage", (e) => {
-    if (e.key === THEME_STORAGE_KEY) {
-      applyThemePreference(loadThemePreference(), { persist: false, refreshCanvas: true });
-    }
-  });
-}
-
-let _reloadRequiresToken = false;
-let _runGraphRefresh = null;
-let _openLocalFolderMode = null;
-let _pendingLocalDirHandle = null;
-
-function persistUiState(extra = {}) {
-  saveClientState({
-    view: appState.view,
-    graphMode: appState.graphMode,
-    dataSubtab: appState.dataSubtab,
-    deltaStudioTab: appState.deltaStudioTab,
-    activeSlug: appState.activeSlug,
-    layout: appState.layout,
-    mode: appState.mode,
-    renderer: appState.renderer,
-    highlightDelta: appState.highlightDelta,
-    onlyConflicts: appState.onlyConflicts,
-    hideInactive: appState.hideInactive,
-    ...extra,
-  });
-}
-
-function syncControlsFromState() {
-  const fltConflicts = document.getElementById("flt-only-conflicts");
-  if (fltConflicts) fltConflicts.checked = Boolean(appState.onlyConflicts);
-  const fltInactive = document.getElementById("flt-hide-inactive");
-  if (fltInactive) fltInactive.checked = Boolean(appState.hideInactive);
-
-  document.querySelectorAll("#layout-toggle .seg-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.layout === appState.layout);
-  });
-  document.querySelectorAll("#renderer-toggle .seg-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.renderer === appState.renderer);
-  });
-}
-
-function triggerReload(opts = {}) {
-  return _runGraphRefresh ? _runGraphRefresh(opts) : Promise.resolve();
-}
-
-const largeGraphState = {
-  overrideFull: false,
-  rank: "degree",
-  maxNodes: LARGE_GRAPH_TOP_K,
-};
-
-const drawerMq =
-  typeof window.matchMedia === "function"
-    ? window.matchMedia("(max-width: 960px), (max-height: 500px) and (max-width: 1024px)")
-    : null;
-const shortLandscapeMq =
-  typeof window.matchMedia === "function" ? window.matchMedia("(max-height: 500px)") : null;
-const tabletLandscapeMq =
-  typeof window.matchMedia === "function"
-    ? window.matchMedia("(min-width: 961px) and (max-width: 1280px) and (min-height: 501px)")
-    : null;
-const compactTabletMq =
-  typeof window.matchMedia === "function"
-    ? window.matchMedia("(min-width: 961px) and (max-width: 1120px) and (min-height: 501px)")
-    : null;
-
-let _activeDrawer = null;
-let _userOpenedInspectorInCompactTablet = false;
-let _activeSelectionInfo = null;
-let _canvasResizeRaf = null;
-
-function scheduleCanvasResize() {
-  if (_canvasResizeRaf !== null) {
-    cancelAnimationFrame(_canvasResizeRaf);
-  }
-  _canvasResizeRaf = requestAnimationFrame(() => {
-    _canvasResizeRaf = null;
-    resizeActiveCanvas();
-  });
-}
-
-function isInspectorVisible() {
-  if (drawerMq?.matches) {
-    return _activeDrawer === "inspector";
-  }
-  if (tabletLandscapeMq?.matches) {
-    const workspaceEl = document.querySelector(".workspace");
-    return !workspaceEl?.classList.contains("inspector-collapsed");
-  }
-  return true;
-}
-
-function formatSelectionChipLabel(info) {
-  const raw = String(info?.label || "").trim();
-  if (!raw) return "Selection";
-  if (raw.length <= 28) return raw;
-  return `${raw.slice(0, 27)}…`;
-}
-
-function syncSelectionAffordance(selectionInfo = undefined) {
-  if (selectionInfo !== undefined) {
-    _activeSelectionInfo = selectionInfo;
-  }
-  const hasSelection = Boolean(_activeSelectionInfo);
-  const inspectorHidden = !isInspectorVisible();
-  const isCanvasView = appState.view === "meta" || appState.view === "overview" || appState.view === "graph";
-
-  const showBadge = hasSelection && inspectorHidden;
-  const inspectorToggleBtn = document.getElementById("btn-toggle-inspector");
-  const badgeEl = document.getElementById("inspector-selection-badge");
-  inspectorToggleBtn?.classList.toggle("has-selection", showBadge);
-  badgeEl?.classList.toggle("hidden", !showBadge);
-
-  const showChip = hasSelection && inspectorHidden && isCanvasView;
-  const chipEl = document.getElementById("canvas-selection-chip");
-  const chipLabelEl = document.getElementById("canvas-selection-chip-label");
-  chipEl?.classList.toggle("hidden", !showChip);
-  if (chipLabelEl) {
-    chipLabelEl.textContent = showChip ? formatSelectionChipLabel(_activeSelectionInfo) : "";
-  }
-}
-
-function getKnownNodeCountForOverview() {
-  const kpiTotal = Number(appState.meta?.kpis?.total_nodes);
-  if (Number.isFinite(kpiTotal) && kpiTotal > 0) return kpiTotal;
-  return (appState.meta?.hubs || []).reduce(
-    (acc, h) => acc + (Number(h.folded_counts?.nodes) || 0),
-    0
-  );
-}
-
-function getKnownNodeCountForGraph(slug) {
-  const hub = (appState.meta?.hubs || []).find((h) => h.id === slug);
-  if (!hub) return 0;
-  const counts = appState.mode === "canonical" ? hub.canonical_counts : hub.folded_counts;
-  return Number(counts?.nodes ?? hub.folded_counts?.nodes ?? 0);
-}
-
-function buildAutoScaleOpts(knownNodeCount) {
-  if (!largeGraphState.overrideFull && knownNodeCount > LARGE_GRAPH_NODE_THRESHOLD) {
-    return {
-      max_nodes: largeGraphState.maxNodes,
-      rank: largeGraphState.rank,
-    };
-  }
-  return {};
-}
-
-function updateVersionBadge(health) {
-  const raw = health?.version;
-  if (!raw) return;
-  const ver = String(raw).replace(/^v/i, "");
-  const brandVer = document.getElementById("brand-version");
-  if (brandVer) {
-    brandVer.textContent = `[v${ver}]`;
-  }
-  const badge = document.getElementById("app-version");
-  if (badge) {
-    badge.textContent = "READ-ONLY";
-  }
-  document.title = `knowgraph-app [v${ver}] — Read-Only Knowledge Graph Explorer`;
-}
-
-function updateCacheTelemetry(health) {
-  const pill = document.getElementById("cache-telemetry");
-  if (!pill || !health) return;
-  if (health.build_error) {
-    pill.textContent = "Cache: Build failed";
-    pill.style.background = "rgba(248, 113, 113, 0.14)";
-    pill.style.color = "var(--fail)";
-    pill.style.borderColor = "rgba(248, 113, 113, 0.4)";
-    pill.title = String(health.build_error);
-    return;
-  }
-  if (health.status === "ok" && health.ready === false) {
-    pill.textContent = "Warming cache...";
-    pill.style.background = "rgba(56, 189, 248, 0.12)";
-    pill.style.color = "var(--accent)";
-    pill.style.borderColor = "rgba(56, 189, 248, 0.35)";
-    pill.title = "Background AOT compilation in progress";
-    return;
-  }
-  pill.style.background = "";
-  pill.style.color = "";
-  pill.style.borderColor = "";
-  pill.title = "AOT Cache Status";
-  const status = health.cache_hit ? "Warm" : "Rebuilt";
-  const dirty = (health.dirty_slugs || []).length;
-  pill.textContent = `Cache: ${status} (${Number(health.last_build_ms || 0).toFixed(1)} ms) · ${health.slug_count} graph${health.slug_count === 1 ? "" : "s"} · ${dirty} dirty`;
-}
-
-function updateBuildErrorBanner(health) {
-  const banner = document.getElementById("build-error-banner");
-  const text = document.getElementById("build-error-banner-text");
-  if (!banner || !text) return;
-  if (health?.build_error) {
-    text.textContent = `Background cache compilation failed: ${health.build_error}`;
-    banner.classList.remove("hidden");
+function cycleTheme() {
+  let next;
+  if (themePref === "system") {
+    next = resolveEffectiveTheme("system") === "dark" ? "light" : "dark";
   } else {
-    text.textContent = "";
-    banner.classList.add("hidden");
+    next = themePref === "dark" ? "light" : "dark";
   }
+  saveThemePreference(next);
+  applyTheme(next);
+  showToast(`Theme: ${next}`);
 }
 
-function updateReloadButton(health) {
-  _reloadRequiresToken = Boolean(health?.reload_requires_token);
-  const reloadBtn = document.getElementById("reload-btn");
-  if (reloadBtn) {
-    reloadBtn.disabled = _reloadRequiresToken;
-    reloadBtn.dataset.requiresToken = _reloadRequiresToken ? "true" : "false";
-    reloadBtn.title = _reloadRequiresToken
-      ? "Refresh disabled: server admin reload token is required for the shared graph"
-      : "Check for changes & incrementally recompile (Shift+Click to force full rebuild)";
-  }
+function setSourceChip(label, isLocal) {
+  const chip = document.getElementById("source-chip");
+  if (!chip) return;
+  chip.textContent = isLocal ? label || "Local (WASM)" : label || "Server";
+  chip.classList.toggle("local", Boolean(isLocal));
 }
 
-async function waitForReady(initialHealth, { maxTotalMs = 60_000 } = {}) {
-  let health = initialHealth;
-  const startedAt = Date.now();
-  let delayMs = 500;
-  const maxDelayMs = 2000;
-
-  while (health && health.status === "ok" && health.ready === false && !health.build_error) {
-    const elapsed = Date.now() - startedAt;
-    if (elapsed >= maxTotalMs) {
-      const pill = document.getElementById("cache-telemetry");
-      if (pill) {
-        pill.textContent = "Warming cache (still building)...";
-        pill.title = "Timed out waiting for background AOT build; click Refresh later or reload the page";
-      }
-      return health;
-    }
-    const waitMs = Math.min(delayMs, maxTotalMs - elapsed);
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
-    delayMs = Math.min(delayMs * 2, maxDelayMs);
-    try {
-      health = await api.health();
-    } catch (_err) {
-      // Transient fetch hiccup during warmup; keep retrying until timeout.
-      continue;
-    }
-    updateVersionBadge(health);
-    updateCacheTelemetry(health);
-    updateBuildErrorBanner(health);
-    updateReloadButton(health);
-  }
-  return health;
-}
-
-function getActiveSubgraphLabel() {
-  if (!appState.activeSlug) return "";
-  const hub = (appState.meta?.hubs || []).find((h) => h.id === appState.activeSlug);
-  return String(hub?.title || appState.activeSlug);
-}
-
-function syncSubgraphModeButton() {
-  const btn = document.getElementById("graph-mode-subgraph-btn");
-  if (!btn) return;
-  const active = Boolean(appState.hasActiveSubgraph && appState.activeSlug);
-  btn.disabled = !active;
-  btn.classList.toggle("has-subgraph", active);
-  if (active) {
-    btn.title = `Active subgraph: ${getActiveSubgraphLabel()}`;
-  } else {
-    btn.title = "Select a cluster or node subgraph first";
-  }
-}
-
-let _auditBadgeSeq = 0;
-
-function getKnownRecordCountForGraph(slug) {
-  if (!slug) return null;
-  const hub = (appState.meta?.hubs || []).find((h) => h.id === slug);
-  if (!hub) return null;
-  const counts = appState.mode === "canonical" ? hub.canonical_counts : hub.folded_counts;
-  const src = counts || hub.folded_counts;
-  if (!src) return null;
-  return (Number(src.nodes) || 0) + (Number(src.edges) || 0) + (Number(src.conflicts) || 0);
-}
-
-function updateTableSubtabBadge(count) {
-  const badge = document.getElementById("data-subtab-table-badge");
-  if (!badge) return;
-  if (count === null || count === undefined || !Number.isFinite(Number(count))) {
-    badge.textContent = "";
-    badge.classList.add("hidden");
-    badge.removeAttribute("title");
-    syncRollingTabIndicator(document.getElementById("data-subtab-bar"), { immediate: true });
-    return;
-  }
-  const n = Math.max(0, Math.floor(Number(count)));
-  badge.textContent = n.toLocaleString();
-  badge.classList.remove("hidden");
-  badge.title = `${n.toLocaleString()} record${n === 1 ? "" : "s"}`;
-  syncRollingTabIndicator(document.getElementById("data-subtab-bar"), { immediate: true });
-}
-
-function updateAuditSubtabBadge(report) {
-  const badge = document.getElementById("data-subtab-audit-badge");
-  if (!badge) return;
-  if (!report) {
-    badge.textContent = "";
-    badge.classList.add("hidden");
-    badge.classList.remove("has-issues", "is-warn-only");
-    badge.removeAttribute("title");
-    syncRollingTabIndicator(document.getElementById("data-subtab-bar"), { immediate: true });
-    return;
-  }
-  const failCount = Number(report.fail_count ?? 0);
-  const warnCount = Number(report.warn_count ?? 0);
-  const issueCount =
-    report.fail_count !== undefined || report.warn_count !== undefined
-      ? failCount + warnCount
-      : (report.findings || []).length;
-  badge.textContent = String(issueCount);
-  badge.classList.remove("hidden");
-  badge.classList.toggle("has-issues", issueCount > 0);
-  badge.classList.toggle("is-warn-only", failCount === 0 && warnCount > 0);
-  badge.title = `${failCount} fail, ${warnCount} warn`;
-  syncRollingTabIndicator(document.getElementById("data-subtab-bar"), { immediate: true });
-}
-
-function refreshDataSubtabBadges({ fetchAudit = true } = {}) {
-  updateTableSubtabBadge(getKnownRecordCountForGraph(appState.activeSlug));
-  if (!fetchAudit) return;
-  const seq = ++_auditBadgeSeq;
-  api
-    .audit(null, appState.mode)
-    .then((report) => {
-      if (seq !== _auditBadgeSeq) return;
-      updateAuditSubtabBadge(report);
-    })
-    .catch(() => {
-      // Ignore background audit badge fetch errors
-    });
-}
-
-function syncDataNavUi(viewName) {
-  const isData = DATA_SUBTABS.has(viewName);
-  if (isData) {
-    appState.dataSubtab = viewName;
-  }
-  const bar = document.getElementById("data-subtab-bar");
-  const wasHidden = Boolean(bar && (bar.hidden || bar.classList.contains("hidden")));
-  if (bar) {
-    bar.classList.toggle("hidden", !isData);
-    bar.hidden = !isData;
-  }
-  document.querySelectorAll("#data-subtab-bar .workspace-subtab-btn").forEach((b) => {
-    const active = isData && b.dataset.dataSubtab === appState.dataSubtab;
-    b.classList.toggle("active", active);
-    b.setAttribute("aria-selected", active ? "true" : "false");
-  });
-  if (bar && isData) {
-    syncRollingTabIndicator(bar, { immediate: wasHidden });
-  }
-}
-
-function syncGraphNavUi(viewName) {
-  const isCanvas = GRAPH_MODES.has(viewName);
-  const isData = DATA_SUBTABS.has(viewName);
-  if (isCanvas) {
-    appState.graphMode = viewName;
-  }
-  if (isData) {
-    appState.dataSubtab = viewName;
-  }
-  document.querySelectorAll("#main-nav .nav-btn").forEach((b) => {
-    const active = isCanvas
-      ? b.dataset.view === "graph-view"
-      : isData
-        ? b.dataset.view === "data"
-        : b.dataset.view === viewName;
-    b.classList.toggle("active", active);
-    b.setAttribute("aria-selected", active ? "true" : "false");
-  });
-  document.querySelectorAll("#canvas-mode-switcher .canvas-mode-btn").forEach((b) => {
-    const active = isCanvas && b.dataset.graphMode === appState.graphMode;
-    b.classList.toggle("active", active);
-    b.setAttribute("aria-selected", active ? "true" : "false");
-  });
-  syncRollingTabIndicator(document.getElementById("main-nav"));
-  if (isCanvas) {
-    syncRollingTabIndicator(document.getElementById("canvas-mode-switcher"));
-  }
-  syncSubgraphModeButton();
-  syncDataNavUi(viewName);
-}
-
-function populateGraphSelector(meta) {
-  const sel = document.getElementById("graph-selector");
-  const hubs = meta?.hubs || [];
-  replaceChildrenSafe(
-    sel,
-    hubs.map((h) =>
-      el(
-        "option",
-        { value: h.id },
-        `${h.id} (${Number(h.folded_counts?.nodes) || 0}N/${Number(h.folded_counts?.edges) || 0}E)`
-      )
-    )
-  );
-  if (appState.activeSlug && hubs.some((h) => h.id === appState.activeSlug)) {
-    sel.value = appState.activeSlug;
-  } else if (hubs.length > 0) {
-    appState.activeSlug = hubs[0].id;
-    appState.hasActiveSubgraph = false;
-    sel.value = appState.activeSlug;
-  } else {
-    appState.activeSlug = null;
-    appState.hasActiveSubgraph = false;
-  }
-  syncSubgraphModeButton();
-  updateTableSubtabBadge(getKnownRecordCountForGraph(appState.activeSlug));
-}
-
-function updateGraphKpis(skeleton) {
-  const host = document.getElementById("graph-kpis");
-  if (!host || !skeleton) return;
-  const m = skeleton.meta;
-  const nodeTypesCount = new Set((skeleton.nodes || []).map((n) => n.type).filter(Boolean)).size;
-  const kpis = [
-    [Number(m.node_count) || 0, "Nodes"],
-    [Number(m.edge_count) || 0, "Edges"],
-    [Number(m.conflict_count) || 0, "Conflicts"],
-    [nodeTypesCount, "Types"],
-  ];
-  replaceChildrenSafe(
-    host,
-    kpis.map(([val, lbl]) =>
-      el("div", { class: "kpi-box" }, el("div", { class: "kpi-val" }, val), el("div", { class: "kpi-lbl" }, lbl))
-    )
-  );
-}
-
-function renderNodeTypeChips() {
-  const host = document.getElementById("node-type-chips");
-  const styles = appState.schema?.visual?.node_styles || {};
-  const chips = Object.entries(styles).map(([ntype, st]) => {
-    const dot = el("span", { class: "type-dot" });
-    if (st?.color) dot.style.background = String(st.color);
-    const btn = el(
-      "button",
-      {
-        class: `type-chip${appState.hiddenNodeTypes.has(ntype) ? " off" : ""}`,
-        dataset: { type: ntype },
-      },
-      dot,
-      ntype
-    );
-    btn.addEventListener("click", () => {
-      const t = btn.dataset.type;
-      if (appState.hiddenNodeTypes.has(t)) appState.hiddenNodeTypes.delete(t);
-      else appState.hiddenNodeTypes.add(t);
-      btn.classList.toggle("off");
-      applyCanvasFilters();
-    });
-    return btn;
-  });
-  replaceChildrenSafe(host, chips);
-}
-
-async function openGraph(slug, { focusId = null, recordType = "node" } = {}) {
-  if (slug !== appState.activeSlug) {
-    largeGraphState.overrideFull = false;
-  }
-  appState.activeSlug = slug;
-  appState.hasActiveSubgraph = Boolean(slug);
-  appState.view = "graph";
-  appState.graphMode = "graph";
-  const sel = document.getElementById("graph-selector");
-  if (sel) sel.value = slug;
-  syncSubgraphModeButton();
-  updateTableSubtabBadge(getKnownRecordCountForGraph(slug));
-
-  await switchView("graph");
-  if (focusId) {
-    focusElement(focusId);
-    await handleInspectRecord(slug, focusId, recordType || "node", { label: focusId });
-  }
-}
-
-async function handleInspectRecord(slug, recordId, recordType, slimData) {
-  appState.selectedRecordId = recordId;
-  appState.selectedRecordType = recordType;
-  syncSelectionAffordance({
-    label: String(slimData?.label || slimData?.rel || recordId || ""),
-    type: recordType || "node",
-  });
-  syncHash();
-  await inspectRecord(slug, recordId, recordType, slimData, {
-    onJumpXref: (targetGraph, targetNode) => openGraph(targetGraph, { focusId: targetNode, recordType: "node" }),
-    onSelectLocalRecord: (targetSlug, targetId, targetType) => {
-      focusElement(targetId, targetSlug);
-      handleInspectRecord(targetSlug, targetId, targetType, {
-        label: targetId,
-        _forceMode: appState.view === "overview" ? "folded" : undefined,
-      });
-    },
-  });
-}
-
-async function handleExpandEgo(slug, nodeId, { mode = appState.mode, isOverview = false } = {}) {
-  if (!slug || !nodeId) return;
-  try {
-    const ego = await api.ego(slug, nodeId, 1, mode || "folded");
-    const egoNodeIds = Array.isArray(ego?.node_ids) ? ego.node_ids : [];
-    const egoEdgeIds = Array.isArray(ego?.edge_ids) ? ego.edge_ids : [];
-
-    const existingNodes = new Set();
-    const existingEdges = new Set();
-    const cyInstance = getCy();
-    if (cyInstance) {
-      cyInstance.nodes().forEach((n) => existingNodes.add(n.id()));
-      cyInstance.edges().forEach((e) => existingEdges.add(e.id()));
-    } else if (!isOverview && appState.currentSkeleton) {
-      for (const n of appState.currentSkeleton.nodes || []) existingNodes.add(n.id);
-      for (const e of appState.currentSkeleton.edges || []) existingEdges.add(e.id);
-    }
-
-    const idFor = (rid) => (isOverview && !String(rid).includes("::") ? `${slug}::${rid}` : rid);
-    const missingNodeIds = egoNodeIds.filter((nid) => !existingNodes.has(idFor(nid)));
-    const missingEdgeIds = egoEdgeIds.filter((eid) => !existingEdges.has(idFor(eid)));
-
-    const MAX_HYDRATE_NODES = 30;
-    const MAX_HYDRATE_EDGES = 40;
-
-    const hydratedNodes = await Promise.allSettled(
-      missingNodeIds.slice(0, MAX_HYDRATE_NODES).map((nid) => api.record(slug, nid, mode || "folded"))
-    );
-    const newNodes = missingNodeIds.map((nid, idx) => {
-      const res = idx < hydratedNodes.length ? hydratedNodes[idx] : null;
-      const rec = res && res.status === "fulfilled" ? res.value?.record || res.value : null;
-      return {
-        id: nid,
-        type: rec?.type || (String(nid).includes(":") ? String(nid).split(":")[0] : "concept"),
-        label: rec?.label || nid,
-        status: rec?.status || "active",
-        delta_state: rec?.delta_state || "base",
-        conflict_flag: Boolean(rec?.conflict_flag),
-        degree: Number(rec?.degree) || 1,
-      };
-    });
-
-    const hydratedEdges = await Promise.allSettled(
-      missingEdgeIds.slice(0, MAX_HYDRATE_EDGES).map((eid) => api.record(slug, eid, mode || "folded"))
-    );
-    const newEdges = [];
-    const linkedNeighbors = new Set();
-    missingEdgeIds.forEach((eid, idx) => {
-      const res = idx < hydratedEdges.length ? hydratedEdges[idx] : null;
-      const rec = res && res.status === "fulfilled" ? res.value?.record || res.value : null;
-      if (rec && rec.src && rec.dst) {
-        linkedNeighbors.add(rec.src);
-        linkedNeighbors.add(rec.dst);
-        newEdges.push({
-          id: eid,
-          src: rec.src,
-          dst: rec.dst,
-          rel: rec.rel || "related_to",
-          dir: rec.dir || "directed",
-          polarity: rec.polarity || "asserted",
-          status: rec.status || "active",
-          delta_state: rec.delta_state || "base",
-          conflict_flag: Boolean(rec.conflict_flag),
-        });
-      }
-    });
-
-    // Ensure any unhydrated missing neighbors still connect visually to the expanded hub
-    for (const nid of missingNodeIds) {
-      if (nid !== nodeId && !linkedNeighbors.has(nid)) {
-        newEdges.push({
-          id: `ego:${nodeId}->${nid}`,
-          src: nodeId,
-          dst: nid,
-          rel: "ego",
-          dir: "directed",
-          polarity: "asserted",
-          status: "active",
-          delta_state: "base",
-        });
-      }
-    }
-
-    mergeEgoExpansion(nodeId, newNodes, newEdges, {
-      egoNodeIds,
-      egoEdgeIds,
-      slug,
-      isOverview,
-    });
-  } catch (err) {
-    console.error("Double-click /ego expansion failed:", err);
-  }
-}
-
-async function switchView(viewName) {
-  if (viewName === "graph-view") {
-    const preferred = GRAPH_MODES.has(appState.graphMode) ? appState.graphMode : "meta";
-    viewName = preferred === "graph" && !appState.activeSlug ? "meta" : preferred;
-  }
-  if (viewName === "data") {
-    viewName = DATA_SUBTABS.has(appState.dataSubtab) ? appState.dataSubtab : "table";
-  }
-  if (viewName === "deltas") {
-    viewName = "delta-studio";
-  }
-  if (viewName === "archive") {
-    appState.deltaStudioTab = "archive";
-    viewName = "delta-studio";
-  }
-  if (viewName === "graph") {
-    if (!appState.activeSlug) return switchView("meta");
-    appState.hasActiveSubgraph = true;
-  }
-  appState.view = viewName;
-  syncGraphNavUi(viewName);
-
-  const canvasStage = document.getElementById("canvas-stage");
-  const secondary = document.getElementById("secondary-view");
-  const isCanvas = GRAPH_MODES.has(viewName);
-  const wasCanvasHidden = canvasStage.classList.contains("hidden");
-  canvasStage.classList.toggle("hidden", !isCanvas);
-  secondary.classList.toggle("hidden", isCanvas);
-  if (isCanvas) {
-    syncRollingTabIndicator(document.getElementById("canvas-mode-switcher"), {
-      immediate: wasCanvasHidden,
-    });
-  }
-  if (isCanvas) {
-    const canvasTabInfo = document.getElementById("canvas-tab-info");
-    if (canvasTabInfo) {
-      replaceChildrenSafe(canvasTabInfo, createTabInfoBlock(viewName, { compact: true }));
-    }
-  } else {
-    updateTruncationHud(null);
-  }
-  syncSelectionAffordance();
-  syncHash();
-  persistUiState();
-
-  try {
-    if (viewName === "meta") {
-      appState.meta = await api.meta();
-      renderMetaGraph(appState.meta);
-    } else if (viewName === "overview") {
-      const ov = await api.overview(buildAutoScaleOpts(getKnownNodeCountForOverview()));
-      renderOverviewSupergraph(ov);
-    } else if (viewName === "graph") {
-      const skel = await api.skeleton(
-        appState.activeSlug,
-        appState.mode,
-        appState.layout,
-        buildAutoScaleOpts(getKnownNodeCountForGraph(appState.activeSlug))
-      );
-      appState.currentSkeleton = skel;
-      updateGraphKpis(skel);
-      renderSubgraph(skel);
-      if (
-        appState.deltaPreviewDiff &&
-        appState.deltaPreviewDiff.slug === appState.activeSlug
-      ) {
-        applyDeltaPreviewDiff(appState.deltaPreviewDiff);
-      } else {
-        clearDeltaPreviewDiff();
-      }
-    } else if (viewName === "table") {
-      await renderTableView(secondary, appState.activeSlug, {
-        onInspectRecord: handleInspectRecord,
-        onCountChange: (total) => updateTableSubtabBadge(total),
-      });
-    } else if (viewName === "audit") {
-      await renderAuditView(secondary, {
-        onFocusFinding: (finding) =>
-          openGraph(finding.graph_id, {
-            focusId: finding.target_id,
-            recordType: finding.record_type || "node",
-          }),
-        onAuditLoaded: (report) => updateAuditSubtabBadge(report),
-      });
-    } else if (viewName === "schema") {
-      renderSchemaView(secondary, appState.schema);
-    } else if (viewName === "delta-studio") {
-      await renderDeltaStudioView(secondary, {
-        onPreviewOnCanvas: (preview) => {
-          if (preview && preview.slug) {
-            appState.activeSlug = preview.slug;
-            appState.hasActiveSubgraph = true;
-            const sel = document.getElementById("graph-selector");
-            if (sel) sel.value = preview.slug;
-          }
-          switchView("graph");
-        },
-        onOpenReplay: (snapshotProj) => {
-          appState.currentSkeleton = snapshotProj;
-          appState.hasActiveSubgraph = Boolean(appState.activeSlug);
-          appState.view = "graph";
-          syncGraphNavUi("graph");
-          canvasStage.classList.remove("hidden");
-          secondary.classList.add("hidden");
-          const canvasTabInfo = document.getElementById("canvas-tab-info");
-          if (canvasTabInfo) {
-            replaceChildrenSafe(canvasTabInfo, createTabInfoBlock("graph", { compact: true }));
-          }
-          syncSelectionAffordance();
-          syncHash();
-          persistUiState();
-          updateGraphKpis(snapshotProj);
-          renderSubgraph(snapshotProj);
-        },
-        onReload: triggerReload,
-        onOpenAudit: () => switchView("audit"),
-        onModeChange: (mode) => {
-          appState.mode = mode;
-          syncHash();
-          persistUiState();
-          refreshDataSubtabBadges();
-          if (appState.view === "graph" || appState.view === "table" || appState.view === "audit") {
-            switchView(appState.view);
-          }
-        },
-        onHighlightDeltaChange: (checked) => {
-          appState.highlightDelta = Boolean(checked);
-          persistUiState();
-          applyCanvasFilters();
-        },
-        onTabChange: (tab) => {
-          if (DELTA_STUDIO_TABS.has(tab)) {
-            appState.deltaStudioTab = tab;
-            syncHash();
-            persistUiState();
-          }
-        },
-        reloadRequiresToken: _reloadRequiresToken,
-      });
-    }
-  } catch (err) {
-    console.error(`Failed switching to view '${viewName}':`, err);
-    if (!isCanvas) {
-      replaceChildrenSafe(
-        secondary,
-        el("div", { class: "meta-card" }, el("div", { class: "pill pill-fail" }, `View error: ${err.message}`))
-      );
-    } else {
-      const hud = document.getElementById("canvas-hud");
-      if (hud) hud.textContent = `Error loading view: ${err.message}`;
-    }
-  }
-}
-
-let _searchTimer = null;
-let _searchAbortController = null;
-async function runGlobalSearch() {
-  if (_searchAbortController) {
-    _searchAbortController.abort();
-  }
-  const controller = new AbortController();
-  _searchAbortController = controller;
-
-  const q = document.getElementById("global-search-input").value;
-  const record_type = document.getElementById("search-type-filter").value;
-  const status = document.getElementById("search-status-filter").value;
-  const host = document.getElementById("search-results");
-  const t0 = performance.now();
-  try {
-    const res = await api.search({ q, record_type, status, limit: 40 }, { signal: controller.signal });
-    if (_searchAbortController !== controller) return;
-    const ms = (performance.now() - t0).toFixed(1);
-    document.getElementById("search-latency").textContent = `${res.count} hit(s) in ${ms} ms`;
-
-    const hits = res.hits || [];
-    if (hits.length === 0) {
-      replaceChildrenSafe(host, el("div", { class: "empty-state" }, "No matches found."));
-    } else {
-      replaceChildrenSafe(
-        host,
-        hits.map((h) => {
-          const hitEl = el(
-            "div",
-            {
-              class: "search-hit",
-              dataset: {
-                graph: h.graph_id ?? "",
-                id: h.record_id ?? "",
-                rtype: h.record_type ?? "",
-              },
-            },
-            el(
-              "div",
-              { class: "btn-row", style: "justify-content:space-between;" },
-              el("strong", null, h.label || h.record_id || ""),
-              el("span", { class: "pill pill-info" }, h.graph_id || "")
-            ),
-            el(
-              "div",
-              { class: "record-id" },
-              `${h.record_id ?? ""} · ${h.node_type || h.edge_rel || h.record_type || ""} · ${h.status || ""}`
-            ),
-            h.summary_snippet ? el("div", { class: "muted-note" }, h.summary_snippet) : null
-          );
-          hitEl.addEventListener("click", () => {
-            const modal = document.getElementById("search-modal");
-            if (modal) {
-              if (typeof modal.close === "function" && modal.open) {
-                modal.close();
-              }
-              modal.classList.add("hidden");
-            }
-            // FTS5 indexes folded state; ensure folded mode so delta-added hits hydrate cleanly
-            if (appState.mode !== "folded") {
-              appState.mode = "folded";
-            }
-            openGraph(hitEl.dataset.graph, { focusId: hitEl.dataset.id, recordType: hitEl.dataset.rtype || "node" });
-          });
-          return hitEl;
-        })
-      );
-    }
-  } catch (err) {
-    if (err.name === "AbortError") return;
+function syncGraphSelects() {
+  const graphs = store.state.catalog?.graphs || [];
+  const activeId = store.state.activeGraphId || "";
+  const ids = ["graph-select", "data-graph-select", "insights-graph-select"];
+  for (const elId of ids) {
+    const sel = document.getElementById(elId);
+    if (!sel) continue;
+    const includeAll = elId === "data-graph-select";
     replaceChildrenSafe(
-      host,
-      el("div", { class: "meta-card" }, el("div", { class: "pill pill-fail" }, `Search error: ${err.message}`))
+      sel,
+      includeAll ? el("option", { value: "", selected: !activeId }, "All graphs") : null,
+      graphs.map((g) =>
+        el(
+          "option",
+          { value: g.graph_id, selected: activeId === g.graph_id },
+          `${g.title || g.graph_id} (${g.node_count})`,
+        ),
+      ),
     );
-  } finally {
-    if (_searchAbortController === controller) {
-      _searchAbortController = null;
+  }
+}
+
+function setDrawerState(drawerId, btnId, open) {
+  const drawer = document.getElementById(drawerId);
+  const btn = document.getElementById(btnId);
+  if (!drawer) return;
+  const isMobile = Boolean(mobileQuery?.matches);
+  drawer.classList.toggle("open", Boolean(open && isMobile));
+  if (isMobile) {
+    drawer.inert = !open;
+  } else {
+    drawer.inert = false;
+  }
+  if (btn) btn.setAttribute("aria-expanded", String(Boolean(open && isMobile)));
+}
+
+function syncDrawersForViewport() {
+  if (!mobileQuery?.matches) {
+    setDrawerState("explorer-drawer", "btn-toggle-explorer", false);
+    setDrawerState("inspector-drawer", "btn-toggle-inspector", false);
+  } else {
+    const exOpen = document.getElementById("explorer-drawer")?.classList.contains("open");
+    const inOpen = document.getElementById("inspector-drawer")?.classList.contains("open");
+    setDrawerState("explorer-drawer", "btn-toggle-explorer", Boolean(exOpen));
+    setDrawerState("inspector-drawer", "btn-toggle-inspector", Boolean(inOpen));
+  }
+}
+
+function updateClearFocusButton() {
+  const btn = document.getElementById("btn-clear-focus");
+  if (!btn) return;
+  const hasFocus = Boolean(
+    store.state.highlightNodes?.size ||
+      store.state.isolatedCommunity !== null ||
+      store.state.filterTypes.size > 0 ||
+      store.state.filterStatuses.size > 0 ||
+      (store.state.minConfidence || 0) > 0,
+  );
+  btn.classList.toggle("hidden", !hasFocus);
+}
+
+// ---------------------------------------------------------------------------
+// Rendering & Data Loading
+// ---------------------------------------------------------------------------
+function renderCatalogOverlay() {
+  const host = document.getElementById("catalog-overlay");
+  if (!host) return;
+  const catalog = store.state.catalog;
+  if (!catalog || !Array.isArray(catalog.graphs) || !catalog.graphs.length) {
+    replaceChildrenSafe(host, el("div", { class: "empty-state" }, "No graph partitions available."));
+    return;
+  }
+  const kpis = catalog.kpis || {};
+  const kpiStrip = el(
+    "div",
+    { class: "catalog-kpis" },
+    [
+      ["Partitions", kpis.graph_count ?? catalog.graphs.length],
+      ["Total Nodes", Number(kpis.node_count ?? 0).toLocaleString()],
+      ["Total Edges", Number(kpis.edge_count ?? 0).toLocaleString()],
+      ["Open Conflicts", kpis.open_conflict_count ?? 0],
+      ["Cross-Graph Links", kpis.cross_graph_links ?? 0],
+    ].map(([label, value]) =>
+      el(
+        "div",
+        { class: "kpi-card" },
+        el("div", { class: "kpi-label" }, label),
+        el("div", { class: "kpi-value" }, String(value)),
+      ),
+    ),
+  );
+
+  const cards = el(
+    "div",
+    { class: "catalog-grid" },
+    catalog.graphs.map((g) => {
+      const diagSt = g.diagnostics_status || "pass";
+      const diagPill =
+        diagSt === "fail" ? "pill pill-fail" : diagSt === "warn" ? "pill pill-warn" : "pill pill-ok";
+      return el(
+        "button",
+        {
+          type: "button",
+          class: "catalog-card",
+          onMouseEnter: () => activeClient.schedulePrefetch?.(g.graph_id),
+          onClick: () => {
+            store.patch({ activeGraphId: g.graph_id, graphMode: "partition", workspace: "graph" }, "open_graph");
+            syncActiveTabs();
+            loadGraphView({ morph: false });
+          },
+        },
+        el(
+          "div",
+          { class: "btn-row" },
+          el("h3", { class: "catalog-card-title" }, g.title || g.graph_id),
+          el("span", { class: diagPill }, diagSt),
+        ),
+        g.domain ? el("div", { class: "muted-note" }, g.domain) : null,
+        g.summary ? el("div", { class: "muted-note" }, String(g.summary).slice(0, 140)) : null,
+        el(
+          "div",
+          { class: "btn-row" },
+          el("span", { class: "pill pill-info tabular" }, `${g.node_count} nodes`),
+          el("span", { class: "pill tabular" }, `${g.edge_count} edges`),
+          el("span", { class: "pill tabular" }, `${g.community_count ?? 0} comm`),
+          typeof g.modularity === "number"
+            ? el("span", { class: "muted-note tabular" }, `Q ${g.modularity.toFixed(3)}`)
+            : null,
+        ),
+      );
+    }),
+  );
+
+  replaceChildrenSafe(host, kpiStrip, cards);
+}
+
+function updateCanvasHud(kgbData, truncated = false) {
+  const hud = document.getElementById("canvas-hud");
+  if (hud) {
+    hud.textContent = kgbData
+      ? `${kgbData.nodeCount.toLocaleString()} nodes · ${kgbData.edgeCount.toLocaleString()} edges`
+      : "0 nodes · 0 edges";
+  }
+  const trunc = document.getElementById("canvas-truncation-hud");
+  if (trunc) {
+    if (truncated && store.state.maxNodes > 0) {
+      trunc.textContent = `Showing top ${store.state.maxNodes.toLocaleString()} nodes (${store.state.rank})`;
+      trunc.classList.remove("hidden");
+    } else {
+      trunc.classList.add("hidden");
     }
   }
 }
 
-function bindEvents() {
-  const workspaceEl = document.querySelector(".workspace");
-  const sidebarEl = document.getElementById("left-sidebar");
-  const inspectorEl = document.getElementById("right-inspector");
-  const backdropEl = document.getElementById("drawer-backdrop");
-  const sidebarToggleBtn = document.getElementById("btn-toggle-sidebar");
-  const inspectorToggleBtn = document.getElementById("btn-toggle-inspector");
-  const selectionChipBtn = document.getElementById("canvas-selection-chip");
+function pushFiltersToCanvas() {
+  const s = store.state;
+  graphCanvas?.setFilters({
+    types: s.filterTypes.size ? s.filterTypes : null,
+    statuses: s.filterStatuses.size ? s.filterStatuses : null,
+    minConfidence: s.minConfidence || 0,
+    community: s.isolatedCommunity,
+    highlightNodes: s.highlightNodes,
+    highlightEdges: s.highlightEdges,
+  });
+  updateClearFocusButton();
+}
 
-  const syncPanelToggleAria = () => {
-    if (drawerMq?.matches) {
-      sidebarToggleBtn?.setAttribute("aria-expanded", String(_activeDrawer === "sidebar"));
-      inspectorToggleBtn?.setAttribute("aria-expanded", String(_activeDrawer === "inspector"));
-    } else if (tabletLandscapeMq?.matches) {
-      const sidebarCollapsed = Boolean(workspaceEl?.classList.contains("sidebar-collapsed"));
-      const inspectorCollapsed = Boolean(workspaceEl?.classList.contains("inspector-collapsed"));
-      sidebarToggleBtn?.setAttribute("aria-expanded", String(!sidebarCollapsed));
-      inspectorToggleBtn?.setAttribute("aria-expanded", String(!inspectorCollapsed));
-    } else {
-      sidebarToggleBtn?.setAttribute("aria-expanded", "true");
-      inspectorToggleBtn?.setAttribute("aria-expanded", "true");
-    }
-  };
-
-  const setMobileDrawer = (which) => {
-    const isDrawerMode = drawerMq ? drawerMq.matches : false;
-    const next = isDrawerMode ? which : null;
-    _activeDrawer = next;
-
-    const sidebarOpen = next === "sidebar";
-    const inspectorOpen = next === "inspector";
-
-    if (sidebarEl) {
-      sidebarEl.classList.toggle("drawer-open", sidebarOpen);
-      if (sidebarOpen) {
-        sidebarEl.setAttribute("role", "dialog");
-        sidebarEl.setAttribute("aria-modal", "true");
+function renderExplorer() {
+  const host = document.getElementById("explorer-drawer");
+  renderExplorerPanel(host, store.state, {
+    onLayoutChange: (layout) => {
+      store.patch({ layout }, "layout");
+      loadGraphView({ morph: true, preserveCamera: true });
+    },
+    onColorByChange: (colorBy) => {
+      store.patch({ colorBy }, "colorBy");
+      graphCanvas?.setColorBy(colorBy);
+    },
+    onAsOfChange: (asOf) => {
+      store.patch({ asOf }, "asOf");
+      renderExplorer();
+      loadGraphView({ morph: false, preserveCamera: true });
+    },
+    onMaxNodesChange: (maxNodes) => {
+      store.patch({ maxNodes }, "maxNodes");
+      loadGraphView({ morph: false, preserveCamera: false });
+    },
+    onMinConfidenceChange: (minConfidence) => {
+      store.patch({ minConfidence }, "filter");
+      pushFiltersToCanvas();
+    },
+    onToggleType: (t) => {
+      const next = new Set(store.state.filterTypes);
+      const present = store.state.currentTopology?.typeNames || [];
+      if (next.size === 0) {
+        present.filter((x) => x !== t).forEach((x) => next.add(x));
+      } else if (next.has(t)) {
+        next.delete(t);
+        if (next.size === 0) next.clear();
       } else {
-        sidebarEl.removeAttribute("role");
-        sidebarEl.removeAttribute("aria-modal");
+        next.add(t);
+        if (next.size >= present.length) next.clear();
       }
-    }
-    if (inspectorEl) {
-      inspectorEl.classList.toggle("drawer-open", inspectorOpen);
-      if (inspectorOpen) {
-        inspectorEl.setAttribute("role", "dialog");
-        inspectorEl.setAttribute("aria-modal", "true");
+      store.patch({ filterTypes: next }, "filter");
+      pushFiltersToCanvas();
+      renderExplorer();
+    },
+    onToggleStatus: (st) => {
+      const all = ["active", "disputed", "retracted", "superseded"];
+      const next = new Set(store.state.filterStatuses);
+      if (next.size === 0) {
+        all.filter((x) => x !== st).forEach((x) => next.add(x));
+      } else if (next.has(st)) {
+        next.delete(st);
       } else {
-        inspectorEl.removeAttribute("role");
-        inspectorEl.removeAttribute("aria-modal");
+        next.add(st);
+        if (next.size >= all.length) next.clear();
       }
-    }
-    if (backdropEl) {
-      backdropEl.classList.toggle("hidden", !next);
-    }
-    syncPanelToggleAria();
-    syncSelectionAffordance();
-  };
-
-  const closeMobileDrawers = () => {
-    const prev = _activeDrawer;
-    setMobileDrawer(null);
-    if (prev === "sidebar") sidebarToggleBtn?.focus();
-    else if (prev === "inspector") inspectorToggleBtn?.focus();
-  };
-
-  const openInspectorPanel = () => {
-    if (drawerMq?.matches) {
-      setMobileDrawer("inspector");
-    } else if (tabletLandscapeMq?.matches && workspaceEl) {
-      workspaceEl.classList.remove("inspector-collapsed");
-      _userOpenedInspectorInCompactTablet = true;
-      syncPanelToggleAria();
-      syncSelectionAffordance();
-      scheduleCanvasResize();
-    }
-  };
-
-  const applyResponsiveLayoutState = () => {
-    if (drawerMq?.matches) {
-      workspaceEl?.classList.remove("sidebar-collapsed", "inspector-collapsed");
-    } else {
-      if (_activeDrawer) {
-        setMobileDrawer(null);
-      }
-      if (tabletLandscapeMq?.matches) {
-        if (compactTabletMq?.matches && !_userOpenedInspectorInCompactTablet) {
-          workspaceEl?.classList.add("inspector-collapsed");
-        }
-      } else {
-        // Widening above 1280px restores full 3-column desktop seamlessly
-        workspaceEl?.classList.remove("sidebar-collapsed", "inspector-collapsed");
-        _userOpenedInspectorInCompactTablet = false;
-      }
-    }
-    syncPanelToggleAria();
-    syncSelectionAffordance();
-    scheduleCanvasResize();
-  };
-
-  sidebarToggleBtn?.addEventListener("click", () => {
-    if (drawerMq?.matches) {
-      setMobileDrawer(_activeDrawer === "sidebar" ? null : "sidebar");
-    } else if (tabletLandscapeMq?.matches && workspaceEl) {
-      workspaceEl.classList.toggle("sidebar-collapsed");
-      syncPanelToggleAria();
-      scheduleCanvasResize();
-    }
-  });
-  inspectorToggleBtn?.addEventListener("click", () => {
-    if (drawerMq?.matches) {
-      setMobileDrawer(_activeDrawer === "inspector" ? null : "inspector");
-    } else if (tabletLandscapeMq?.matches && workspaceEl) {
-      const nowCollapsed = workspaceEl.classList.toggle("inspector-collapsed");
-      if (compactTabletMq?.matches) {
-        _userOpenedInspectorInCompactTablet = !nowCollapsed;
-      }
-      syncPanelToggleAria();
-      syncSelectionAffordance();
-      scheduleCanvasResize();
-    }
-  });
-  selectionChipBtn?.addEventListener("click", openInspectorPanel);
-
-  document.getElementById("sidebar-close")?.addEventListener("click", closeMobileDrawers);
-  document.getElementById("inspector-drawer-close")?.addEventListener("click", closeMobileDrawers);
-  backdropEl?.addEventListener("click", closeMobileDrawers);
-
-  const onLayoutMqChange = () => {
-    if (!drawerMq?.matches) {
-      setMobileDrawer(null);
-    }
-    applyResponsiveLayoutState();
-  };
-  drawerMq?.addEventListener?.("change", onLayoutMqChange);
-  shortLandscapeMq?.addEventListener?.("change", onLayoutMqChange);
-  tabletLandscapeMq?.addEventListener?.("change", onLayoutMqChange);
-  compactTabletMq?.addEventListener?.("change", onLayoutMqChange);
-  applyResponsiveLayoutState();
-
-  syncThemeToggleUi(_currentThemePreference);
-  document.getElementById("theme-toggle")?.addEventListener("click", cycleThemePreference);
-
-  document.getElementById("brand-home")?.addEventListener("click", () => {
-    setMobileDrawer(null);
-    switchView("meta");
-  });
-  document.getElementById("inspector-close")?.addEventListener("click", () => {
-    appState.selectedRecordId = null;
-    clearInspector();
-    syncSelectionAffordance(null);
-    syncHash();
-  });
-
-  initRollingTabIndicator(document.getElementById("main-nav"));
-  initRollingTabIndicator(document.getElementById("canvas-mode-switcher"));
-  initRollingTabIndicator(document.getElementById("data-subtab-bar"));
-
-  document.querySelectorAll(".nav-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (!btn.disabled) {
-        setMobileDrawer(null);
-        switchView(btn.dataset.view);
-      }
-    });
-  });
-
-  document.querySelectorAll("#canvas-mode-switcher .canvas-mode-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (btn.disabled) return;
-      const mode = btn.dataset.graphMode;
-      if (mode && GRAPH_MODES.has(mode)) {
-        setMobileDrawer(null);
-        switchView(mode);
-      }
-    });
-  });
-
-  document.getElementById("canvas-mode-switcher")?.addEventListener("keydown", (e) => {
-    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
-    const tabs = Array.from(
-      document.querySelectorAll("#canvas-mode-switcher .canvas-mode-btn:not(:disabled)")
-    );
-    if (!tabs.length) return;
-    const idx = tabs.indexOf(document.activeElement);
-    if (idx === -1) return;
-    e.preventDefault();
-    let nextIdx = idx;
-    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
-    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
-    else if (e.key === "Home") nextIdx = 0;
-    else if (e.key === "End") nextIdx = tabs.length - 1;
-    tabs[nextIdx].focus();
-  });
-
-  document.querySelectorAll("#data-subtab-bar .workspace-subtab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (btn.disabled) return;
-      const subtab = btn.dataset.dataSubtab;
-      if (subtab && DATA_SUBTABS.has(subtab)) {
-        setMobileDrawer(null);
-        switchView(subtab);
-      }
-    });
-  });
-
-  document.getElementById("data-subtab-bar")?.addEventListener("keydown", (e) => {
-    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
-    const tabs = Array.from(
-      document.querySelectorAll("#data-subtab-bar .workspace-subtab-btn:not(:disabled)")
-    );
-    if (!tabs.length) return;
-    const idx = tabs.indexOf(document.activeElement);
-    if (idx === -1) return;
-    e.preventDefault();
-    let nextIdx = idx;
-    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
-    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
-    else if (e.key === "Home") nextIdx = 0;
-    else if (e.key === "End") nextIdx = tabs.length - 1;
-    tabs[nextIdx].focus();
-  });
-
-  document.getElementById("graph-selector")?.addEventListener("change", (e) => {
-    setMobileDrawer(null);
-    openGraph(e.target.value);
-  });
-
-  document.querySelectorAll("#layout-toggle .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#layout-toggle .seg-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      appState.layout = btn.dataset.layout;
-      persistUiState();
-      if (appState.view === "graph") {
-        switchPresetLayout(appState.layout, buildAutoScaleOpts(getKnownNodeCountForGraph(appState.activeSlug)));
-      }
-    });
-  });
-
-  document.querySelectorAll("#renderer-toggle .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#renderer-toggle .seg-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      appState.renderer = btn.dataset.renderer || "auto";
-      persistUiState();
-      setRendererPreference(appState.renderer);
-    });
-  });
-
-  document.getElementById("btn-truncation-rank")?.addEventListener("click", () => {
-    largeGraphState.rank = largeGraphState.rank === "degree" ? "pagerank" : "degree";
-    if (appState.view === "graph" || appState.view === "overview") {
-      switchView(appState.view);
-    }
-  });
-
-  document.getElementById("btn-truncation-full")?.addEventListener("click", () => {
-    largeGraphState.overrideFull = true;
-    if (appState.view === "graph" || appState.view === "overview") {
-      switchView(appState.view);
-    }
-  });
-
-  document.getElementById("flt-only-conflicts")?.addEventListener("change", (e) => {
-    appState.onlyConflicts = e.target.checked;
-    persistUiState();
-    applyCanvasFilters();
-  });
-  document.getElementById("flt-hide-inactive")?.addEventListener("change", (e) => {
-    appState.hideInactive = e.target.checked;
-    persistUiState();
-    applyCanvasFilters();
-  });
-  let _localFilterTimer = null;
-  document.getElementById("local-filter-input")?.addEventListener("input", (e) => {
-    appState.localFilter = e.target.value;
-    clearTimeout(_localFilterTimer);
-    _localFilterTimer = setTimeout(applyCanvasFilters, 120);
-  });
-
-  document.getElementById("btn-live-fcose")?.addEventListener("click", () => runDynamicLayout("fcose"));
-  document.getElementById("btn-live-dagre")?.addEventListener("click", () => runDynamicLayout("dagre"));
-  document.getElementById("btn-fit")?.addEventListener("click", () => fitCanvas());
-
-  const runEgo = async (hops) => {
-    if (appState.view !== "graph" || !appState.activeSlug || !appState.selectedRecordId) return;
-    if (appState.selectedRecordType && appState.selectedRecordType !== "node") return;
-    try {
-      const ego = await api.ego(appState.activeSlug, appState.selectedRecordId, hops, appState.mode);
-      highlightSubset(ego.node_ids, ego.edge_ids, "highlighted");
-    } catch (err) {
-      console.error("Ego query failed:", err);
-    }
-  };
-  document.getElementById("btn-ego-1")?.addEventListener("click", () => runEgo(1));
-  document.getElementById("btn-ego-2")?.addEventListener("click", () => runEgo(2));
-  document.getElementById("btn-ego-reset")?.addEventListener("click", () => {
-    clearHighlights();
-    document.getElementById("path-result").textContent = "";
-  });
-
-  document.getElementById("btn-find-path")?.addEventListener("click", async () => {
-    const dst = document.getElementById("path-target-input").value.trim();
-    const out = document.getElementById("path-result");
-    if (!appState.activeSlug || !appState.selectedRecordId || !dst) {
-      out.textContent = "Select a source node first and enter a target node ID.";
-      return;
-    }
-    try {
-      const res = await api.shortestPath(appState.activeSlug, appState.selectedRecordId, dst, appState.mode);
-      if (!res.found) {
-        out.textContent = "No path found between selected nodes.";
-        return;
-      }
-      highlightSubset(res.node_ids, res.edge_ids, "path-hl");
-      out.textContent = `Shortest path: ${res.length} hop(s) (${res.node_ids.join(" → ")})`;
-    } catch (err) {
-      out.textContent = `Path query failed: ${err.message}`;
-    }
-  });
-
-  const openLocalFolderMode = async (existingHandle = null) => {
-    const pill = document.getElementById("cache-telemetry");
-    const hud = document.getElementById("canvas-hud");
-    if (!existingHandle && !isLocalFsSupported()) {
-      const msg =
-        "Local Folder API (showDirectoryPicker) is unsupported in this browser. Use Chrome/Edge or the local server.";
-      if (pill) {
-        pill.textContent = "Local Folder: unsupported browser";
-        pill.title = msg;
-      }
-      if (hud) hud.textContent = msg;
-      return;
-    }
-    try {
-      const handle = existingHandle || (await pickKnowledgeGraphsDirectory());
-      if (pill) pill.textContent = "Local Mode: reading folder...";
-      const workspace = await loadLocalKnowledgeGraphsWorkspace(handle);
-      setLocalModeProvider(workspace);
-      await saveLocalDirHandle(handle);
-      saveClientState({
-        lastSource: "local-wasm",
-        lastLocalFolderName: handle.name || workspace.folderName || "knowledge-graphs",
-      });
-      _pendingLocalDirHandle = null;
-      document.getElementById("reconnect-local-banner")?.classList.add("hidden");
-      clearInspector();
-      syncSelectionAffordance(null);
-      appState.selectedRecordId = null;
-      appState.activeSlug = null;
-      appState.hasActiveSubgraph = false;
-      appState.currentSkeleton = null;
-
-      const health = workspace.health();
-      appState.schema = workspace.schema();
-      appState.meta = workspace.meta();
-      updateVersionBadge(health);
-      updateBuildErrorBanner(health);
-      updateReloadButton(health);
-      if (pill) {
-        pill.style.background = "";
-        pill.style.color = "";
-        pill.style.borderColor = "";
-        pill.title = `Browser-only Read-Only Local Mode (${workspace.folderName})`;
-        pill.textContent = `Local Mode: ${workspace.folderName} (${workspace.elapsedMs} ms) · ${workspace.slugCount} graph${workspace.slugCount === 1 ? "" : "s"}`;
-      }
-      populateGraphSelector(appState.meta);
-      renderNodeTypeChips();
-      refreshDataSubtabBadges();
-      await switchView("meta");
-    } catch (err) {
-      if (err && err.name === "AbortError") return;
-      const msg = `Local folder error: ${err?.message || err}`;
-      if (pill) {
-        pill.textContent = msg;
-        pill.title = msg;
-      }
-      if (hud) hud.textContent = msg;
-    }
-  };
-  _openLocalFolderMode = openLocalFolderMode;
-
-  document.getElementById("btn-open-local-folder")?.addEventListener("click", () => {
-    openLocalFolderMode();
-  });
-
-  document.getElementById("btn-reconnect-local")?.addEventListener("click", async () => {
-    const handle = _pendingLocalDirHandle;
-    if (!handle) {
-      document.getElementById("reconnect-local-banner")?.classList.add("hidden");
-      return;
-    }
-    try {
-      if (typeof handle.requestPermission === "function") {
-        const perm = await handle.requestPermission({ mode: "read" });
-        if (perm !== "granted") return;
-      }
-      await openLocalFolderMode(handle);
-    } catch (err) {
-      if (err && err.name === "AbortError") return;
-      console.error("Failed reconnecting local folder:", err);
-    }
-  });
-
-  document.getElementById("btn-dismiss-reconnect")?.addEventListener("click", () => {
-    _pendingLocalDirHandle = null;
-    document.getElementById("reconnect-local-banner")?.classList.add("hidden");
-  });
-
-  document.getElementById("btn-reset-client-state")?.addEventListener("click", async () => {
-    _pendingLocalDirHandle = null;
-    document.getElementById("reconnect-local-banner")?.classList.add("hidden");
-    appState.layout = "force";
-    appState.mode = "folded";
-    appState.renderer = "auto";
-    appState.graphMode = "meta";
-    appState.dataSubtab = "table";
-    appState.deltaStudioTab = "draft";
-    appState.hasActiveSubgraph = false;
-    appState.highlightDelta = true;
-    appState.onlyConflicts = false;
-    appState.hideInactive = false;
-    appState.localFilter = "";
-    appState.hiddenNodeTypes.clear();
-    const filterInput = document.getElementById("local-filter-input");
-    if (filterInput) filterInput.value = "";
-    syncControlsFromState();
-    syncSubgraphModeButton();
-    syncDataNavUi(appState.view);
-    if (appState.view === "delta-studio") {
-      document.getElementById("ds-tab-draft")?.click();
-    }
-    setRendererPreference("auto");
-    renderNodeTypeChips();
-    applyCanvasFilters();
-    await clearClientState();
-  });
-
-  const reloadBtn = document.getElementById("reload-btn");
-  if (reloadBtn) reloadBtn.title = "Check for changes & incrementally recompile (Shift+Click to force full rebuild)";
-
-  let _refreshInFlight = false;
-  const runGraphRefresh = async ({ force = false, triggerBtn = reloadBtn, idleLabel = "Refresh" } = {}) => {
-    if (_refreshInFlight) return;
-    const localProvider = getLocalModeProvider();
-    if (localProvider?.rootHandle) {
-      _refreshInFlight = true;
-      if (triggerBtn) {
-        triggerBtn.disabled = true;
-        triggerBtn.textContent = "Reloading...";
-      }
-      try {
-        await openLocalFolderMode(localProvider.rootHandle);
-      } finally {
-        _refreshInFlight = false;
-        if (triggerBtn) {
-          triggerBtn.disabled = false;
-          triggerBtn.textContent = idleLabel;
-        }
-      }
-      return;
-    }
-    if (_reloadRequiresToken) return;
-    _refreshInFlight = true;
-    if (triggerBtn) {
-      triggerBtn.disabled = true;
-      triggerBtn.textContent = force ? "Rebuilding..." : "Refreshing...";
-    }
-    try {
-      await api.reload(force);
-      clearClientCache();
-      const [health, meta] = await Promise.all([api.health(), api.meta()]);
-      appState.meta = meta;
-      updateVersionBadge(health);
-      updateCacheTelemetry(health);
-      updateBuildErrorBanner(health);
-      updateReloadButton(health);
-      populateGraphSelector(meta);
-      refreshDataSubtabBadges();
-      await switchView(appState.view);
-    } catch (err) {
-      const pill = document.getElementById("cache-telemetry");
-      if (pill) pill.textContent = `Reload error: ${err.message}`;
-    } finally {
-      _refreshInFlight = false;
-      if (triggerBtn) {
-        triggerBtn.disabled = _reloadRequiresToken;
-        triggerBtn.textContent = idleLabel;
-      }
-    }
-  };
-  _runGraphRefresh = runGraphRefresh;
-
-  reloadBtn?.addEventListener("click", (e) => {
-    runGraphRefresh({ force: Boolean(e.shiftKey), triggerBtn: reloadBtn, idleLabel: "Refresh" });
-  });
-
-  const openModal = () => {
-    const m = document.getElementById("search-modal");
-    if (!m) return;
-    m.classList.remove("hidden");
-    if (typeof m.showModal === "function" && !m.open) {
-      m.showModal();
-    }
-    const inp = document.getElementById("global-search-input");
-    inp?.focus();
-    inp?.select();
-    runGlobalSearch();
-  };
-  const closeModal = () => {
-    const m = document.getElementById("search-modal");
-    if (!m) return;
-    if (typeof m.close === "function" && m.open) {
-      m.close();
-    }
-    m.classList.add("hidden");
-  };
-  document.getElementById("main-nav")?.addEventListener("keydown", (e) => {
-    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
-    const tabs = Array.from(document.querySelectorAll("#main-nav .nav-btn:not(:disabled)"));
-    if (!tabs.length) return;
-    const idx = tabs.indexOf(document.activeElement);
-    if (idx === -1) return;
-    e.preventDefault();
-    let nextIdx = idx;
-    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
-    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
-    else if (e.key === "Home") nextIdx = 0;
-    else if (e.key === "End") nextIdx = tabs.length - 1;
-    tabs[nextIdx].focus();
-  });
-  document.getElementById("open-search-btn")?.addEventListener("click", openModal);
-  document.getElementById("close-search-btn")?.addEventListener("click", closeModal);
-  document.getElementById("search-modal")?.addEventListener("click", (e) => {
-    if (e.target.id === "search-modal") closeModal();
-  });
-  document.getElementById("search-modal")?.addEventListener("close", () => {
-    document.getElementById("search-modal")?.classList.add("hidden");
-  });
-  document.getElementById("global-search-input")?.addEventListener("input", () => {
-    clearTimeout(_searchTimer);
-    _searchTimer = setTimeout(runGlobalSearch, 120);
-  });
-  document.getElementById("search-type-filter")?.addEventListener("change", runGlobalSearch);
-  document.getElementById("search-status-filter")?.addEventListener("change", runGlobalSearch);
-
-  window.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-      e.preventDefault();
-      openModal();
-    } else if (e.key === "Escape") {
-      if (_activeDrawer) {
-        closeMobileDrawers();
-        return;
-      }
-      closeModal();
-      clearHighlights();
-    } else {
-      const tag = document.activeElement?.tagName;
-      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
-        if (e.key === "1") runEgo(1);
-        else if (e.key === "2") runEgo(2);
-      }
-    }
-  });
-
-  window.addEventListener("hashchange", async () => {
-    parseInitialHash();
-    await switchView(appState.view);
-    if (appState.view === "graph" && appState.selectedRecordId && appState.activeSlug) {
-      focusElement(appState.selectedRecordId, appState.activeSlug);
-      await handleInspectRecord(appState.activeSlug, appState.selectedRecordId, "node", {
-        label: appState.selectedRecordId,
-      });
-    }
+      store.patch({ filterStatuses: next }, "filter");
+      pushFiltersToCanvas();
+      renderExplorer();
+    },
+    onClearCommunity: () => {
+      store.patch({ isolatedCommunity: null }, "filter");
+      pushFiltersToCanvas();
+      renderExplorer();
+    },
+    onEgoOptionsChange: (partial) => {
+      store.patch(partial, "ego_opts");
+    },
+    onRunEgo: (nodeId) => runEgo(nodeId),
+    onClearHighlight: () => {
+      store.patch({ highlightNodes: null, highlightEdges: null, egoCenter: null }, "clear_hl");
+      pushFiltersToCanvas();
+      renderExplorer();
+    },
+    onFindPath: (opts) => runShortestPath(opts),
   });
 }
 
-async function loadWorkspaceData({ preserveLocalProvider = false } = {}) {
-  if (!preserveLocalProvider) {
-    setLocalModeProvider(null);
-  }
-  clearInspector();
-  syncSelectionAffordance(null);
-  appState.selectedRecordId = null;
-  appState.activeSlug = null;
-  appState.hasActiveSubgraph = false;
-  appState.currentSkeleton = null;
-
-  let health = await api.health();
-  updateVersionBadge(health);
-  updateCacheTelemetry(health);
-  updateBuildErrorBanner(health);
-  updateReloadButton(health);
-  if (health.status === "auth_required") {
-    appState.meta = { hubs: [], edges: [], kpis: { graph_count: 0 } };
-    appState.schema = null;
-    getCy()?.elements().remove();
-    const secondary = document.getElementById("secondary-view");
-    if (secondary) replaceChildrenSafe(secondary);
-    populateGraphSelector(appState.meta);
-    updateAuditSubtabBadge(null);
-    openSourcesModal();
+async function inspectRecord(graphId, recordId, { fly = false, openDrawer = false } = {}) {
+  const host = document.getElementById("inspector-drawer");
+  if (!graphId || !recordId) {
+    store.patch({ selectedRecordId: null }, "deselect");
+    renderInspectorEmpty(host);
+    renderExplorer();
+    store.writeHash();
     return;
   }
 
-  if (health.status === "ok" && health.ready === false && !health.build_error) {
-    health = await waitForReady(health);
+  store.patch({ selectedRecordId: recordId }, "select");
+  if (fly) graphCanvas?.selectNodeById(recordId, { fly: true });
+  renderInspectorLoading(host, recordId);
+  renderExplorer();
+  store.writeHash();
+  if (openDrawer && mobileQuery?.matches) {
+    setDrawerState("explorer-drawer", "btn-toggle-explorer", false);
+    setDrawerState("inspector-drawer", "btn-toggle-inspector", true);
   }
-  if (health.status !== "ok" || health.ready === false || health.build_error) {
+
+  const seq = store.nextNavSeq();
+  try {
+    const payload = await activeClient.record(graphId, recordId);
+    if (store.state.navSeq !== seq) return;
+    renderInspectorRecord(host, payload, {
+      onSelectNode: (otherId) => inspectRecord(graphId, otherId, { fly: true }),
+      onRunEgo: (nid) => runEgo(nid),
+      onSetPathSrc: (nid) => {
+        store.patch({ pathSrc: nid }, "path_src");
+        renderExplorer();
+        showToast(`Path source: ${nid}`);
+      },
+      onSetPathDst: (nid) => {
+        store.patch({ pathDst: nid }, "path_dst");
+        renderExplorer();
+        showToast(`Path target: ${nid}`);
+      },
+      onCopy: (msg) => showToast(msg),
+    });
+  } catch (err) {
+    if (store.state.navSeq !== seq) return;
+    renderInspectorError(host, recordId, err?.message || "Failed loading record.");
+  }
+}
+
+async function runEgo(nodeId) {
+  const gid = store.state.activeGraphId;
+  if (!gid || !nodeId) return;
+  try {
+    const res = await activeClient.ego(gid, nodeId, {
+      hops: store.state.egoHops,
+      direction: store.state.egoDirection,
+      asOf: store.state.asOf,
+    });
+    const nodeSet = new Set(res?.node_ids || []);
+    const edgeSet = new Set(res?.edge_ids || []);
+    store.patch({ egoCenter: nodeId, highlightNodes: nodeSet, highlightEdges: edgeSet }, "ego");
+    pushFiltersToCanvas();
+    renderExplorer();
+    showToast(`Ego: ${nodeSet.size} nodes, ${edgeSet.size} edges`);
+  } catch (err) {
+    showToast(err?.message || "Ego query failed");
+  }
+}
+
+async function runShortestPath({ src, dst, weight, directed }) {
+  const gid = store.state.activeGraphId;
+  if (!gid || !src || !dst) {
+    showToast("Enter both source and target node IDs");
+    return;
+  }
+  store.patch({ pathSrc: src, pathDst: dst, pathWeight: weight, pathDirected: directed }, "path_opts");
+  try {
+    const res = await activeClient.path(gid, {
+      src,
+      dst,
+      weight,
+      directed,
+      asOf: store.state.asOf,
+    });
+    if (!res?.found) {
+      showToast("No path found between selected nodes");
+      return;
+    }
+    const nodeSet = new Set(res.node_ids || []);
+    const edgeSet = new Set(res.edge_ids || []);
+    store.patch({ highlightNodes: nodeSet, highlightEdges: edgeSet }, "path");
+    pushFiltersToCanvas();
+    renderExplorer();
+    showToast(`Path: ${res.hops ?? Math.max(0, nodeSet.size - 1)} hop(s)`);
+  } catch (err) {
+    showToast(err?.message || "Shortest path query failed");
+  }
+}
+
+async function loadGraphView({ morph = false, preserveCamera = false } = {}) {
+  const s = store.state;
+  const catalogOverlay = document.getElementById("catalog-overlay");
+  const emptyOverlay = document.getElementById("graph-empty");
+  const hasGraphs = Boolean(s.catalog?.graphs?.length);
+
+  emptyOverlay?.classList.toggle("hidden", hasGraphs);
+  if (!hasGraphs) {
+    catalogOverlay?.classList.add("hidden");
+    updateCanvasHud(null, false);
     return;
   }
 
-  const [schema, meta] = await Promise.all([api.schema(), api.meta()]);
-  appState.schema = schema;
-  appState.meta = meta;
-  populateGraphSelector(meta);
-  renderNodeTypeChips();
-  refreshDataSubtabBadges();
-  await switchView("meta");
+  if (s.graphMode === "catalog") {
+    catalogOverlay?.classList.remove("hidden");
+    renderCatalogOverlay();
+    store.writeHash();
+    return;
+  }
+  catalogOverlay?.classList.add("hidden");
+
+  if (currentTopoAbort) currentTopoAbort.abort();
+  currentTopoAbort = new AbortController();
+  const signal = currentTopoAbort.signal;
+  const seq = store.nextNavSeq();
+
+  const nextKey = s.graphMode === "universe" ? "__universe__" : s.activeGraphId || "";
+  const canMorph = morph && nextKey === currentGraphKey;
+
+  try {
+    let kgb;
+    if (s.graphMode === "universe") {
+      kgb = await activeClient.overviewBin({
+        maxNodes: s.maxNodes || 0,
+        rank: s.rank || "pagerank",
+        signal,
+      });
+    } else {
+      const gid = s.activeGraphId || s.catalog.graphs[0].graph_id;
+      if (s.activeGraphId !== gid) store.patch({ activeGraphId: gid }, "default_graph");
+      kgb = await activeClient.topologyBin(gid, {
+        layout: s.layout,
+        maxNodes: s.maxNodes || 0,
+        rank: s.rank || "pagerank",
+        asOf: s.asOf || "",
+        signal,
+      });
+    }
+    if (store.state.navSeq !== seq || signal.aborted) return;
+    currentGraphKey = nextKey;
+    store.patch({ currentTopology: kgb }, "topology");
+    graphCanvas?.setData(kgb, {
+      preserveCamera: preserveCamera || canMorph,
+      morph: canMorph,
+      selectedId: s.selectedRecordId,
+    });
+    graphCanvas?.setColorBy(s.colorBy);
+    graphCanvas?.setShowLabels(s.showLabels);
+    pushFiltersToCanvas();
+    const isTruncated = s.maxNodes > 0 && kgb.nodeCount >= s.maxNodes;
+    updateCanvasHud(kgb, isTruncated);
+    renderExplorer();
+    store.writeHash();
+  } catch (err) {
+    if (err?.name === "AbortError" || store.state.navSeq !== seq) return;
+    showToast(err?.message || "Failed loading topology");
+  }
 }
 
-async function bootstrap() {
-  const rawHash = window.location.hash || "";
-  const openPickerOnLoad = rawHash === "#gdrive-picker";
-  const gdriveErrMatch = rawHash.match(/^#gdrive-error=([a-z0-9_-]+)$/i);
-  if (openPickerOnLoad || gdriveErrMatch) {
-    window.history.replaceState(null, "", "#/meta");
-  }
+function renderDataWorkspace() {
+  cleanupDataView();
+  const host = document.getElementById("data-view-host");
+  const sel = document.getElementById("data-graph-select");
+  const gid =
+    sel?.value ||
+    (store.state.dataSubtab === "records"
+      ? store.state.activeGraphId || store.state.catalog?.graphs?.[0]?.graph_id || ""
+      : "");
+  cleanupDataView = renderDataSubtab(host, {
+    subtab: store.state.dataSubtab,
+    client: activeClient,
+    graphId: gid,
+    schema: store.state.schema,
+    onSelectRecord: (targetGraph, recordId) => {
+      store.patch({ workspace: "graph", graphMode: "partition", activeGraphId: targetGraph }, "jump_record");
+      syncActiveTabs();
+      loadGraphView({ morph: false }).then(() => inspectRecord(targetGraph, recordId, { fly: true, openDrawer: true }));
+    },
+    onSelectFinding: (targetGraph, targetId) => {
+      store.patch({ workspace: "graph", graphMode: "partition", activeGraphId: targetGraph }, "jump_finding");
+      syncActiveTabs();
+      loadGraphView({ morph: false }).then(() => inspectRecord(targetGraph, targetId, { fly: true, openDrawer: true }));
+    },
+  });
+  store.writeHash();
+}
 
-  const hasExplicitHash = Boolean(window.location.hash.replace(/^#\/?/, ""));
-  const saved = loadClientState();
-  if (VALID_LAYOUTS.has(saved.layout)) appState.layout = saved.layout;
-  if (VALID_RENDERERS.has(saved.renderer)) appState.renderer = saved.renderer;
-  if (typeof saved.highlightDelta === "boolean") appState.highlightDelta = saved.highlightDelta;
-  if (typeof saved.onlyConflicts === "boolean") appState.onlyConflicts = saved.onlyConflicts;
-  if (typeof saved.hideInactive === "boolean") appState.hideInactive = saved.hideInactive;
-  if (GRAPH_MODES.has(saved.graphMode)) {
-    appState.graphMode = saved.graphMode;
-  } else if (GRAPH_MODES.has(saved.view)) {
-    appState.graphMode = saved.view;
-  }
-  if (DATA_SUBTABS.has(saved.dataSubtab)) {
-    appState.dataSubtab = saved.dataSubtab;
-  } else if (DATA_SUBTABS.has(saved.view)) {
-    appState.dataSubtab = saved.view;
-  }
-  if (DELTA_STUDIO_TABS.has(saved.deltaStudioTab)) {
-    appState.deltaStudioTab = saved.deltaStudioTab;
-  }
-  if (!hasExplicitHash) {
-    if (saved.view === "graph-view") {
-      appState.view = appState.graphMode || "meta";
-    } else if (saved.view === "data") {
-      appState.view = appState.dataSubtab || "table";
-    } else if (saved.view === "archive") {
-      appState.view = "delta-studio";
-      appState.deltaStudioTab = "archive";
-    } else if (saved.view === "deltas") {
-      appState.view = "delta-studio";
-    } else if (VALID_VIEWS.has(saved.view)) {
-      appState.view = saved.view;
-    }
-    if (typeof saved.activeSlug === "string" && saved.activeSlug) appState.activeSlug = saved.activeSlug;
-    if (VALID_MODES.has(saved.mode)) appState.mode = saved.mode;
-  }
-
-  parseInitialHash();
-  if (GRAPH_MODES.has(appState.view)) {
-    appState.graphMode = appState.view;
-  }
-  if (DATA_SUBTABS.has(appState.view)) {
-    appState.dataSubtab = appState.view;
-  }
-  if ((appState.view === "graph" || appState.graphMode === "graph") && appState.activeSlug) {
-    appState.hasActiveSubgraph = true;
-  }
-  syncControlsFromState();
-
-  initCanvas({
-    onOpenGraph: (slug) => openGraph(slug),
-    onInspectRecord: handleInspectRecord,
-    onInspectHub: (hub) => {
-      syncSelectionAffordance({
-        label: String(hub?.title || hub?.id || "_meta"),
-        type: "hub",
+function renderInsightsWorkspace() {
+  cleanupInsightsView();
+  const host = document.getElementById("insights-host");
+  const gid = store.state.activeGraphId || store.state.catalog?.graphs?.[0]?.graph_id || "";
+  cleanupInsightsView = renderInsightsView(host, {
+    client: activeClient,
+    graphId: gid,
+    onFlyToNode: (targetGraph, nodeId) => {
+      store.patch({ workspace: "graph", graphMode: "partition", activeGraphId: targetGraph }, "fly_insight");
+      syncActiveTabs();
+      loadGraphView({ morph: false }).then(() => inspectRecord(targetGraph, nodeId, { fly: true, openDrawer: true }));
+    },
+    onIsolateCommunity: (targetGraph, communityId) => {
+      store.patch(
+        {
+          workspace: "graph",
+          graphMode: "partition",
+          activeGraphId: targetGraph,
+          isolatedCommunity: communityId,
+          colorBy: "community",
+        },
+        "isolate_comm",
+      );
+      syncActiveTabs();
+      loadGraphView({ morph: false }).then(() => {
+        graphCanvas?.setColorBy("community");
+        pushFiltersToCanvas();
+        showToast(`Isolated Community #${communityId}`);
       });
-      renderHubInspector(hub, (slug) => openGraph(slug));
-    },
-    onExpandEgo: handleExpandEgo,
-    onClearSelection: () => {
-      appState.selectedRecordId = null;
-      clearInspector();
-      syncSelectionAffordance(null);
-      persistUiState();
     },
   });
-  bindEvents();
-  if (appState.renderer && appState.renderer !== "auto") {
-    setRendererPreference(appState.renderer);
+  store.writeHash();
+}
+
+function syncActiveTabs() {
+  const s = store.state;
+  document.querySelectorAll("#primary-tabs [role='tab']").forEach((btn) => {
+    const active = btn.dataset.workspace === s.workspace;
+    btn.setAttribute("aria-selected", String(active));
+    btn.tabIndex = active ? 0 : -1;
+  });
+  document.querySelectorAll("#graph-mode-tabs [role='tab']").forEach((btn) => {
+    const active = btn.dataset.graphMode === s.graphMode;
+    btn.setAttribute("aria-selected", String(active));
+    btn.tabIndex = active ? 0 : -1;
+  });
+  document.querySelectorAll("#data-subtabs [role='tab']").forEach((btn) => {
+    const active = btn.dataset.subtab === s.dataSubtab;
+    btn.setAttribute("aria-selected", String(active));
+    btn.tabIndex = active ? 0 : -1;
+  });
+
+  document.getElementById("panel-graph")?.classList.toggle("hidden", s.workspace !== "graph");
+  document.getElementById("panel-data")?.classList.toggle("hidden", s.workspace !== "data");
+  document.getElementById("panel-insights")?.classList.toggle("hidden", s.workspace !== "insights");
+
+  tabIndicators.forEach((h) => h?.sync({ immediate: false }));
+}
+
+function switchWorkspace(ws) {
+  if (ws !== "data") {
+    cleanupDataView();
+    cleanupDataView = () => {};
   }
-  initGDriveModal({
-    onSourceChanged: async () => {
-      await loadWorkspaceData();
+  if (ws !== "insights") {
+    cleanupInsightsView();
+    cleanupInsightsView = () => {};
+  }
+  store.patch({ workspace: ws }, "workspace");
+  syncActiveTabs();
+  if (ws === "graph") {
+    loadGraphView({ morph: false, preserveCamera: true });
+    requestAnimationFrame(() => graphCanvas?.requestRender());
+  } else if (ws === "data") {
+    renderDataWorkspace();
+  } else if (ws === "insights") {
+    renderInsightsWorkspace();
+  }
+}
+
+async function bootstrapActiveClient({ initialHash = null, preserveGraphId = null } = {}) {
+  try {
+    const [catalog, schema, health] = await Promise.all([
+      activeClient.catalog(),
+      activeClient.schema(),
+      activeClient.health().catch(() => null),
+    ]);
+    const graphs = catalog?.graphs || [];
+    const wanted = initialHash?.graphId || preserveGraphId;
+    const validWanted = wanted && graphs.some((g) => g.graph_id === wanted) ? wanted : null;
+    const activeGraphId = validWanted || graphs[0]?.graph_id || null;
+
+    const patch = { catalog, schema, health, activeGraphId };
+    if (initialHash && !initialHash.special) {
+      patch.workspace = initialHash.workspace;
+      patch.graphMode = initialHash.graphMode;
+      patch.dataSubtab = initialHash.dataSubtab;
+    }
+    store.patch(patch, "boot");
+    syncGraphSelects();
+    searchModal?.refreshScopes();
+    syncActiveTabs();
+    renderInspectorEmpty(document.getElementById("inspector-drawer"));
+    renderExplorer();
+
+    if (store.state.workspace === "data") renderDataWorkspace();
+    else if (store.state.workspace === "insights") renderInsightsWorkspace();
+    else await loadGraphView({ morph: false });
+
+    if (initialHash?.nodeId && activeGraphId) {
+      await inspectRecord(activeGraphId, initialHash.nodeId, { fly: true });
+    }
+  } catch (err) {
+    showToast(err?.message || "Failed loading workspace");
+    const empty = document.getElementById("graph-empty");
+    empty?.classList.remove("hidden");
+  }
+}
+
+async function activateTransport(newTransport) {
+  if (activeClient && activeClient !== serverClient && typeof activeClient.dispose === "function") {
+    activeClient.dispose();
+  }
+  activeClient = newTransport;
+  currentGraphKey = "";
+  store.resetForNewSource({ sourceLabel: newTransport.label, isLocal: newTransport.isLocal });
+  setSourceChip(newTransport.label, newTransport.isLocal);
+  await bootstrapActiveClient();
+  showToast(`Loaded ${newTransport.label}`);
+}
+
+// ---------------------------------------------------------------------------
+// Initialization
+// ---------------------------------------------------------------------------
+function init() {
+  applyTheme(themePref);
+  systemDarkQuery?.addEventListener("change", () => {
+    if (themePref === "system") applyTheme("system");
+  });
+
+  const tooltip = document.getElementById("node-tooltip");
+  graphCanvas = new GraphCanvas(document.getElementById("canvas-host"), {
+    onSelectNode: (nodeId) => {
+      if (!nodeId) {
+        inspectRecord(store.state.activeGraphId, null);
+        return;
+      }
+      const gid = store.state.activeGraphId;
+      if (gid && store.state.graphMode === "partition") {
+        inspectRecord(gid, nodeId, { fly: false, openDrawer: true });
+      }
+    },
+    onHoverNode: (nodeId, label, cx, cy) => {
+      if (!tooltip) return;
+      if (!nodeId) {
+        tooltip.classList.add("hidden");
+        return;
+      }
+      tooltip.textContent = label ? `${label} (${nodeId})` : nodeId;
+      tooltip.style.left = `${Math.min(window.innerWidth - 270, cx + 14)}px`;
+      tooltip.style.top = `${Math.min(window.innerHeight - 40, cy + 14)}px`;
+      tooltip.classList.remove("hidden");
+    },
+    onRendererChange: (kind) => {
+      store.patch({ rendererKind: kind }, "renderer");
+      const btn = document.getElementById("renderer-toggle");
+      if (btn) btn.textContent = kind === "webgl2" ? "WebGL2" : "Canvas2D";
     },
   });
+
+  tabIndicators = [
+    initRollingTabIndicator(document.getElementById("primary-tabs")),
+    initRollingTabIndicator(document.getElementById("graph-mode-tabs")),
+    initRollingTabIndicator(document.getElementById("data-subtabs")),
+  ];
+
+  // Primary workspace tabs
+  document.querySelectorAll("#primary-tabs [role='tab']").forEach((btn) => {
+    btn.addEventListener("click", () => switchWorkspace(btn.dataset.workspace));
+  });
+
+  // Graph mode tabs
+  document.querySelectorAll("#graph-mode-tabs [role='tab']").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      store.patch({ graphMode: btn.dataset.graphMode }, "graph_mode");
+      syncActiveTabs();
+      loadGraphView({ morph: false });
+    });
+  });
+
+  // Data subtabs
+  document.querySelectorAll("#data-subtabs [role='tab']").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      store.patch({ dataSubtab: btn.dataset.subtab }, "data_subtab");
+      syncActiveTabs();
+      renderDataWorkspace();
+    });
+  });
+
+  // Partition selectors
+  document.getElementById("graph-select")?.addEventListener("change", (e) => {
+    store.patch({ activeGraphId: e.target.value, graphMode: "partition", isolatedCommunity: null, highlightNodes: null, highlightEdges: null, selectedRecordId: null }, "graph_select");
+    syncGraphSelects();
+    syncActiveTabs();
+    renderInspectorEmpty(document.getElementById("inspector-drawer"));
+    loadGraphView({ morph: false });
+  });
+  document.getElementById("data-graph-select")?.addEventListener("change", () => {
+    renderDataWorkspace();
+  });
+  document.getElementById("insights-graph-select")?.addEventListener("change", (e) => {
+    store.patch({ activeGraphId: e.target.value }, "insights_select");
+    syncGraphSelects();
+    renderInsightsWorkspace();
+  });
+
+  // Toolbar controls
+  document.getElementById("btn-labels")?.addEventListener("click", (e) => {
+    const next = !store.state.showLabels;
+    store.patch({ showLabels: next }, "labels");
+    e.currentTarget.setAttribute("aria-pressed", String(next));
+    graphCanvas?.setShowLabels(next);
+  });
+  document.getElementById("renderer-toggle")?.addEventListener("click", () => {
+    const next = graphCanvas.getRendererKind() === "webgl2" ? "canvas2d" : "webgl2";
+    graphCanvas.setRendererMode(next);
+    showToast(`Renderer: ${next === "webgl2" ? "WebGL2 SDF" : "Canvas2D"}`);
+  });
+  document.getElementById("btn-fit")?.addEventListener("click", () => graphCanvas?.fit({ animate: true }));
+  document.getElementById("btn-zoom-in")?.addEventListener("click", () => graphCanvas?.zoomBy(1.25));
+  document.getElementById("btn-zoom-out")?.addEventListener("click", () => graphCanvas?.zoomBy(0.8));
+  document.getElementById("btn-clear-focus")?.addEventListener("click", () => {
+    store.patch(
+      {
+        highlightNodes: null,
+        highlightEdges: null,
+        isolatedCommunity: null,
+        filterTypes: new Set(),
+        filterStatuses: new Set(),
+        minConfidence: 0,
+        egoCenter: null,
+      },
+      "reset_focus",
+    );
+    pushFiltersToCanvas();
+    renderExplorer();
+    showToast("Cleared highlights & filters");
+  });
+
+  document.getElementById("btn-theme")?.addEventListener("click", cycleTheme);
+  document.getElementById("btn-info")?.addEventListener("click", () => showWorkspaceGuide(store.state.workspace));
+  document.getElementById("info-close-btn")?.addEventListener("click", () => document.getElementById("info-dialog")?.close());
+  document.getElementById("btn-refresh")?.addEventListener("click", async () => {
+    try {
+      await activeClient.reload(false);
+      await bootstrapActiveClient({ preserveGraphId: store.state.activeGraphId });
+      showToast("Workspace refreshed");
+    } catch (err) {
+      showToast(err?.message || "Refresh failed");
+    }
+  });
+
+  // Mobile drawers
+  document.getElementById("btn-toggle-explorer")?.addEventListener("click", () => {
+    const open = !document.getElementById("explorer-drawer")?.classList.contains("open");
+    setDrawerState("inspector-drawer", "btn-toggle-inspector", false);
+    setDrawerState("explorer-drawer", "btn-toggle-explorer", open);
+  });
+  document.getElementById("btn-toggle-inspector")?.addEventListener("click", () => {
+    const open = !document.getElementById("inspector-drawer")?.classList.contains("open");
+    setDrawerState("explorer-drawer", "btn-toggle-explorer", false);
+    setDrawerState("inspector-drawer", "btn-toggle-inspector", open);
+  });
+  mobileQuery?.addEventListener("change", syncDrawersForViewport);
+  syncDrawersForViewport();
+
+  // Search modal
+  searchModal = initSearchModal({
+    getClient: () => activeClient,
+    getGraphs: () => store.state.catalog?.graphs || [],
+    onSelectHit: (hit) => {
+      if (!hit?.graph_id) return;
+      store.patch({ workspace: "graph", graphMode: "partition", activeGraphId: hit.graph_id }, "search_jump");
+      syncGraphSelects();
+      syncActiveTabs();
+      loadGraphView({ morph: false }).then(() =>
+        inspectRecord(hit.graph_id, hit.record_id, { fly: true, openDrawer: true }),
+      );
+    },
+  });
+
+  // Sources & GDrive modals
   initSourcesModal({
-    onActivateProvider: async (provider, meta = {}) => {
-      setLocalModeProvider(provider);
-      _pendingLocalDirHandle = null;
-      document.getElementById("reconnect-local-banner")?.classList.add("hidden");
-      clearInspector();
-      syncSelectionAffordance(null);
-      appState.selectedRecordId = null;
-      appState.activeSlug = null;
-      appState.hasActiveSubgraph = false;
-      appState.currentSkeleton = null;
-      await loadWorkspaceData({ preserveLocalProvider: true });
-      const pill = document.getElementById("cache-telemetry");
-      if (pill) {
-        const label = meta?.sourceLabel || provider?.folderName || "Browser WASM";
-        const slugCount = Number(provider?.slugCount ?? appState.meta?.hubs?.length ?? 0);
-        const elapsedPart =
-          provider?.elapsedMs !== undefined ? ` (${provider.elapsedMs} ms)` : "";
-        pill.style.background = "";
-        pill.style.color = "";
-        pill.style.borderColor = "";
-        pill.title = `Browser-only Read-Only WASM Source (${label})`;
-        pill.textContent = `Source: ${label}${elapsedPart} · ${slugCount} graph${slugCount === 1 ? "" : "s"}`;
-      }
-    },
+    onActivateTransport: activateTransport,
     onSwitchServer: async () => {
-      setLocalModeProvider(null);
-      saveClientState({ lastSource: "server" });
-      await loadWorkspaceData();
+      serverClient.clearCache();
+      await activateTransport(serverClient);
+      await refreshGDriveStatus();
     },
-    onOpenGDrive: () => {
-      document.getElementById("gdrive-btn")?.click();
-    },
-    onOpenLocalDirPicker: () => {
-      if (_openLocalFolderMode) {
-        _openLocalFolderMode();
+    onOpenGDrive: () => openGDriveModal(),
+  });
+  initGDriveModal({
+    serverClient,
+    onSourceChanged: async (label) => {
+      serverClient.clearCache();
+      if (activeClient !== serverClient && typeof activeClient.dispose === "function") {
+        activeClient.dispose();
       }
+      activeClient = serverClient;
+      store.resetForNewSource({ sourceLabel: label || "Google Drive", isLocal: false });
+      setSourceChip(label || "Google Drive", false);
+      await bootstrapActiveClient();
     },
   });
 
-  if (saved.lastSource === "local-wasm") {
-    try {
-      const savedHandle = await loadLocalDirHandle();
-      if (savedHandle) {
-        const perm =
-          typeof savedHandle.queryPermission === "function"
-            ? await savedHandle.queryPermission({ mode: "read" })
-            : "prompt";
-        if (perm === "granted" && _openLocalFolderMode) {
-          await _openLocalFolderMode(savedHandle);
-          return;
-        }
-        _pendingLocalDirHandle = savedHandle;
-        const banner = document.getElementById("reconnect-local-banner");
-        const text = document.getElementById("reconnect-local-text");
-        const folderLabel = savedHandle.name || saved.lastLocalFolderName || "knowledge-graphs";
-        if (text) text.textContent = `Reconnect local folder: ${folderLabel}`;
-        banner?.classList.remove("hidden");
-      }
-    } catch {
-      // Ignore handle permission query errors and fall through to server mode.
-    }
-  }
-
-  let [, health] = await Promise.all([refreshGDriveStatus({ autoRestore: true }), api.health()]);
-  updateVersionBadge(health);
-  updateCacheTelemetry(health);
-  updateBuildErrorBanner(health);
-  updateReloadButton(health);
-
-  if (health.status === "ok" && health.ready === false && !health.build_error) {
-    health = await waitForReady(health);
-  }
-
-  if (health.status === "ok" && health.ready !== false && !health.build_error) {
-    const [schema, meta] = await Promise.all([api.schema(), api.meta()]);
-    appState.schema = schema;
-    appState.meta = meta;
-    populateGraphSelector(meta);
-    renderNodeTypeChips();
-    refreshDataSubtabBadges();
-
-    await switchView(appState.view);
-    if (appState.view === "graph" && appState.selectedRecordId && appState.activeSlug) {
-      focusElement(appState.selectedRecordId, appState.activeSlug);
-      await handleInspectRecord(appState.activeSlug, appState.selectedRecordId, "node", {
-        label: appState.selectedRecordId,
+  // Clean read-only test/diagnostic hook for headless E2E verification
+  window.__knowgraphTest = {
+    getState: () => store.state,
+    getRendererKind: () => graphCanvas?.getRendererKind(),
+    loadSyntheticTopology: (kgbData) => {
+      store.patch({ currentTopology: kgbData }, "synthetic");
+      graphCanvas?.setData(kgbData, { preserveCamera: false, morph: false });
+      updateCanvasHud(kgbData, false);
+    },
+    renderOnce: () => {
+      const t0 = performance.now();
+      graphCanvas?.renderer?.render({
+        panX: graphCanvas.panX,
+        panY: graphCanvas.panY,
+        zoom: graphCanvas.zoom,
+        morph: 1,
+        theme: graphCanvas.theme,
+        hoveredIdx: graphCanvas.hoveredIdx,
+        selectedIdx: graphCanvas.selectedIdx,
+        nodeState: graphCanvas.nodeState,
+        edgeState: graphCanvas.edgeState,
+        showLabels: graphCanvas.showLabels,
       });
-    }
-  } else if (health.status === "auth_required") {
-    populateGraphSelector({ hubs: [] });
-    updateAuditSubtabBadge(null);
-  }
+      return performance.now() - t0;
+    },
+  };
 
-  if (gdriveErrMatch) {
-    const code = gdriveErrMatch[1];
-    const msg =
-      code === "access_denied"
-        ? "Google Drive sign-in was cancelled."
-        : "Google Drive sign-in failed. Please try again.";
-    await openGDriveModal({ errorMessage: msg });
-  } else if (openPickerOnLoad) {
-    await openGDriveModal();
-  } else if (health.status === "auth_required") {
-    openSourcesModal();
-  }
+  // Handle initial hash & Google Drive OAuth redirect return
+  const initialHash = store.readHash();
+  refreshGDriveStatus().catch(() => {});
+  bootstrapActiveClient({ initialHash }).then(() => {
+    if (initialHash?.special === "gdrive-picker") {
+      openGDriveModal();
+    } else if (initialHash?.special?.startsWith("gdrive-error=")) {
+      const msg = decodeURIComponent(initialHash.special.slice("gdrive-error=".length));
+      openGDriveModal({ errorMessage: msg || "Google Drive authentication failed." });
+    }
+  });
 }
 
-window.addEventListener("DOMContentLoaded", () => {
-  bootstrap().catch((err) => {
-    console.error("Bootstrap failed:", err);
-  });
-});
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", init);
+} else {
+  init();
+}

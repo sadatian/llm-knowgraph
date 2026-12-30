@@ -1,4 +1,4 @@
-# Developer task runner for llm-knowgraph (https://github.com/casey/just)
+# Developer task runner for KnowGraph v5 (https://github.com/casey/just)
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 default:
@@ -10,17 +10,21 @@ check: clippy smoke
 # Workspace clippy with warnings denied
 clippy:
     cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+    cargo clippy --manifest-path rust/Cargo.toml -p knowgraph-rs --no-default-features --lib --bins -- -D warnings
 
-# Run all Rust tests (default, no-default-features, sqlite-cold-store, wasm)
+# Run all Rust tests (default, no-default-features, wasm)
 test:
     cargo test --manifest-path rust/Cargo.toml --workspace
-    cargo test --manifest-path rust/Cargo.toml -p knowgraph-rs --no-default-features
-    cargo test --manifest-path rust/Cargo.toml -p knowgraph-rs --features sqlite-cold-store
-    cargo test --manifest-path rust/Cargo.toml -p knowgraph-core --features wasm
+    cargo test --manifest-path rust/Cargo.toml -p knowgraph-rs --no-default-features --lib --bins
+    cargo test --manifest-path rust/Cargo.toml -p knowgraph-core --no-default-features --features wasm --lib
+
+# Release-mode 10K/30K and 50K/150K benchmark suite
+bench:
+    cargo test --manifest-path rust/Cargo.toml -p knowgraph-rs --release --test perf_v5_bench -- --nocapture
 
 # Build & vendor knowgraph-core WASM artifacts into web/vendor/
 wasm:
-    cargo build --manifest-path rust/Cargo.toml -p knowgraph-core --profile wasm-release --features wasm --target wasm32-unknown-unknown
+    cargo build --manifest-path rust/Cargo.toml -p knowgraph-core --profile wasm-release --no-default-features --features wasm --target wasm32-unknown-unknown
     wasm-bindgen --target web --no-typescript --out-dir web/vendor --out-name knowgraph_core rust/target/wasm32-unknown-unknown/wasm-release/knowgraph_core.wasm
     @if command -v wasm-opt >/dev/null 2>&1; then wasm-opt -Oz -o web/vendor/knowgraph_core_bg.wasm web/vendor/knowgraph_core_bg.wasm; fi
     node --check web/vendor/knowgraph_core.js
@@ -36,8 +40,8 @@ e2e:
     node tests/e2e/run.mjs --require-wasm
 
 # Full release verification gate
-gate: check test wasm e2e docker
-    test -z "$(find . -name '*.py' -not -path './.git/*' -not -path './rust/target/*')"
+gate: check test bench wasm e2e docker
+    test -z "$(find . -name '*.py' -not -path './.git/*' -not -path './rust/target/*' -not -path './.codegraph/*')"
     @echo "All verification gates passed."
 
 # Build distroless production Docker image

@@ -1,4 +1,4 @@
-//! CI hygiene gate options and output formatters (`text`, `json`, `sarif`) for `knowgraph-rs audit`.
+//! CI diagnostics gate options and output formatters (`text`, `json`, `sarif`) for `knowgraph-rs audit`.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -23,45 +23,37 @@ pub enum FailOn {
     Warning,
 }
 
-/// Return the number of error/fail findings in an audit report.
-pub fn count_failures(report: &Value, has_slug: bool) -> u64 {
-    if has_slug {
-        report["summary"]["fail_count"].as_u64().unwrap_or(0)
-    } else {
-        report["fail_count"].as_u64().unwrap_or(0)
-    }
+/// Return the number of error/fail findings in a diagnostics report.
+pub fn count_failures(report: &Value) -> u64 {
+    report["fail_count"].as_u64().unwrap_or(0)
 }
 
-/// Return the number of warning findings in an audit report.
-pub fn count_warnings(report: &Value, has_slug: bool) -> u64 {
-    if has_slug {
-        report["summary"]["warn_count"].as_u64().unwrap_or(0)
-    } else {
-        report["warn_count"].as_u64().unwrap_or(0)
-    }
+/// Return the number of warning findings in a diagnostics report.
+pub fn count_warnings(report: &Value) -> u64 {
+    report["warn_count"].as_u64().unwrap_or(0)
 }
 
 /// Determine whether the audit command should exit with a non-zero status code.
-pub fn should_fail(report: &Value, has_slug: bool, fail_on: FailOn, enforce: bool) -> bool {
+pub fn should_fail(report: &Value, fail_on: FailOn, enforce: bool) -> bool {
     if !enforce {
         return false;
     }
-    let fails = count_failures(report, has_slug);
+    let fails = count_failures(report);
     match fail_on {
         FailOn::Error => fails > 0,
-        FailOn::Warning => fails > 0 || count_warnings(report, has_slug) > 0,
+        FailOn::Warning => fails > 0 || count_warnings(report) > 0,
     }
 }
 
-/// Format an audit report according to the requested [`AuditFormat`].
-pub fn format_audit_report(report: &Value, format: AuditFormat, has_slug: bool) -> String {
+/// Format a diagnostics report according to the requested [`AuditFormat`].
+pub fn format_audit_report(report: &Value, format: AuditFormat) -> String {
     match format {
-        AuditFormat::Text => to_text(report, has_slug),
+        AuditFormat::Text => to_text(report),
         AuditFormat::Json => {
             serde_json::to_string_pretty(report).unwrap_or_else(|_| report.to_string())
         }
         AuditFormat::Sarif => {
-            let sarif = to_sarif(report, has_slug);
+            let sarif = to_sarif(report);
             serde_json::to_string_pretty(&sarif).unwrap_or_else(|_| sarif.to_string())
         }
     }
@@ -86,13 +78,9 @@ fn severity_to_label(severity: &str) -> &'static str {
 }
 
 fn rule_short_description(code: &str) -> String {
-    let words: Vec<String> = code
-        .split(['_', '-'])
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .collect();
+    let words: Vec<&str> = code.split(['_', '-']).filter(|s| !s.is_empty()).collect();
     if words.is_empty() {
-        return "KnowGraph hygiene finding".to_string();
+        return "KnowGraph diagnostic finding".to_string();
     }
     let mut sentence = words.join(" ");
     if let Some(first) = sentence.get_mut(0..1) {
@@ -106,11 +94,11 @@ fn finding_uri(finding: &Value) -> &str {
         .as_str()
         .filter(|s| !s.is_empty())
         .or_else(|| finding["graph_id"].as_str().filter(|s| !s.is_empty()))
-        .unwrap_or("__repo__")
+        .unwrap_or("__workspace__")
 }
 
-/// Convert an audit report JSON value into a SARIF 2.1.0 document.
-pub fn to_sarif(report: &Value, _has_slug: bool) -> Value {
+/// Convert a diagnostics report JSON value into a SARIF 2.1.0 document.
+pub fn to_sarif(report: &Value) -> Value {
     let empty: Vec<Value> = Vec::new();
     let findings = report["findings"].as_array().unwrap_or(&empty);
 
@@ -187,47 +175,30 @@ pub fn to_sarif(report: &Value, _has_slug: bool) -> Value {
     })
 }
 
-/// Format an audit report as human-readable plain text.
-pub fn to_text(report: &Value, has_slug: bool) -> String {
+/// Format a diagnostics report as human-readable plain text.
+pub fn to_text(report: &Value) -> String {
     let mut lines: Vec<String> = Vec::new();
+    let status = report["overall_status"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_ascii_uppercase();
+    let fails = count_failures(report);
+    let warns = count_warnings(report);
+    let infos = report["info_count"].as_u64().unwrap_or(0);
+    lines.push(format!(
+        "Diagnostics [{status}] errors={fails} warnings={warns} info={infos}"
+    ));
 
-    if has_slug {
-        let summary = &report["summary"];
-        if summary.is_null() {
-            return "Audit: graph slug not found.\n".to_string();
-        }
-        let graph_id = summary["graph_id"].as_str().unwrap_or("unknown");
-        let mode = summary["mode"].as_str().unwrap_or("folded");
-        let status = summary["status"].as_str().unwrap_or("unknown").to_ascii_uppercase();
-        let fails = count_failures(report, true);
-        let warns = count_warnings(report, true);
-        let infos = summary["info_count"].as_u64().unwrap_or(0);
-        lines.push(format!(
-            "Audit [{status}] graph={graph_id} mode={mode} errors={fails} warnings={warns} info={infos}"
-        ));
-    } else {
-        let mode = report["mode"].as_str().unwrap_or("folded");
-        let status = report["overall_status"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_ascii_uppercase();
-        let fails = count_failures(report, false);
-        let warns = count_warnings(report, false);
-        let infos = report["info_count"].as_u64().unwrap_or(0);
-        lines.push(format!(
-            "Audit [{status}] mode={mode} errors={fails} warnings={warns} info={infos}"
-        ));
-        if let Some(graphs) = report["graphs"].as_array() {
-            for g in graphs {
-                let gid = g["graph_id"].as_str().unwrap_or("unknown");
-                let gstatus = g["status"].as_str().unwrap_or("unknown").to_ascii_uppercase();
-                let gf = g["fail_count"].as_u64().unwrap_or(0);
-                let gw = g["warn_count"].as_u64().unwrap_or(0);
-                let gi = g["info_count"].as_u64().unwrap_or(0);
-                lines.push(format!(
-                    "  - {gid}: {gstatus} (errors={gf}, warnings={gw}, info={gi})"
-                ));
-            }
+    if let Some(graphs) = report["graphs"].as_array() {
+        for g in graphs {
+            let gid = g["graph_id"].as_str().unwrap_or("unknown");
+            let gstatus = g["status"].as_str().unwrap_or("unknown").to_ascii_uppercase();
+            let gf = g["fail_count"].as_u64().unwrap_or(0);
+            let gw = g["warn_count"].as_u64().unwrap_or(0);
+            let gi = g["info_count"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "  - {gid}: {gstatus} (errors={gf}, warnings={gw}, info={gi})"
+            ));
         }
     }
 
@@ -262,16 +233,15 @@ pub fn to_text(report: &Value, has_slug: bool) -> String {
 mod tests {
     use super::*;
 
-    fn sample_multi_report() -> Value {
+    fn sample_report() -> Value {
         json!({
-            "mode": "folded",
             "overall_status": "fail",
             "fail_count": 2,
             "warn_count": 1,
             "info_count": 1,
             "graphs": [
                 {
-                    "graph_id": "__repo__",
+                    "graph_id": "__workspace__",
                     "status": "pass",
                     "fail_count": 0,
                     "warn_count": 0,
@@ -334,68 +304,38 @@ mod tests {
         })
     }
 
-    fn sample_slug_report() -> Value {
-        json!({
-            "summary": {
-                "graph_id": "alpha_pipeline",
-                "mode": "folded",
-                "status": "warn",
-                "fail_count": 0,
-                "warn_count": 2,
-                "info_count": 0,
-                "total_findings": 2
-            },
-            "findings": [
-                {
-                    "code": "orphan_node",
-                    "severity": "warning",
-                    "graph_id": "alpha_pipeline",
-                    "target_id": "n1",
-                    "record_type": "node",
-                    "origin_file": "graphs/alpha_pipeline.jsonl",
-                    "origin_line": 3,
-                    "message": "Orphan node n1 has 0 incident edges",
-                    "details": {}
-                }
-            ]
-        })
-    }
-
     #[test]
     fn counts_and_should_fail() {
-        let multi = sample_multi_report();
-        assert_eq!(count_failures(&multi, false), 2);
-        assert_eq!(count_warnings(&multi, false), 1);
-        assert!(!should_fail(&multi, false, FailOn::Error, false));
-        assert!(should_fail(&multi, false, FailOn::Error, true));
-        assert!(should_fail(&multi, false, FailOn::Warning, true));
+        let multi = sample_report();
+        assert_eq!(count_failures(&multi), 2);
+        assert_eq!(count_warnings(&multi), 1);
+        assert!(!should_fail(&multi, FailOn::Error, false));
+        assert!(should_fail(&multi, FailOn::Error, true));
+        assert!(should_fail(&multi, FailOn::Warning, true));
 
-        let slug = sample_slug_report();
-        assert_eq!(count_failures(&slug, true), 0);
-        assert_eq!(count_warnings(&slug, true), 2);
-        assert!(!should_fail(&slug, true, FailOn::Error, true));
-        assert!(should_fail(&slug, true, FailOn::Warning, true));
+        let warn_only = json!({
+            "overall_status": "warn",
+            "fail_count": 0,
+            "warn_count": 2,
+            "info_count": 0,
+            "graphs": [],
+            "findings": []
+        });
+        assert!(!should_fail(&warn_only, FailOn::Error, true));
+        assert!(should_fail(&warn_only, FailOn::Warning, true));
     }
 
     #[test]
     fn sarif_schema_and_deduped_rules() {
-        let report = sample_multi_report();
-        let sarif = to_sarif(&report, false);
-        assert_eq!(
-            sarif["$schema"],
-            "https://json.schemastore.org/sarif-2.1.0.json"
-        );
+        let report = sample_report();
+        let sarif = to_sarif(&report);
+        assert_eq!(sarif["$schema"], "https://json.schemastore.org/sarif-2.1.0.json");
         assert_eq!(sarif["version"], "2.1.0");
         let driver = &sarif["runs"][0]["tool"]["driver"];
         assert_eq!(driver["name"], "knowgraph-rs");
         assert_eq!(driver["version"], crate::VERSION);
-        assert_eq!(
-            driver["informationUri"],
-            "https://github.com/sadatian/llm-knowgraph"
-        );
 
         let rules = driver["rules"].as_array().unwrap();
-        // dangling_edge appears twice in findings but must be deduplicated in rules.
         assert_eq!(rules.len(), 3);
 
         let results = sarif["runs"][0]["results"].as_array().unwrap();
@@ -410,39 +350,30 @@ mod tests {
             results[0]["locations"][0]["physicalLocation"]["region"]["startLine"],
             12
         );
-
-        // When origin_file is null and origin_line is 0, fallback URI is graph_id and omit region.
-        assert_eq!(results[1]["level"], "error");
         assert_eq!(
             results[1]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
             "beta_chemistry"
         );
-        assert!(results[1]["locations"][0]["physicalLocation"]
-            .get("region")
-            .is_none());
-
+        assert!(results[1]["locations"][0]["physicalLocation"].get("region").is_none());
         assert_eq!(results[2]["level"], "warning");
         assert_eq!(results[3]["level"], "note");
     }
 
     #[test]
     fn text_and_format_dispatch() {
-        let report = sample_multi_report();
-        let text = format_audit_report(&report, AuditFormat::Text, false);
-        assert!(text.contains("Audit [FAIL] mode=folded errors=2 warnings=1 info=1"));
+        let report = sample_report();
+        let text = format_audit_report(&report, AuditFormat::Text);
+        assert!(text.contains("Diagnostics [FAIL] errors=2 warnings=1 info=1"));
         assert!(text.contains("beta_chemistry: FAIL"));
         assert!(text.contains("[ERROR] dangling_edge (graphs/beta_chemistry.jsonl:12) [e1]"));
         assert!(text.contains("[WARN] orphan_node (graphs/beta_chemistry.jsonl:5) [n5]"));
         assert!(text.contains("[INFO] index_drift (graphs/beta_chemistry.jsonl:1) [_meta]"));
 
-        let missing = json!({ "summary": null, "findings": [] });
-        assert!(to_text(&missing, true).contains("not found"));
-
-        let json_out = format_audit_report(&report, AuditFormat::Json, false);
+        let json_out = format_audit_report(&report, AuditFormat::Json);
         let parsed: Value = serde_json::from_str(&json_out).unwrap();
         assert_eq!(parsed["fail_count"], 2);
 
-        let sarif_out = format_audit_report(&report, AuditFormat::Sarif, false);
+        let sarif_out = format_audit_report(&report, AuditFormat::Sarif);
         let sarif_parsed: Value = serde_json::from_str(&sarif_out).unwrap();
         assert_eq!(sarif_parsed["version"], "2.1.0");
     }

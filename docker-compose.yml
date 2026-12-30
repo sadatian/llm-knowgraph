@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: knowgraph-app:4.5.4 # x-release-please-version
+    image: knowgraph-app:5.0.0 # x-release-please-version
     container_name: knowgraph-app
     ports:
       - "${KNOWGRAPH_PORT:-8420}:8420"
@@ -13,7 +13,7 @@ services:
       - KNOWGRAPH_HOST=0.0.0.0
       - KNOWGRAPH_BACKEND=${KNOWGRAPH_BACKEND:-local}
       - KNOWGRAPH_ROOT=/data/knowledge-graphs
-      - KNOWGRAPH_WATCH=${KNOWGRAPH_WATCH:-true}
+      - KNOWGRAPH_WATCH=${KNOWGRAPH_WATCH:-false}
       - KNOWGRAPH_LAZY_BUILD=${KNOWGRAPH_LAZY_BUILD:-false}
       - KNOWGRAPH_GDRIVE_FOLDER_ID=${KNOWGRAPH_GDRIVE_FOLDER_ID:-}
       - KNOWGRAPH_GDRIVE_CREDENTIALS=/secrets/credentials.json

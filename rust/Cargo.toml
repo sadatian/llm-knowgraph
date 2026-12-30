@@ -3,11 +3,11 @@ members = ["knowgraph-core", "knowgraph-rs"]
 resolver = "2"
 
 [workspace.package]
-version = "4.5.4"
+version = "5.0.0"
 edition = "2021"
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
@@ -15,5 +15,6 @@ strip = true
 
 [profile.wasm-release]
 inherits = "release"
+opt-level = "z"
 strip = false
 

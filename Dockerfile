@@ -16,7 +16,7 @@ RUN mkdir -p knowgraph-core/src knowgraph-rs/src \
     && cargo build -p knowgraph-rs --release --no-default-features \
     && rm -rf knowgraph-core/src knowgraph-rs/src
 
-# Build release binary (opt-level=z, fat LTO, panic=abort, stripped, zero C/OpenSSL deps)
+# Build release binary (opt-level=3, fat LTO, panic=abort, stripped, zero C/OpenSSL deps)
 COPY rust/knowgraph-core/src ./knowgraph-core/src
 COPY rust/knowgraph-rs/src ./knowgraph-rs/src
 RUN touch knowgraph-core/src/lib.rs knowgraph-rs/src/main.rs knowgraph-rs/src/lib.rs \

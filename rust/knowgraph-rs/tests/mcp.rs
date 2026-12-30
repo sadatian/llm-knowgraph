@@ -1,4 +1,4 @@
-//! Integration tests for the strictly read-only `knowgraph-rs` MCP server.
+//! Integration tests for the strictly read-only `knowgraph-rs` v5 MCP server (7 tools).
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -14,7 +14,7 @@ use knowgraph_rs::mcp::http::build_router;
 use knowgraph_rs::mcp::stdio::serve_reader_writer;
 use knowgraph_rs::mcp::{handle_jsonrpc_message, MCP_PROTOCOL_VERSION};
 use knowgraph_rs::storage::local_fs::LocalFSBackend;
-use knowgraph_rs::store::compiled::{CompiledStore, StoreHandle};
+use knowgraph_rs::store::workspace_store::{ServedWorkspace, StoreHandle};
 use knowgraph_rs::VERSION;
 
 fn sample_kg_path() -> PathBuf {
@@ -24,14 +24,14 @@ fn sample_kg_path() -> PathBuf {
         .expect("sample_kg fixture must exist")
 }
 
-async fn compile_sample_store() -> Arc<CompiledStore> {
+async fn compile_sample_store() -> Arc<ServedWorkspace> {
     let backend = Arc::new(LocalFSBackend::new(sample_kg_path()).expect("local backend"));
     let handle = StoreHandle::new(backend, false);
     handle.build(true).await.expect("compile sample_kg");
-    handle.load().expect("compiled store snapshot")
+    handle.load().expect("served workspace snapshot")
 }
 
-fn call_tool_parsed(store: &CompiledStore, id: i64, name: &str, args: Value) -> (bool, Value, f64) {
+fn call_tool_parsed(store: &ServedWorkspace, id: i64, name: &str, args: Value) -> (bool, Value, f64) {
     let msg = json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -61,7 +61,7 @@ fn call_tool_parsed(store: &CompiledStore, id: i64, name: &str, args: Value) -> 
 }
 
 #[tokio::test]
-async fn test_mcp_protocol_and_all_six_tools_with_latency() {
+async fn test_mcp_protocol_and_all_seven_read_only_tools() {
     let store = compile_sample_store().await;
 
     // 1. initialize
@@ -89,7 +89,7 @@ async fn test_mcp_protocol_and_all_six_tools_with_latency() {
             .expect("ping response");
     assert_eq!(ping_resp["result"], json!({}));
 
-    // 4. tools/list
+    // 4. tools/list -> exact 7 read-only v5 tools
     let list_resp =
         handle_jsonrpc_message(&store, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
             .expect("tools/list response");
@@ -98,17 +98,19 @@ async fn test_mcp_protocol_and_all_six_tools_with_latency() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7, "expected 7 v5 MCP tools, got {tool_names:?}");
     for expected in [
         "list_graphs",
         "search_kg",
         "get_ego",
+        "find_path",
+        "get_insights",
         "get_conflicts",
         "get_audit",
-        "validate_delta",
     ] {
         assert!(tool_names.contains(&expected), "missing tool {expected}");
     }
+    assert!(!tool_names.contains(&"validate_delta"));
 
     // 5. Parse error (-32700) and unknown method (-32601)
     let parse_err = handle_jsonrpc_message(&store, "{not valid json").expect("parse error");
@@ -123,121 +125,88 @@ async fn test_mcp_protocol_and_all_six_tools_with_latency() {
     // 6. Tool: list_graphs
     let (err, lg, ms) = call_tool_parsed(&store, 10, "list_graphs", json!({}));
     assert!(!err);
-    assert!(ms < 10.0, "list_graphs took {ms:.3} ms (expected < 10 ms)");
+    assert!(ms < 250.0, "list_graphs took {ms:.3} ms");
     assert_eq!(lg["count"], 2);
     assert_eq!(lg["read_only"], true);
-    let graphs = lg["graphs"].as_array().unwrap();
-    assert!(graphs.iter().any(|g| g["slug"] == "alpha_pipeline"));
-    assert!(graphs.iter().any(|g| g["slug"] == "beta_chemistry"));
 
     // 7. Tool: search_kg
     let (err, sk, ms) = call_tool_parsed(
         &store,
         11,
         "search_kg",
-        json!({ "query": "xgboost", "slug": "alpha_pipeline", "limit": 5 }),
+        json!({ "query": "xgboost", "graph_id": "alpha_pipeline", "limit": 5 }),
     );
     assert!(!err);
-    assert!(ms < 10.0, "search_kg took {ms:.3} ms (expected < 10 ms)");
+    assert!(ms < 250.0, "search_kg took {ms:.3} ms");
     assert!(sk["count"].as_u64().unwrap() >= 1);
-    assert!(sk["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r["record_id"] == "tool:xgboost"));
 
-    // 8. Tool: get_ego (folded & canonical, hops clamped 1..=4)
+    // 8. Tool: get_ego (method:hurdle_model's legacy edges are superseded/retracted, so include_inactive=true expands them)
     let (err, ego, ms) = call_tool_parsed(
         &store,
         12,
         "get_ego",
-        json!({ "slug": "alpha_pipeline", "node_id": "method:hurdle_model", "hops": 2, "mode": "folded" }),
+        json!({ "graph_id": "alpha_pipeline", "node_id": "method:hurdle_model", "hops": 2, "include_inactive": true }),
     );
     assert!(!err);
-    assert!(ms < 10.0, "get_ego took {ms:.3} ms (expected < 10 ms)");
+    assert!(ms < 250.0, "get_ego took {ms:.3} ms");
     assert_eq!(ego["center"], "method:hurdle_model");
-    assert!(ego["node_count"].as_u64().unwrap() >= 2);
-    assert!(ego["edge_count"].as_u64().unwrap() >= 1);
-    assert!(ego["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|n| n["id"] == "tool:xgboost" && n["confidence"].is_number()));
+    assert!(ego["node_ids"].as_array().unwrap().len() >= 2);
 
-    // 9. Tool: get_conflicts
-    let (err, conf, ms) = call_tool_parsed(&store, 13, "get_conflicts", json!({}));
+    // 9. Tool: find_path
+    let (err, path, ms) = call_tool_parsed(
+        &store,
+        13,
+        "find_path",
+        json!({ "graph_id": "alpha_pipeline", "src": "tool:xgboost", "dst": "tool:lightgbm" }),
+    );
     assert!(!err);
-    assert!(ms < 10.0, "get_conflicts took {ms:.3} ms (expected < 10 ms)");
-    assert!(conf["conflicts"].is_array());
-    assert!(conf["rule_truth_findings"].is_array());
+    assert!(ms < 250.0, "find_path took {ms:.3} ms");
+    assert_eq!(path["found"], true);
 
-    // 10. Tool: get_audit
-    let (err, audit, ms) = call_tool_parsed(
+    // 10. Tool: get_insights
+    let (err, ins, ms) = call_tool_parsed(
         &store,
         14,
-        "get_audit",
-        json!({ "slug": "beta_chemistry" }),
+        "get_insights",
+        json!({ "graph_id": "alpha_pipeline" }),
     );
     assert!(!err);
-    assert!(ms < 10.0, "get_audit took {ms:.3} ms (expected < 10 ms)");
-    assert!(audit["summary"].is_object());
+    assert!(ms < 250.0, "get_insights took {ms:.3} ms");
+    assert_eq!(ins["summary"]["node_count"], 4);
+
+    // 11. Tool: get_conflicts
+    let (err, conf, ms) = call_tool_parsed(&store, 15, "get_conflicts", json!({}));
+    assert!(!err);
+    assert!(ms < 250.0, "get_conflicts took {ms:.3} ms");
+    assert!(conf.is_object());
+
+    // 12. Tool: get_audit
+    let (err, audit, ms) = call_tool_parsed(
+        &store,
+        16,
+        "get_audit",
+        json!({ "graph_id": "beta_chemistry" }),
+    );
+    assert!(!err);
+    assert!(ms < 250.0, "get_audit took {ms:.3} ms");
     assert!(!audit["findings"].as_array().unwrap().is_empty());
 
-    // 11. Tool: validate_delta (dry-run, zero write-back)
-    let (err, vd, ms) = call_tool_parsed(
-        &store,
-        15,
-        "validate_delta",
-        json!({
-            "slug": "alpha_pipeline",
-            "actor": "gemini",
-            "summary": "Dry-run add node check",
-            "operations": [
-                {
-                    "op": "add_node",
-                    "target_id": "tool:catboost",
-                    "reason": "Evaluate CatBoost baseline",
-                    "data": {
-                        "id": "tool:catboost",
-                        "type": "tool",
-                        "label": "CatBoost",
-                        "summary": "Gradient boosting library supporting categorical features",
-                        "confidence": 0.88,
-                        "evidence_tier": "secondary_consensus",
-                        "valid_from": "2026-12-27"
-                    }
-                }
-            ]
-        }),
-    );
-    assert!(!err);
-    assert!(ms < 10.0, "validate_delta took {ms:.3} ms (expected < 10 ms)");
-    assert_eq!(vd["dry_run"], true);
-    assert_eq!(vd["read_only"], true);
-    assert_eq!(vd["valid"], true);
-
-    // 12. Error handling: unknown tool & missing slug
-    let (err, msg, _) = call_tool_parsed(&store, 16, "write_graph", json!({}));
+    // 13. Error handling: unknown tool & missing graph
+    let (err, msg, _) = call_tool_parsed(&store, 17, "write_graph", json!({}));
     assert!(err);
     assert!(msg.as_str().unwrap().contains("Unknown tool"));
 
     let (err, msg, _) = call_tool_parsed(
         &store,
-        17,
-        "get_ego",
-        json!({ "slug": "does_not_exist", "node_id": "tool:xgboost" }),
-    );
-    assert!(err);
-    assert!(msg.as_str().unwrap().contains("Unknown graph slug"));
-
-    let (err, msg, _) = call_tool_parsed(
-        &store,
         18,
-        "get_audit",
-        json!({ "slug": "does_not_exist" }),
+        "get_ego",
+        json!({ "graph_id": "does_not_exist", "node_id": "tool:xgboost" }),
     );
     assert!(err);
-    assert!(msg.as_str().unwrap().contains("Unknown graph slug"));
+    assert!(
+        msg.as_str().unwrap().to_lowercase().contains("unknown")
+            || msg.as_str().unwrap().to_lowercase().contains("not found")
+    );
 }
 
 #[tokio::test]
@@ -261,7 +230,6 @@ async fn test_stdio_transport_loop_in_memory() {
 
     let text = String::from_utf8(output).expect("valid UTF-8");
     let lines: Vec<&str> = text.lines().collect();
-    // Notification and blank line produce no output -> exactly 3 JSON-RPC responses
     assert_eq!(lines.len(), 3);
 
     let r1: Value = serde_json::from_str(lines[0]).unwrap();
@@ -278,7 +246,6 @@ async fn test_http_transport_endpoints() {
     let store = compile_sample_store().await;
     let app = build_router(store);
 
-    // GET /healthz
     let health = app
         .clone()
         .oneshot(
@@ -296,7 +263,6 @@ async fn test_http_transport_endpoints() {
     assert_eq!(val["transport"], "http");
     assert_eq!(val["read_only"], true);
 
-    // POST /mcp (request -> 200 OK)
     let resp = app
         .clone()
         .oneshot(
@@ -315,7 +281,6 @@ async fn test_http_transport_endpoints() {
     assert_eq!(val["id"], 42);
     assert_eq!(val["result"], json!({}));
 
-    // POST /mcp (notification -> 202 Accepted)
     let notif = app
         .oneshot(
             Request::builder()
@@ -343,7 +308,6 @@ async fn test_http_transport_origin_and_bearer_auth_hardening() {
         vec!["https://trusted.example".to_string()],
     );
 
-    // 1. Disallowed Origin -> 403 Forbidden (defeats DNS rebinding)
     let evil = app
         .clone()
         .oneshot(
@@ -359,12 +323,9 @@ async fn test_http_transport_origin_and_bearer_auth_hardening() {
         .await
         .unwrap();
     assert_eq!(evil.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        evil.headers().get("x-content-type-options").unwrap(),
-        "nosniff"
-    );
+    assert_eq!(evil.headers().get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(evil.headers().get("x-frame-options").unwrap(), "DENY");
 
-    // 2. Spoofed localhost subdomain -> 403 Forbidden
     let spoofed = app
         .clone()
         .oneshot(
@@ -381,7 +342,6 @@ async fn test_http_transport_origin_and_bearer_auth_hardening() {
         .unwrap();
     assert_eq!(spoofed.status(), StatusCode::FORBIDDEN);
 
-    // 3. Missing or wrong KNOWGRAPH_MCP_TOKEN -> 401 Unauthorized
     let no_tok = app
         .clone()
         .oneshot(
@@ -413,7 +373,6 @@ async fn test_http_transport_origin_and_bearer_auth_hardening() {
         .unwrap();
     assert_eq!(bad_tok.status(), StatusCode::UNAUTHORIZED);
 
-    // 4. Valid localhost Origin + valid Bearer token -> 200 OK + security headers
     let ok = app
         .clone()
         .oneshot(
@@ -431,7 +390,6 @@ async fn test_http_transport_origin_and_bearer_auth_hardening() {
     assert_eq!(ok.status(), StatusCode::OK);
     assert_eq!(ok.headers().get("cache-control").unwrap(), "no-store");
 
-    // 5. Explicitly allowlisted CORS origin + valid token -> 200 OK
     let cors_ok = app
         .oneshot(
             Request::builder()

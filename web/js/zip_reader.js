@@ -10,14 +10,14 @@ const LFH_SIG = 0x04034b50;
 
 const WORKSPACE_ROOT_DIRS = new Set(["graphs", "deltas", "archive", "schema"]);
 
-function normalizePath(rawPath) {
+export function normalizePath(rawPath) {
   return String(rawPath || "")
     .replace(/\\/g, "/")
     .replace(/^\/+/, "")
     .replace(/^\.\//, "");
 }
 
-function stripCommonLeadingPrefixes(entries) {
+export function stripCommonLeadingPrefixes(entries) {
   if (entries.length === 0) return entries;
   let current = entries;
   // Iteratively strip a single common leading directory prefix (e.g. `repo-main/knowledge-graphs/`)
@@ -38,6 +38,14 @@ function stripCommonLeadingPrefixes(entries) {
     }));
   }
   return current;
+}
+
+export function normalizeFileMap(fileMap) {
+  const entries = Object.entries(fileMap || {})
+    .map(([p, text]) => ({ path: normalizePath(p), text: String(text ?? "") }))
+    .filter((item) => item.path && !item.path.split("/").includes(".."));
+  const stripped = stripCommonLeadingPrefixes(entries);
+  return stripped.map((item) => ({ relpath: item.path, content: item.text }));
 }
 
 /**

@@ -20,7 +20,7 @@ pub const GOOGLE_DRIVE_ABOUT_URI: &str =
 pub const OAUTH_SCOPES: &str =
     "https://www.googleapis.com/auth/drive.readonly openid email profile";
 
-const ALLOWED_GOOGLE_HOSTS: &[&str] = &[
+pub const ALLOWED_GOOGLE_HOSTS: &[&str] = &[
     "accounts.google.com",
     "oauth2.googleapis.com",
     "openidconnect.googleapis.com",
@@ -47,7 +47,7 @@ pub struct GDriveOAuthConfig {
     pub token_uri: String,
 }
 
-fn is_allowed_google_host(url_str: &str) -> bool {
+pub fn is_allowed_google_host(url_str: &str) -> bool {
     Url::parse(url_str)
         .ok()
         .filter(|u| u.scheme() == "https")

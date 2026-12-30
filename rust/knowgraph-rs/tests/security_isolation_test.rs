@@ -34,7 +34,7 @@ use knowgraph_rs::config::{AppConfig, BackendType};
 use knowgraph_rs::storage::gdrive::{escape_drive_query_literal, validate_drive_id};
 use knowgraph_rs::storage::local_fs::LocalFSBackend;
 use knowgraph_rs::storage::StorageBackend;
-use knowgraph_rs::store::compiled::StoreHandle;
+use knowgraph_rs::store::workspace_store::StoreHandle;
 
 fn make_test_session_manager(secret: &str) -> SessionManager {
     let oauth = GDriveOAuthClient::new(None, reqwest::Client::new());
@@ -638,8 +638,8 @@ async fn multi_user_complete_api_and_etag_isolation() {
 
     let a_meta = body_json(r_a_meta).await;
     let b_meta = body_json(r_b_meta).await;
-    assert_eq!(a_meta["hubs"][0]["id"], "alice_secret_graph");
-    assert_eq!(b_meta["hubs"][0]["id"], "bob_private_graph");
+    assert_eq!(a_meta["graphs"][0]["graph_id"], "alice_secret_graph");
+    assert_eq!(b_meta["graphs"][0]["graph_id"], "bob_private_graph");
 
     // 4. ETag / 304 isolation: Bob sending Alice's ETag NEVER gets 304
     let r_b_probe = app
@@ -655,7 +655,7 @@ async fn multi_user_complete_api_and_etag_isolation() {
         .await
         .unwrap();
     assert_eq!(r_b_probe.status(), StatusCode::OK);
-    assert_eq!(body_json(r_b_probe).await["hubs"][0]["id"], "bob_private_graph");
+    assert_eq!(body_json(r_b_probe).await["graphs"][0]["graph_id"], "bob_private_graph");
 
     // Alice sending her own ETag DOES get 304
     let r_a_304 = app

@@ -1,25 +1,28 @@
-//! Read-only MCP tool definitions and JSON-RPC 2.0 dispatcher for knowgraph-rs.
+//! Read-only MCP tool definitions and JSON-RPC 2.0 dispatcher for KnowGraph v5.
 //!
-//! All 6 exposed tools operate strictly in-memory against an immutable `CompiledStore`.
+//! Exposes 7 in-memory read-only tools backed directly by `knowgraph-core`:
+//! `list_graphs`, `search_kg`, `get_ego`, `find_path`, `get_insights`, `get_conflicts`, `get_audit`.
 //! Zero write-back to `knowledge-graphs/` is ever performed.
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::engine::delta_studio::validate_and_preview_delta;
-use crate::models::{DeltaActor, DeltaDraftRequest};
-use crate::store::compiled::CompiledStore;
-use crate::store::search::SearchQuery;
+use knowgraph_core::schema::parse_date_yyyymmdd;
+use knowgraph_core::science::{
+    extract_ego, find_shortest_path, EgoOptions, PathOptions, TraversalDirection,
+};
+use knowgraph_core::search::SearchQuery;
+
+use crate::store::workspace_store::ServedWorkspace;
 use crate::VERSION;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// Return the JSON schema descriptors for all 6 read-only MCP tools.
+/// Return the JSON schema descriptors for all 7 read-only MCP tools.
 pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_graphs",
-            "description": "List all compiled knowledge graphs with slug, title, domain, node/edge/conflict/delta counts, and audit summary counts.",
+            "description": "List all compiled knowledge graph partitions with metadata, counts, modularity, and diagnostic summary counts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -28,18 +31,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "search_kg",
-            "description": "Run BM25 full-text search across folded nodes, edges, and conflicts.",
+            "description": "Run BM25F full-text search across nodes, edges, and conflicts (with query-time synonym expansion).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Search query string."
-                    },
-                    "slug": {
-                        "type": "string",
-                        "description": "Optional graph slug to restrict search scope."
-                    },
+                    "query": { "type": "string", "description": "Search query string." },
+                    "graph_id": { "type": "string", "description": "Optional graph partition ID to scope search." },
+                    "slug": { "type": "string", "description": "Legacy alias for graph_id." },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -54,100 +52,74 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_ego",
-            "description": "Extract a k-hop ego neighborhood around a node using BFS over incident edges.",
+            "description": "Extract a sparse k-hop ego neighborhood around a node with optional direction and as_of date filtering.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "slug": {
-                        "type": "string",
-                        "description": "Graph slug containing the center node."
-                    },
-                    "node_id": {
-                        "type": "string",
-                        "description": "Canonical node ID (e.g. concept:example)."
-                    },
-                    "hops": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 4,
-                        "default": 1,
-                        "description": "Neighborhood radius in hops (clamped to 1..=4)."
-                    },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["folded", "canonical"],
-                        "default": "folded",
-                        "description": "Graph view mode: folded (default) or canonical."
-                    }
+                    "graph_id": { "type": "string", "description": "Graph partition ID." },
+                    "slug": { "type": "string", "description": "Legacy alias for graph_id." },
+                    "node_id": { "type": "string", "description": "Canonical node ID (e.g. concept:example)." },
+                    "hops": { "type": "integer", "minimum": 1, "maximum": 4, "default": 1 },
+                    "direction": { "type": "string", "enum": ["both", "out", "in"], "default": "both" },
+                    "include_inactive": { "type": "boolean", "default": false },
+                    "as_of": { "type": "string", "description": "Optional YYYY-MM-DD temporal slice." }
                 },
-                "required": ["slug", "node_id"],
+                "required": ["node_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "find_path",
+            "description": "Find shortest path between two nodes using Bidirectional BFS (unweighted) or Dijkstra minimizing -ln(confidence).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "graph_id": { "type": "string", "description": "Graph partition ID." },
+                    "slug": { "type": "string", "description": "Legacy alias for graph_id." },
+                    "src": { "type": "string", "description": "Source node ID." },
+                    "dst": { "type": "string", "description": "Destination node ID." },
+                    "weight": { "type": "string", "enum": ["unweighted", "confidence"], "default": "unweighted" },
+                    "directed": { "type": "boolean", "default": false },
+                    "include_inactive": { "type": "boolean", "default": false },
+                    "as_of": { "type": "string", "description": "Optional YYYY-MM-DD temporal slice." }
+                },
+                "required": ["src", "dst"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_insights",
+            "description": "Return structural and epistemic insights for a graph partition (PageRank, Betweenness, Louvain modularity/communities, bridges, articulations, contradictions).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "graph_id": { "type": "string", "description": "Graph partition ID." },
+                    "slug": { "type": "string", "description": "Legacy alias for graph_id." }
+                },
                 "additionalProperties": false
             }
         },
         {
             "name": "get_conflicts",
-            "description": "Return unresolved (open) epistemic conflicts plus RULE_TRUTH / index_drift audit findings.",
+            "description": "Return open epistemic conflicts, automated contradiction detections, and index drift findings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "slug": {
-                        "type": "string",
-                        "description": "Optional graph slug to filter conflicts and drift findings."
-                    }
+                    "graph_id": { "type": "string", "description": "Optional graph partition ID filter." },
+                    "slug": { "type": "string", "description": "Legacy alias for graph_id." }
                 },
                 "additionalProperties": false
             }
         },
         {
             "name": "get_audit",
-            "description": "Return the schema v1.2.0 hygiene audit report (folded mode) for one graph or the whole repository.",
+            "description": "Return the unified diagnostics report for one graph partition or the entire workspace.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "slug": {
-                        "type": "string",
-                        "description": "Optional graph slug. Omit for repository-wide audit."
-                    }
+                    "graph_id": { "type": "string", "description": "Optional graph partition ID." },
+                    "slug": { "type": "string", "description": "Legacy alias for graph_id." }
                 },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "validate_delta",
-            "description": "Dry-run Delta Studio validation against a graph. Returns schema errors, warnings, and preview diff with zero write-back.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "slug": {
-                        "type": "string",
-                        "description": "Target graph slug."
-                    },
-                    "operations": {
-                        "type": "array",
-                        "items": { "type": "object" },
-                        "description": "List of delta operation objects to validate."
-                    },
-                    "actor": {
-                        "type": "string",
-                        "enum": ["user", "gemini", "script"],
-                        "default": "user",
-                        "description": "Optional actor name (default: user)."
-                    },
-                    "source_chat": {
-                        "type": "string",
-                        "description": "Optional provenance identifier for _delta_meta.source_chat."
-                    },
-                    "summary": {
-                        "type": "string",
-                        "description": "Optional human summary for _delta_meta.summary."
-                    },
-                    "auto_canonicalize_symmetric": {
-                        "type": "boolean",
-                        "default": true,
-                        "description": "Canonicalize symmetric edge endpoints automatically (default: true)."
-                    }
-                },
-                "required": ["slug", "operations"],
                 "additionalProperties": false
             }
         }
@@ -173,10 +145,31 @@ fn jsonrpc_result(id: Value, result: Value) -> Value {
     })
 }
 
-/// Dispatch a single raw JSON-RPC 2.0 message against an immutable `CompiledStore`.
-///
-/// Returns `None` for notifications (messages without an `id` field).
-pub fn handle_jsonrpc_message(store: &CompiledStore, raw_line: &str) -> Option<Value> {
+fn arg_graph_id(args: Option<&serde_json::Map<String, Value>>) -> Option<&str> {
+    let a = args?;
+    a.get("graph_id")
+        .or_else(|| a.get("slug"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_as_of_arg(args: Option<&serde_json::Map<String, Value>>) -> Result<Option<i32>, String> {
+    let Some(raw) = args
+        .and_then(|a| a.get("as_of"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    parse_date_yyyymmdd(raw)
+        .map(Some)
+        .ok_or_else(|| format!("Invalid as_of date '{raw}' (expected YYYY-MM-DD)"))
+}
+
+/// Dispatch a single raw JSON-RPC 2.0 message against an immutable `ServedWorkspace`.
+pub fn handle_jsonrpc_message(workspace: &ServedWorkspace, raw_line: &str) -> Option<Value> {
     let trimmed = raw_line.trim();
     if trimmed.is_empty() {
         return None;
@@ -201,7 +194,6 @@ pub fn handle_jsonrpc_message(store: &CompiledStore, raw_line: &str) -> Option<V
         ));
     };
 
-    // Notifications omit `id` and expect no response.
     let id = match obj.get("id") {
         Some(v) => v.clone(),
         None => {
@@ -221,17 +213,14 @@ pub fn handle_jsonrpc_message(store: &CompiledStore, raw_line: &str) -> Option<V
             id,
             json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
+                "capabilities": { "tools": {} },
                 "serverInfo": {
                     "name": "knowgraph-rs",
                     "version": VERSION,
                 }
             }),
         )),
-        "notifications/initialized" => Some(jsonrpc_result(id, json!({}))),
-        "ping" => Some(jsonrpc_result(id, json!({}))),
+        "notifications/initialized" | "ping" => Some(jsonrpc_result(id, json!({}))),
         "tools/list" => Some(jsonrpc_result(id, json!({ "tools": tool_definitions() }))),
         "tools/call" => {
             let params = obj.get("params").and_then(|v| v.as_object());
@@ -246,12 +235,11 @@ pub fn handle_jsonrpc_message(store: &CompiledStore, raw_line: &str) -> Option<V
                     "Invalid params: missing tool name",
                 ));
             };
-
             let args = params
                 .and_then(|p| p.get("arguments"))
                 .and_then(|v| v.as_object());
 
-            let outcome = call_tool(store, name, args);
+            let outcome = call_tool(workspace, name, args);
             let result = match outcome {
                 Ok(payload) => {
                     let text = serde_json::to_string_pretty(&payload)
@@ -277,56 +265,60 @@ pub fn handle_jsonrpc_message(store: &CompiledStore, raw_line: &str) -> Option<V
 }
 
 fn call_tool(
-    store: &CompiledStore,
+    workspace: &ServedWorkspace,
     name: &str,
     args: Option<&serde_json::Map<String, Value>>,
 ) -> Result<Value, String> {
     match name {
-        "list_graphs" => Ok(tool_list_graphs(store)),
-        "search_kg" => tool_search_kg(store, args),
-        "get_ego" => tool_get_ego(store, args),
-        "get_conflicts" => tool_get_conflicts(store, args),
-        "get_audit" => tool_get_audit(store, args),
-        "validate_delta" => tool_validate_delta(store, args),
+        "list_graphs" => Ok(tool_list_graphs(workspace)),
+        "search_kg" => tool_search_kg(workspace, args),
+        "get_ego" => tool_get_ego(workspace, args),
+        "find_path" => tool_find_path(workspace, args),
+        "get_insights" => tool_get_insights(workspace, args),
+        "get_conflicts" => tool_get_conflicts(workspace, args),
+        "get_audit" => tool_get_audit(workspace, args),
         other => Err(format!("Unknown tool: {other}")),
     }
 }
 
-fn tool_list_graphs(store: &CompiledStore) -> Value {
-    let mut graphs = Vec::with_capacity(store.slugs.len());
-    for (slug, sdata) in &store.slugs {
-        let m = &sdata.meta_summary;
-        let a = &sdata.folded.audit_summary;
+fn tool_list_graphs(workspace: &ServedWorkspace) -> Value {
+    let idx = &workspace.index;
+    let mut graphs = Vec::with_capacity(idx.partitions.len());
+    for (gid, cp) in &idx.partitions {
+        let p = &cp.partition;
+        let ds = &cp.diagnostics_summary;
         graphs.push(json!({
-            "slug": slug,
-            "graph_id": m.graph_id,
-            "title": m.title,
-            "domain": m.domain,
-            "updated_at": m.updated_at,
-            "summary": m.summary,
-            "node_count": m.node_count,
-            "edge_count": m.edge_count,
-            "conflict_count": m.conflict_count,
-            "open_conflict_count": m.open_conflict_count,
-            "delta_count": m.delta_count,
-            "audit": {
-                "status": a.get("status").cloned().unwrap_or(json!("unknown")),
-                "fail_count": a.get("fail_count").and_then(|v| v.as_u64()).unwrap_or(0),
-                "warn_count": a.get("warn_count").and_then(|v| v.as_u64()).unwrap_or(0),
-                "info_count": a.get("info_count").and_then(|v| v.as_u64()).unwrap_or(0),
+            "graph_id": gid,
+            "slug": gid,
+            "title": p.meta.title,
+            "domain": p.meta.domain,
+            "updated_at": p.meta.updated_at,
+            "summary": p.meta.summary,
+            "node_count": p.nodes.len(),
+            "edge_count": p.edges.len(),
+            "conflict_count": p.conflicts.len(),
+            "open_conflict_count": p.open_conflict_count,
+            "community_count": cp.analytics.community_count,
+            "modularity": (cp.analytics.modularity * 10_000.0).round() / 10_000.0,
+            "legacy_deltas_merged": p.meta.legacy_deltas_merged,
+            "diagnostics": {
+                "status": ds["status"].as_str().unwrap_or("unknown"),
+                "fail_count": ds["fail_count"].as_u64().unwrap_or(0),
+                "warn_count": ds["warn_count"].as_u64().unwrap_or(0),
+                "info_count": ds["info_count"].as_u64().unwrap_or(0),
             }
         }));
     }
     json!({
         "read_only": true,
-        "schema_version": store.schema_version,
+        "schema_version": idx.schema_version,
         "count": graphs.len(),
         "graphs": graphs,
     })
 }
 
 fn tool_search_kg(
-    store: &CompiledStore,
+    workspace: &ServedWorkspace,
     args: Option<&serde_json::Map<String, Value>>,
 ) -> Result<Value, String> {
     let query = args
@@ -336,15 +328,10 @@ fn tool_search_kg(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Missing or empty required argument: query".to_string())?;
 
-    let slug = args
-        .and_then(|a| a.get("slug"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    if let Some(s) = slug {
-        if !store.slugs.contains_key(s) {
-            return Err(format!("Unknown graph slug: {s}"));
+    let gid = arg_graph_id(args);
+    if let Some(g) = gid {
+        if !workspace.index.partitions.contains_key(g) {
+            return Err(format!("Unknown graph_id: {g}"));
         }
     }
 
@@ -354,16 +341,16 @@ fn tool_search_kg(
         .map(|n| (n as usize).clamp(1, 100))
         .unwrap_or(20);
 
-    let results = store.search_index.search(&SearchQuery {
+    let results = workspace.index.search(&SearchQuery {
         q: query,
-        graph: slug,
+        graph: gid,
         limit,
         ..Default::default()
     });
 
     Ok(json!({
         "query": query,
-        "slug": slug,
+        "graph_id": gid,
         "limit": limit,
         "count": results.len(),
         "results": results,
@@ -371,368 +358,219 @@ fn tool_search_kg(
 }
 
 fn tool_get_ego(
-    store: &CompiledStore,
+    workspace: &ServedWorkspace,
     args: Option<&serde_json::Map<String, Value>>,
 ) -> Result<Value, String> {
-    let slug = args
-        .and_then(|a| a.get("slug"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Missing or empty required argument: slug".to_string())?;
-
+    let gid = arg_graph_id(args).ok_or_else(|| "Missing or empty required argument: graph_id".to_string())?;
     let node_id = args
         .and_then(|a| a.get("node_id"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Missing or empty required argument: node_id".to_string())?;
-
     let hops = args
         .and_then(|a| a.get("hops"))
         .and_then(|v| v.as_u64())
-        .map(|n| (n as usize).clamp(1, 4))
+        .map(|n| (n as u8).clamp(1, 4))
         .unwrap_or(1);
+    let dir_str = args.and_then(|a| a.get("direction")).and_then(|v| v.as_str());
+    let direction = TraversalDirection::parse(dir_str);
+    let include_inactive = args
+        .and_then(|a| a.get("include_inactive"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let as_of = parse_as_of_arg(args)?;
 
-    let mode = args
-        .and_then(|a| a.get("mode"))
+    let cp = workspace
+        .index
+        .partitions
+        .get(gid)
+        .ok_or_else(|| format!("Unknown graph_id: {gid}"))?;
+    if cp.partition.node_idx(node_id).is_none() {
+        return Err(format!("Unknown node_id '{node_id}' in graph '{gid}'"));
+    }
+
+    let ego = extract_ego(
+        &cp.partition,
+        node_id,
+        EgoOptions {
+            hops,
+            direction,
+            include_inactive,
+            as_of,
+        },
+    );
+    serde_json::to_value(ego).map_err(|e| e.to_string())
+}
+
+fn tool_find_path(
+    workspace: &ServedWorkspace,
+    args: Option<&serde_json::Map<String, Value>>,
+) -> Result<Value, String> {
+    let gid = arg_graph_id(args).ok_or_else(|| "Missing or empty required argument: graph_id".to_string())?;
+    let src = args
+        .and_then(|a| a.get("src"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("folded");
+        .ok_or_else(|| "Missing or empty required argument: src".to_string())?;
+    let dst = args
+        .and_then(|a| a.get("dst"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing or empty required argument: dst".to_string())?;
+    let weighted = args
+        .and_then(|a| a.get("weight"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|w| w.eq_ignore_ascii_case("confidence"));
+    let directed = args
+        .and_then(|a| a.get("directed"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let include_inactive = args
+        .and_then(|a| a.get("include_inactive"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let as_of = parse_as_of_arg(args)?;
 
-    if mode != "folded" && mode != "canonical" {
-        return Err(format!(
-            "Invalid mode '{mode}': expected 'folded' or 'canonical'"
-        ));
-    }
+    let cp = workspace
+        .index
+        .partitions
+        .get(gid)
+        .ok_or_else(|| format!("Unknown graph_id: {gid}"))?;
+    let res = find_shortest_path(
+        &cp.partition,
+        src,
+        dst,
+        PathOptions {
+            weighted,
+            directed,
+            include_inactive,
+            as_of,
+        },
+    );
+    serde_json::to_value(res).map_err(|e| e.to_string())
+}
 
-    let sdata = store
-        .slugs
-        .get(slug)
-        .ok_or_else(|| format!("Unknown graph slug: {slug}"))?;
-
-    let mdata = if mode == "canonical" {
-        &sdata.canonical
-    } else {
-        &sdata.folded
-    };
-
-    let center_rec = mdata
-        .records
-        .get(node_id)
-        .ok_or_else(|| format!("Unknown node_id '{node_id}' in graph '{slug}' ({mode})"))?;
-
-    if center_rec.record_type != "node" {
-        return Err(format!(
-            "Record '{node_id}' in graph '{slug}' is a '{}', not a node",
-            center_rec.record_type
-        ));
-    }
-
-    let mut visited: HashMap<String, usize> = HashMap::new();
-    let mut edge_id_set: HashSet<String> = HashSet::new();
-
-    if let Some(ref csr) = mdata.csr_topology {
-        if let Some(start_idx) = csr.node_index(node_id) {
-            let num_nodes = csr.node_ids.len();
-            let mut dists = vec![usize::MAX; num_nodes];
-            dists[start_idx as usize] = 0;
-            let mut queue = VecDeque::new();
-            queue.push_back(start_idx);
-            let mut seen_nodes = vec![start_idx];
-
-            while let Some(cur) = queue.pop_front() {
-                let d = dists[cur as usize];
-                if d >= hops {
-                    continue;
-                }
-                for (nxt, _eidx) in csr.incident_entries(cur) {
-                    if dists[nxt as usize] == usize::MAX {
-                        dists[nxt as usize] = d + 1;
-                        seen_nodes.push(nxt);
-                        queue.push_back(nxt);
-                    }
-                }
-            }
-
-            for &u in &seen_nodes {
-                if let Some(nid) = csr.node_id(u) {
-                    visited.insert(nid.to_string(), dists[u as usize]);
-                }
-                for (v, eidx) in csr.incident_entries(u) {
-                    if dists[v as usize] != usize::MAX {
-                        if let Some(eid) = csr.edge_id(eidx) {
-                            edge_id_set.insert(eid.to_string());
-                        }
-                    }
-                }
-            }
-        } else {
-            visited.insert(node_id.to_string(), 0);
-        }
-    } else {
-        visited.insert(node_id.to_string(), 0);
-        let mut queue = VecDeque::new();
-        queue.push_back((node_id.to_string(), 0usize));
-
-        while let Some((cur, dist)) = queue.pop_front() {
-            if dist >= hops {
-                continue;
-            }
-            if let Some(edges) = mdata.incident_edges.get(cur.as_str()) {
-                for edge in edges {
-                    let nxt = edge.other_id.as_str();
-                    if !visited.contains_key(nxt) {
-                        visited.insert(nxt.to_string(), dist + 1);
-                        queue.push_back((nxt.to_string(), dist + 1));
-                    }
-                }
-            }
-        }
-
-        for nid in visited.keys() {
-            if let Some(edges) = mdata.incident_edges.get(nid.as_str()) {
-                for edge in edges {
-                    if visited.contains_key(edge.src.as_str())
-                        && visited.contains_key(edge.dst.as_str())
-                    {
-                        edge_id_set.insert(edge.id.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    let mut node_ids: Vec<String> = visited.keys().cloned().collect();
-    node_ids.sort();
-
-    let mut nodes = Vec::with_capacity(node_ids.len());
-    for nid in &node_ids {
-        let dist = visited.get(nid).copied().unwrap_or(0);
-        if let Some(rec) = mdata.records.get(nid.as_str()) {
-            let record_map = mdata.resolve_record_map(rec);
-            let summary = record_map
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            nodes.push(json!({
-                "id": rec.record_id,
-                "node_type": rec.node_type,
-                "label": rec.label,
-                "summary": summary,
-                "status": rec.status,
-                "polarity": rec.polarity,
-                "confidence": rec.confidence,
-                "evidence_tier": rec.evidence_tier,
-                "delta_state": rec.delta_state,
-                "distance": dist,
-            }));
-        }
-    }
-
-    let mut edge_ids: Vec<String> = edge_id_set.into_iter().collect();
-    edge_ids.sort();
-
-    let mut edges = Vec::with_capacity(edge_ids.len());
-    for eid in &edge_ids {
-        if let Some(rec) = mdata.records.get(eid.as_str()) {
-            edges.push(json!({
-                "id": rec.record_id,
-                "src": rec.edge_src,
-                "dst": rec.edge_dst,
-                "rel": rec.edge_rel,
-                "status": rec.status,
-                "polarity": rec.polarity,
-                "confidence": rec.confidence,
-                "evidence_tier": rec.evidence_tier,
-                "delta_state": rec.delta_state,
-            }));
-        }
-    }
-
-    Ok(json!({
-        "slug": slug,
-        "mode": mode,
-        "center": node_id,
-        "hops": hops,
-        "node_count": nodes.len(),
-        "edge_count": edges.len(),
-        "nodes": nodes,
-        "edges": edges,
-    }))
+fn tool_get_insights(
+    workspace: &ServedWorkspace,
+    args: Option<&serde_json::Map<String, Value>>,
+) -> Result<Value, String> {
+    let gid = arg_graph_id(args).ok_or_else(|| "Missing or empty required argument: graph_id".to_string())?;
+    let cp = workspace
+        .index
+        .partitions
+        .get(gid)
+        .ok_or_else(|| format!("Unknown graph_id: {gid}"))?;
+    Ok(cp.insights_json.clone())
 }
 
 fn tool_get_conflicts(
-    store: &CompiledStore,
+    workspace: &ServedWorkspace,
     args: Option<&serde_json::Map<String, Value>>,
 ) -> Result<Value, String> {
-    let slug = args
-        .and_then(|a| a.get("slug"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let slugs: Vec<&str> = match slug {
-        Some(s) => {
-            if !store.slugs.contains_key(s) {
-                return Err(format!("Unknown graph slug: {s}"));
+    let gid = arg_graph_id(args);
+    let target_ids: Vec<&str> = match gid {
+        Some(g) => {
+            if !workspace.index.partitions.contains_key(g) {
+                return Err(format!("Unknown graph_id: {g}"));
             }
-            vec![s]
+            vec![g]
         }
-        None => store.slugs.keys().map(String::as_str).collect(),
+        None => workspace
+            .index
+            .partitions
+            .keys()
+            .map(String::as_str)
+            .collect(),
     };
 
     let mut conflicts = Vec::new();
-    let mut rule_truth_findings = Vec::new();
+    let mut automated_issues = Vec::new();
+    let mut drift_findings = Vec::new();
 
-    for s in slugs {
-        let Some(sdata) = store.slugs.get(s) else {
+    for g in target_ids {
+        let Some(cp) = workspace.index.partitions.get(g) else {
             continue;
         };
-        let mut recs: Vec<_> = sdata
-            .folded
-            .records
-            .values()
-            .filter(|r| r.record_type == "conflict")
-            .filter(|r| r.status.as_deref().unwrap_or("open") == "open")
-            .collect();
-        recs.sort_by(|a, b| a.record_id.cmp(&b.record_id));
-
-        for rec in recs {
-            conflicts.push(json!({
-                "graph_id": s,
-                "record_id": rec.record_id,
-                "status": rec.status.as_deref().unwrap_or("open"),
-                "delta_state": rec.delta_state,
-                "origin_file": rec.origin_file,
-                "origin_line": rec.origin_line,
-                "record": *rec.record,
+        let part = &cp.partition;
+        for ci in 0..part.conflicts.len() {
+            let status = part.conflicts.status[ci].as_str();
+            if status == "open" {
+                let cid = part.conflict_id(ci as u32);
+                let map = part.slab.get_json_map(part.conflicts.payload[ci]);
+                conflicts.push(json!({
+                    "graph_id": g,
+                    "record_id": cid,
+                    "status": status,
+                    "kind": part.conflicts.kind[ci].as_str(),
+                    "origin_file": part.interner.resolve(part.conflicts.origin_file[ci]),
+                    "origin_line": part.conflicts.origin_line[ci],
+                    "record": Value::Object(map),
+                }));
+            }
+        }
+        let ep = &cp.analytics.epistemic;
+        for issue in ep
+            .opposing_polarity_pairs
+            .iter()
+            .chain(ep.unflagged_contradicts.iter())
+            .chain(ep.supersession_issues.iter())
+            .chain(ep.calibration_anomalies.iter())
+        {
+            automated_issues.push(json!({
+                "graph_id": g,
+                "kind": issue.kind,
+                "severity": issue.severity,
+                "message": issue.message,
+                "target_ids": issue.target_ids,
             }));
         }
-
-        for finding in &sdata.folded.audit_findings {
-            let code = finding
-                .get("code")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if code == "index_drift" || code.contains("RULE_TRUTH") {
-                rule_truth_findings.push(finding.clone());
+        for cycle in &ep.causal_cycles {
+            automated_issues.push(json!({
+                "graph_id": g,
+                "kind": "causal_cycle",
+                "severity": "warn",
+                "message": format!("Causal cycle detected: {}", cycle.join(" -> ")),
+                "target_ids": cycle,
+            }));
+        }
+        for f in &cp.diagnostics_findings {
+            let code = f["code"].as_str().unwrap_or("");
+            if code == "index_drift" || code.contains("contradiction") {
+                drift_findings.push(f.clone());
             }
         }
     }
 
-    if slug.is_none() {
-        for finding in &store.repo_audit.1 {
-            let code = finding
-                .get("code")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if code == "index_drift" || code.contains("RULE_TRUTH") {
-                rule_truth_findings.push(finding.clone());
+    if gid.is_none() {
+        for f in &workspace.index.workspace_diagnostics_findings {
+            let code = f["code"].as_str().unwrap_or("");
+            if code == "index_drift" {
+                drift_findings.push(f.clone());
             }
         }
     }
 
     Ok(json!({
-        "slug": slug,
+        "graph_id": gid,
         "conflict_count": conflicts.len(),
         "conflicts": conflicts,
-        "rule_truth_finding_count": rule_truth_findings.len(),
-        "rule_truth_findings": rule_truth_findings,
+        "automated_issue_count": automated_issues.len(),
+        "automated_issues": automated_issues,
+        "drift_finding_count": drift_findings.len(),
+        "drift_findings": drift_findings,
     }))
 }
 
 fn tool_get_audit(
-    store: &CompiledStore,
+    workspace: &ServedWorkspace,
     args: Option<&serde_json::Map<String, Value>>,
 ) -> Result<Value, String> {
-    let slug = args
-        .and_then(|a| a.get("slug"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    if let Some(s) = slug {
-        if !store.slugs.contains_key(s) {
-            return Err(format!("Unknown graph slug: {s}"));
-        }
-    }
-
-    Ok(store.get_audit(slug, "folded"))
-}
-
-fn tool_validate_delta(
-    store: &CompiledStore,
-    args: Option<&serde_json::Map<String, Value>>,
-) -> Result<Value, String> {
-    let slug = args
-        .and_then(|a| a.get("slug"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Missing or empty required argument: slug".to_string())?;
-
-    if !store.slugs.contains_key(slug) {
-        return Err(format!("Unknown graph slug: {slug}"));
-    }
-
-    let ops = args
-        .and_then(|a| a.get("operations"))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .ok_or_else(|| "Missing required argument: operations (must be an array)".to_string())?;
-
-    let actor = match args
-        .and_then(|a| a.get("actor"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        None | Some("user") => DeltaActor::User,
-        Some("gemini") => DeltaActor::Gemini,
-        Some("script") => DeltaActor::Script,
-        Some(other) => {
-            return Err(format!(
-                "Invalid actor '{other}': expected 'user', 'gemini', or 'script'"
-            ));
-        }
-    };
-
-    let source_chat = args
-        .and_then(|a| a.get("source_chat"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("knowgraph-mcp:validate_delta")
-        .to_string();
-
-    let summary = args
-        .and_then(|a| a.get("summary"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("MCP dry-run delta validation")
-        .to_string();
-
-    let auto_canonicalize_symmetric = args
-        .and_then(|a| a.get("auto_canonicalize_symmetric"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-
-    let draft = DeltaDraftRequest {
-        target_graph: slug.to_string(),
-        actor,
-        source_chat,
-        summary,
-        ops,
-        auto_canonicalize_symmetric,
-    };
-
-    let mut preview = validate_and_preview_delta(&draft, store);
-    if let Some(obj) = preview.as_object_mut() {
-        obj.insert("dry_run".to_string(), json!(true));
-        obj.insert("read_only".to_string(), json!(true));
-    }
-    Ok(preview)
+    let gid = arg_graph_id(args);
+    workspace
+        .index
+        .diagnostics_for(gid)
+        .ok_or_else(|| format!("Unknown graph_id: {}", gid.unwrap_or("")))
 }
