@@ -2,8 +2,8 @@
 
 - **Document Version:** `4.0.0` (Post-`v3.0.0` GA Roadmap — Executed)
 - **Date:** 2026-12-29
-- **Status:** `[COMPLETED — WS-4.1–4.8 & WS-4.4 SHIPPED (v4.0.0–v4.4.0)]`
-- **Versioning Governance:** Follows **Semantic Versioning 2.0.0 + Conventional Commits 1.0.0** established at `v3.0.0` GA. **Starting with `v4.4.0`, Workstream IDs are tied 1:1 to their target SemVer release version** (e.g., `WS-4.4` → `v4.4.0`, `WS-4.4.1` → `v4.4.1`, `WS-5.0` → `v5.0.0`).
+- **Status:** `[IN PROGRESS — WS-4.1–4.8 & WS-4.4 SHIPPED (v4.0.0–v4.4.0); WS-4.5 PLANNED FOR v4.5.0–v4.5.2]`
+- **Versioning Governance:** Follows **Semantic Versioning 2.0.0 + Conventional Commits 1.0.0** established at `v3.0.0` GA. **Starting with `v4.4.0`, Workstream IDs are tied 1:1 to their target SemVer release version** (e.g., `WS-4.4` → `v4.4.0`, `WS-4.5.0` → `v4.5.0`, `WS-4.5.1` → `v4.5.1`, `WS-4.5.2` → `v4.5.2`, `WS-5.0` → `v5.0.0`).
 - **Inputs:**
   - Master Combined Ledger: [`docs/red-team-remediations-combined.md`](./red-team-remediations-combined.md)
   - Pre-Release Gate: [`docs/implementation-plan-v3-prerelease.md`](./implementation-plan-v3-prerelease.md)
@@ -13,7 +13,7 @@
 
 ## 0. Scope & Strategic Theme
 
-`v4.0.0` prioritizes the **complete removal of the legacy Python stack** as **P0 (`WS-4.1`, expedited immediately after `v3.0.0` GA)** to eliminate dual-runtime maintenance drag and Python supply-chain overhead (including the temporary `orjson` `PYSEC-2026-4403..4406` `pip-audit` waiver in `.github/workflows/ci.yml`), followed by every **Low-priority** hardening item (`REM-030` – `REM-037`), the **non-critical heavy lifts** intentionally deferred from the `v3.0.0` release gate (`REM-012b`, `REM-014b`, `REM-016`, `REM-018`, `REM-028`, `REM-029`), **single-page, fully size-adaptive UI/UX (`WS-4.6`)**, **client-side state & source session persistence (`WS-4.7` → `v4.2.1`)**, **multi-source graph loading (`WS-4.8` → `v4.3.0`)**, and **visual alignment polish + adaptive Light/Dark/System theming (`WS-4.4` → `v4.4.0`)**.
+`v4.0.0` prioritizes the **complete removal of the legacy Python stack** as **P0 (`WS-4.1`, expedited immediately after `v3.0.0` GA)** to eliminate dual-runtime maintenance drag and Python supply-chain overhead (including the temporary `orjson` `PYSEC-2026-4403..4406` `pip-audit` waiver in `.github/workflows/ci.yml`), followed by every **Low-priority** hardening item (`REM-030` – `REM-037`), the **non-critical heavy lifts** intentionally deferred from the `v3.0.0` release gate (`REM-012b`, `REM-014b`, `REM-016`, `REM-018`, `REM-028`, `REM-029`), **single-page, fully size-adaptive UI/UX (`WS-4.6`)**, **client-side state & source session persistence (`WS-4.7` → `v4.2.1`)**, **multi-source graph loading (`WS-4.8` → `v4.3.0`)**, **visual alignment polish + adaptive Light/Dark/System theming (`WS-4.4` → `v4.4.0`)**, and **navigation consolidation into 3 unified workspaces (`WS-4.5.0` – `WS-4.5.2` → `v4.5.0` – `v4.5.2`)**.
 
 ### Release-Train & Priority Order (Python Removal First)
 Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x` workstreams operate on a clean, single-runtime Rust + static `web/` repository with zero Python dependencies, zero `uv`/`pip-audit`/`pytest` CI jobs, and zero cross-runtime parity drag:
@@ -24,11 +24,14 @@ Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x
 | **P1** | **WS-4.2** *(Done)* | Automated Conventional Releases, Supply-Chain & Operational Polish (Rust-Only) | `REM-030`, `REM-031`, `REM-032`, `REM-037` | `feat` / `chore` | `v4.0.0` / `v4.1.0` |
 | **P2** | **WS-4.3** *(Done)* | Scale Engine v4 (`SearchIndex` Partitioning, Cold-Store FTS5 & CSR Analytics) | `REM-012b`, `REM-016` | `perf` / `feat` | `v4.1.0` |
 | **P2** | **WS-4.4 (Legacy)** *(Done)* | True Browser WASM Local Mode (`knowgraph-core` → `wasm32`) | `REM-014b`, `REM-037` | `feat` | `v4.1.0` |
-| **P3** | **WS-4.5** *(Done)* | Next-Gen Frontend UX (WebGL Visual Parity, Virtualized Table) & Headless Browser E2E | `REM-029`, `REM-033`, `REM-037` | `feat` / `test` | `v4.1.0` / `v4.2.0` |
+| **P3** | **WS-4.5 (Legacy)** *(Done)* | Next-Gen Frontend UX (WebGL Visual Parity, Virtualized Table) & Headless Browser E2E | `REM-029`, `REM-033`, `REM-037` | `feat` / `test` | `v4.1.0` / `v4.2.0` |
 | **P3** | **WS-4.6** *(Done)* | Single-Page, Fully Size-Adaptive & Orientation-Aware UI/UX (Phone, Tablet, Foldable, Desktop) | `UX-4.6` | `feat` | `v4.2.0` |
 | **P3** | **WS-4.7** *(Done)* | Client-Side State, Local Handle & Source Session Persistence (`localStorage` + `IndexedDB`) | `UX-4.7` | `fix` / `chore` | `v4.2.1` |
 | **P3** | **WS-4.8** *(Done)* | Multi-Source Graph Loader (GitHub Repo, Local Directory, ZIP Archive, File Upload & Google Drive) | `UX-4.8` | `feat` | `v4.3.0` |
-| **P3** | **WS-4.4 (`v4.4.0`)** *(Done)* | **Visual Alignment & Sizing Audit + Adaptive Light/Dark/System Theming** | `UX-4.4.0` | `feat` / `fix` | **`v4.4.0`** |
+| **P3** | **WS-4.4 (`v4.4.0`)** *(Done)* | Visual Alignment & Sizing Audit + Adaptive Light/Dark/System Theming | `UX-4.4.0` | `feat` / `fix` | `v4.4.0` |
+| **P3 (Next)** | **WS-4.5.0 (`v4.5.0`)** | **Unified Graph View (Meta-Graph + Big Image + Subgraph) with In-Canvas Mode Switcher** | `UX-4.5.0` | `feat` | **`v4.5.0`** |
+| **P3 (Next)** | **WS-4.5.1 (`v4.5.1`)** | **Unified Data Workspace (Table + Audit + Schema) with Sub-Tab Bar** | `UX-4.5.1` | `feat` (`Release-As: 4.5.1`) | **`v4.5.1`** |
+| **P3 (Next)** | **WS-4.5.2 (`v4.5.2`)** | **Archive Consolidation into Delta Studio** | `UX-4.5.2` | `feat` (`Release-As: 4.5.2`) | **`v4.5.2`** |
 
 ```mermaid
 flowchart LR
@@ -36,11 +39,14 @@ flowchart LR
     WS41 --> WS42["WS-4.2: release-please,<br/>Docker Digests & Polish"]
     WS41 --> WS43["WS-4.3: Per-Slug SearchIndex,<br/>Cold-Store FTS5 & CSR"]
     WS41 --> WS44["WS-4.4 (Legacy): True wasm-bindgen<br/>Browser Local Mode"]
-    WS41 --> WS45["WS-4.5: Full WebGL UX,<br/>Virtualized Table & Playwright"]
+    WS41 --> WS45["WS-4.5 (Legacy): Full WebGL UX,<br/>Virtualized Table & Playwright"]
     WS45 --> WS46["WS-4.6: Size-Adaptive Single-Page UI<br/>& Delta Studio Consolidation → v4.2.0"]
     WS46 --> WS47["WS-4.7: Client State & Source<br/>Session Persistence → v4.2.1"]
     WS47 --> WS48["WS-4.8: Multi-Source Graph Loader<br/>(GitHub, Local, ZIP, Files, GDrive) → v4.3.0"]
     WS48 --> WS440["WS-4.4 (v4.4.0): Visual Alignment Polish<br/>& Light/Dark/System Theming → v4.4.0"]
+    WS440 --> WS450["WS-4.5.0 (v4.5.0): Unified Graph View<br/>(Meta + Big Image + Subgraph) → v4.5.0"]
+    WS450 --> WS451["WS-4.5.1 (v4.5.1): Unified Data Tab<br/>(Table + Audit + Schema) → v4.5.1"]
+    WS451 --> WS452["WS-4.5.2 (v4.5.2): Archive inside<br/>Delta Studio → v4.5.2"]
 ```
 
 ---
@@ -311,6 +317,100 @@ flowchart LR
   3. **State persistence & zero-flash init:** Persist the selected theme preference (`"system"` default, `"light"`, or `"dark"`) in `localStorage` via `web/js/persistence.js` and apply it immediately on startup to avoid theme flicker.
   4. **Canvas & renderer theme parity:** Update Cytoscape.js (`canvas.js`) and WebGL (`canvas_webgl.js`, including 2D label overlay, node/edge colors, selection halos, and Delta Studio preview highlights) to react live when the active theme or OS color scheme changes, maintaining legible contrast in both Light and Dark modes.
 - **DoD:** App defaults to matching the device's system light/dark setting, updates live on OS theme change, lets users cycle `System → Light → Dark` via the compact top-right icon button with persistence across reloads, and renders both DOM UI and graph canvases cleanly in both themes — verified in headless Chrome E2E.
+
+---
+
+## Workstream 4.5 (Releases `v4.5.0` – `v4.5.2`) — Navigation Consolidation & Unified Workspaces (`UX-4.5`)
+
+> **Strict 1:1 Release Alignment:** Each sub-workstream below is implemented, verified, and released as its **own separate SemVer release** (`WS-4.5.0` → `v4.5.0`, `WS-4.5.1` → `v4.5.1`, `WS-4.5.2` → `v4.5.2`). Use `Release-As: 4.5.1` and `Release-As: 4.5.2` commit footers when landing `WS-4.5.1` and `WS-4.5.2` so `release-please` cuts exact patch-aligned releases without skipping to `v4.6.0`.
+>
+> **Strategic UX Goal:** Collapse the topbar `.nav-tabs` (`#main-nav`) from **8 fragmented tabs** (`Meta-Graph`, `Big Image`, `Subgraph`, `Table`, `Audit`, `Schema`, `Archive`, `Delta Studio`) down to **3 cohesive, high-signal workspaces**:
+> 1. **Graph** (Meta-Graph + Big Image + Subgraph) — `WS-4.5.0` (`v4.5.0`)
+> 2. **Data** (Table + Audit + Schema) — `WS-4.5.1` (`v4.5.1`)
+> 3. **Delta Studio** (Draft & Deltas + Archive) — `WS-4.5.2` (`v4.5.2`)
+
+### Sub-Workstream `4.5.0` (Release `v4.5.0`) — Unified Graph View & In-Canvas Mode Switcher (`UX-4.5.0`)
+- **Targets:** `web/index.html`, `web/css/styles.css`, `web/js/state.js`, `web/js/main.js`, `web/js/canvas.js`, `web/js/inspector.js`, `web/js/persistence.js`, `tests/e2e/run.mjs`
+- **UX Architecture & Design:**
+  - Replace the three separate topbar tabs (`Meta-Graph`, `Big Image`, `Subgraph`) in `#main-nav` with a single **`Graph`** topbar tab (`data-view="graph-workspace"` or primary `data-view="meta"` alias).
+  - Add a sleek, translucent **floating segmented pill switcher** (`#canvas-mode-switcher`, `role="tablist"`, `aria-label="Graph visualization level"`) anchored in the **top-right corner of `#canvas-stage`** (positioned cleanly above/beside `#canvas-hud` and `#canvas-truncation-hud` with zero overlap across desktop, tablet, and phone viewports):
+    - **Segment 1 — `Meta-Graph`** (`data-graph-mode="meta"`): Level 0 cross-graph hub overview.
+    - **Segment 2 — `Big Image`** (`data-graph-mode="overview"`): Level 1 full-graph cluster/overview canvas.
+    - **Segment 3 — `Subgraph`** (`data-graph-mode="graph"`, `id="graph-mode-subgraph-btn"`): Level 2 focused subgraph canvas. Remains `disabled` with an explanatory `title` tooltip (`"Select a cluster or node subgraph first"`) until a subgraph is active; when active, displays a compact indicator dot or truncated subgraph label in its tooltip so users immediately know they can toggle back to their active subgraph.
+  - **Smart Context Preservation:**
+    - Switching away from `Graph` (e.g., to `Data` or `Delta Studio`) and returning to `Graph` automatically restores the user's last active `graphMode` (`meta` | `overview` | `graph`) rather than resetting to `meta`.
+    - Clicking `#brand-home` still jumps directly to `Graph` → `Meta-Graph` (Level 0).
+    - Double-clicking a meta-hub node or clicking `Open Subgraph` in `#right-inspector` automatically switches to the `Graph` tab and activates the corresponding `overview` or `graph` segment in `#canvas-mode-switcher`.
+- **Granular Implementation Checklist:**
+  1. **HTML (`web/index.html`):**
+     - Collapse the 3 graph `<button class="nav-btn">` elements in `#main-nav` into a single `<button class="nav-btn active" role="tab" aria-selected="true" data-view="graph-view" id="nav-graph-workspace-btn">Graph</button>`.
+     - Inside `#canvas-stage`, add `<div class="canvas-mode-switcher" id="canvas-mode-switcher" role="tablist" aria-label="Graph view mode">` containing the 3 segmented buttons (`Meta-Graph`, `Big Image`, `Subgraph`).
+  2. **CSS (`web/css/styles.css`):**
+     - Style `.canvas-mode-switcher` as a compact floating glass/surface pill (`position: absolute; top: 10px; right: 10px; z-index: 12;`) using existing theme tokens (`--hud-bg`, `--border-subtle`, `--shadow-sm`, `--accent-tint`) so it adapts seamlessly to Light and Dark themes.
+     - Ensure `#canvas-truncation-hud` (top-center or top-left) and `#canvas-hud` (bottom-left) never collide with `.canvas-mode-switcher` at `1440×900`, `768×1024`, or `390×844` (on narrow phone widths `< 480px`, use compact labels or tighter horizontal padding while preserving `@media (pointer: coarse)` touch targets).
+  3. **State, Routing & Persistence (`web/js/state.js`, `web/js/main.js`, `web/js/persistence.js`):**
+     - Track `state.graphMode` (`"meta"` | `"overview"` | `"graph"`) alongside `state.view` so internal canvas rendering (`meta`, `overview`, `graph`) stays clean and decoupled.
+     - Preserve **100% backward compatibility** for URL hashes (`#view=meta`, `#view=overview`, `#view=graph`) and previously saved `localStorage` views by mapping them onto the `Graph` workspace + corresponding `graphMode`.
+     - Add keyboard navigation (`ArrowLeft`/`ArrowRight` inside `role="tablist"` on `#canvas-mode-switcher`) and update `aria-selected` on both the topbar `Graph` tab and the active mode segment.
+  4. **E2E Verification (`tests/e2e/run.mjs`):**
+     - Update existing tab navigation selectors to use the unified `Graph` tab + `#canvas-mode-switcher`.
+     - Add dedicated E2E assertions verifying: (a) topbar has 1 `Graph` tab instead of 3, (b) `#canvas-mode-switcher` switches between `Meta-Graph`, `Big Image`, and `Subgraph` with zero HUD overlap across desktop/tablet/phone, (c) `Subgraph` segment enables when a subgraph is opened, and (d) returning to `Graph` restores the last active `graphMode` and persists across reload.
+- **DoD (`v4.5.0`):** Topbar graph navigation is unified into a single `Graph` tab with an in-canvas top-right mode switcher (`Meta-Graph` | `Big Image` | `Subgraph`), Light/Dark theme parity, zero HUD overlap on all viewports, full hash/persistence backward compatibility, and passing `just check`, `just test`, and `just e2e`.
+
+---
+
+### Sub-Workstream `4.5.1` (Release `v4.5.1`) — Unified Data Workspace (Table + Audit + Schema) (`UX-4.5.1`)
+- **Targets:** `web/index.html`, `web/css/styles.css`, `web/js/state.js`, `web/js/main.js`, `web/js/views.js`, `web/js/persistence.js`, `tests/e2e/run.mjs`
+- **UX Architecture & Design:**
+  - Replace the three separate topbar tabs (`Table`, `Audit`, `Schema`) in `#main-nav` with a single **`Data`** topbar tab (`data-view="data"`).
+  - Render a sticky, compact **workspace sub-tab header** (`#data-subtab-bar`, `role="tablist"`, `aria-label="Data views"`) at the top of the Data workspace panel with 3 segments:
+    - **`Table`** (`data-data-subtab="table"`): Virtualized entities/edges table with row count badge (e.g., `Table (142)`).
+    - **`Audit`** (`data-data-subtab="audit"`): Hygiene audit & conflict diagnostics with a dynamic severity/issue count pill (highlighted when open conflicts/warnings > 0).
+    - **`Schema`** (`data-data-subtab="schema"`): Schema `v1.2.0` types, predicates, and constraints reference.
+  - **Smart Context Preservation:**
+    - Switching away from `Data` and back restores `state.dataSubtab` (`"table"` | `"audit"` | `"schema"`).
+    - Clicking an audit alert or KPI shortcut that targets `Audit` or `Table` automatically activates the `Data` workspace and selects the matching sub-tab.
+- **Granular Implementation Checklist:**
+  1. **HTML (`web/index.html`):**
+     - Collapse `Table`, `Audit`, and `Schema` `<button class="nav-btn">` elements in `#main-nav` into a single `<button class="nav-btn" role="tab" aria-selected="false" data-view="data" id="nav-data-btn">Data</button>`.
+     - Add a wrapper/sticky sub-tab bar `#data-subtab-bar` above the `#view-stage` content area (visible only when `state.view === "data"`) with `Table`, `Audit`, and `Schema` buttons and optional count badges (built via `safe_dom.js`, zero `innerHTML`).
+  2. **CSS (`web/css/styles.css`):**
+     - Style `.workspace-subtab-bar` with sticky positioning (`position: sticky; top: 0; z-index: 5;`), subtle bottom border (`var(--border-subtle)`), `var(--panel)` background, and consistent 28px/24px pill height aligned with WS-4.4 sizing tokens.
+     - Ensure virtualized table scroll container height recalculates cleanly below the sticky sub-tab bar with zero double scrollbars or clipped table headers.
+  3. **State, Routing & Persistence (`web/js/state.js`, `web/js/main.js`, `web/js/views.js`, `web/js/persistence.js`):**
+     - Add `state.dataSubtab` (`"table"` | `"audit"` | `"schema"`, default `"table"`) and persist it in `localStorage`.
+     - Map legacy URL hashes (`#view=table`, `#view=audit`, `#view=schema`) and saved views seamlessly to `view: "data"` + the corresponding `dataSubtab`.
+     - Update `Audit` sub-tab badge count whenever a graph loads or switches.
+  4. **E2E Verification (`tests/e2e/run.mjs`):**
+     - Update E2E tests for `Table`, `Audit`, and `Schema` to navigate via the `Data` tab and `#data-subtab-bar`.
+     - Verify sub-tab switching, virtualized table rendering without clipping, `Audit` badge count accuracy, `localStorage` sub-tab persistence across reload, and legacy `#view=audit` / `#view=schema` hash compatibility.
+- **DoD (`v4.5.1`):** `Table`, `Audit`, and `Schema` are consolidated under a single `Data` topbar tab with a sticky sub-tab bar, live count badges, intact virtualized table scrolling, hash/state backward compatibility, and passing `just check`, `just test`, and `just e2e` (released via `Release-As: 4.5.1`).
+
+---
+
+### Sub-Workstream `4.5.2` (Release `v4.5.2`) — Archive Consolidation into Delta Studio (`UX-4.5.2`)
+- **Targets:** `web/index.html`, `web/css/styles.css`, `web/js/state.js`, `web/js/main.js`, `web/js/delta_studio.js`, `web/js/views.js`, `web/js/persistence.js`, `tests/e2e/run.mjs`
+- **UX Architecture & Design:**
+  - Remove the standalone `Archive` tab (`data-view="archive"`) from `#main-nav`, completing the reduction of the topbar to **3 primary tabs**: `Graph`, `Data`, `Delta Studio`.
+  - Integrate **Archive** directly into **Delta Studio** (`web/js/delta_studio.js`) as a dedicated sub-tab / section (`#ds-tab-archive`) alongside the existing Delta Studio tabs (e.g., `Draft & Preview` | `History / Deltas` | `Archive`), uniting active delta authoring with read-only historical archive inspection in one workflow.
+  - **Smart Context Preservation:**
+    - Preserve read-only archive browsing (including path-traversal-guarded `/archive` endpoint in Server Mode and local archive files in Browser Local Mode) with identical filtering, preview, and metadata inspection.
+    - Map legacy `#view=archive` URL hashes and persisted `archive` state directly to `Delta Studio` → `Archive` sub-tab.
+- **Granular Implementation Checklist:**
+  1. **HTML (`web/index.html`):**
+     - Remove `<button class="nav-btn" role="tab" aria-selected="false" data-view="archive">Archive</button>` from `#main-nav`.
+     - Verify `#main-nav` now contains exactly 3 primary tabs: `Graph`, `Data`, `Delta Studio`.
+  2. **Delta Studio Integration (`web/js/delta_studio.js`, `web/js/views.js`):**
+     - Add an `Archive` sub-tab inside Delta Studio's internal tab bar (using `el()` / `replaceChildrenSafe()` from `web/js/safe_dom.js` — zero `innerHTML`).
+     - Move or invoke the existing `renderArchiveView()` renderer inside the Delta Studio `Archive` sub-tab container so archive data loads lazily on sub-tab activation (avoiding unnecessary fetches when only authoring drafts).
+     - Ensure switching between Delta Studio's `Draft` and `Archive` sub-tabs preserves unsaved draft operations in memory/state without data loss.
+  3. **State, Routing & Persistence (`web/js/state.js`, `web/js/main.js`, `web/js/persistence.js`):**
+     - Add `state.deltaStudioTab` (default `"draft"`, supporting `"archive"`) and persist it in `localStorage`.
+     - Remove `"archive"` from top-level `VALID_TOP_VIEWS` while aliasing `#view=archive` → `{ view: "delta-studio", deltaStudioTab: "archive" }`.
+  4. **E2E Verification (`tests/e2e/run.mjs`):**
+     - Verify `#main-nav` has exactly 3 tabs (`Graph`, `Data`, `Delta Studio`) with zero overflow on phone (`390×844`), tablet (`768×1024`), and desktop (`1440×900`).
+     - Verify opening `Delta Studio` → `Archive` sub-tab loads and displays archive entries cleanly, switching back to `Draft` preserves in-progress draft ops, and `#view=archive` deep-link routes to `Delta Studio` → `Archive`.
+- **DoD (`v4.5.2`):** Topbar is streamlined to 3 primary tabs (`Graph`, `Data`, `Delta Studio`), `Archive` lives cleanly inside Delta Studio with lazy loading and draft preservation, legacy `#view=archive` links work, and `just check`, `just test`, and `just e2e` all pass (released via `Release-As: 4.5.2`).
 
 ---
 
