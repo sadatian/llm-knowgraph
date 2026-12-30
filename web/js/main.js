@@ -1405,8 +1405,10 @@ async function bootstrap() {
         ? "Google Drive sign-in was cancelled."
         : "Google Drive sign-in failed. Please try again.";
     await openGDriveModal({ errorMessage: msg });
-  } else if (openPickerOnLoad || health.status === "auth_required") {
+  } else if (openPickerOnLoad) {
     await openGDriveModal();
+  } else if (health.status === "auth_required") {
+    openSourcesModal();
   }
 }
 
