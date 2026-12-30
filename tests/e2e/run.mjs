@@ -1168,6 +1168,177 @@ async function runSuite() {
       assert.equal(resetState.hideInactiveChecked, false, "Filter checkbox should reset to unchecked");
     });
 
+    // Test 9: Multi-Source Graph Loader (Sources modal + ZIP archive & file-map WASM compilation)
+    await runTest("9. Multi-Source Graph Loader (Sources modal + ZIP & file-map WASM)", async () => {
+      // 1. Open #sources-dialog via #btn-open-sources, check bounds & zero overflow, then close it
+      const modalCheck = await cdp.evalJs(`(() => {
+        const btn = document.getElementById("btn-open-sources");
+        const dlg = document.getElementById("sources-dialog");
+        if (!btn || !dlg) return { ok: false, reason: "missing elements" };
+        btn.click();
+        const isOpen = Boolean(dlg.open);
+        const r = dlg.getBoundingClientRect();
+        const scrollW = document.documentElement.scrollWidth;
+        const clientW = document.documentElement.clientWidth;
+        document.getElementById("sources-close-btn")?.click();
+        const closedAfter = !dlg.open;
+        return {
+          ok: true,
+          isOpen,
+          closedAfter,
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+          scrollW,
+          clientW,
+        };
+      })()`);
+      assert.equal(modalCheck.ok, true, `Sources modal elements missing: ${modalCheck.reason || ""}`);
+      assert.equal(modalCheck.isOpen, true, "#sources-dialog should open on #btn-open-sources click");
+      assert.equal(modalCheck.closedAfter, true, "#sources-dialog should close on #sources-close-btn click");
+      assert.ok(
+        modalCheck.scrollW <= modalCheck.clientW + 1,
+        `Sources modal caused horizontal overflow (${modalCheck.scrollW} > ${modalCheck.clientW})`,
+      );
+
+      // 2. Construct a valid uncompressed (STORE) ZIP in-browser, extract via zip_reader.js,
+      //    compile via createLocalModeProviderFromFileMap with zero HTTP requests.
+      if (!fs.existsSync(WASM_PATH) && !REQUIRE_WASM) {
+        return {
+          skip: true,
+          reason: "knowgraph_core_bg.wasm not vendored (modal check passed; run `just wasm` to test ZIP WASM compile)",
+        };
+      }
+
+      const zipResult = await cdp.evalJs(`(async () => {
+        const enc = new TextEncoder();
+        const crcTable = new Uint32Array(256);
+        for (let i = 0; i < 256; i++) {
+          let c = i;
+          for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+          crcTable[i] = c >>> 0;
+        }
+        const crc32 = (bytes) => {
+          let c = 0xffffffff;
+          for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+          return (c ^ 0xffffffff) >>> 0;
+        };
+        const buildStoreZip = (entries) => {
+          const localParts = [];
+          const centralParts = [];
+          let offset = 0;
+          for (const { name, content } of entries) {
+            const nameBytes = enc.encode(name);
+            const dataBytes = enc.encode(content);
+            const crc = crc32(dataBytes);
+            const lh = new Uint8Array(30 + nameBytes.length);
+            const lv = new DataView(lh.buffer);
+            lv.setUint32(0, 0x04034b50, true);
+            lv.setUint16(4, 20, true);
+            lv.setUint16(6, 0, true);
+            lv.setUint16(8, 0, true); // STORE
+            lv.setUint32(14, crc, true);
+            lv.setUint32(18, dataBytes.length, true);
+            lv.setUint32(22, dataBytes.length, true);
+            lv.setUint16(26, nameBytes.length, true);
+            lh.set(nameBytes, 30);
+            localParts.push(lh, dataBytes);
+
+            const ch = new Uint8Array(46 + nameBytes.length);
+            const cv = new DataView(ch.buffer);
+            cv.setUint32(0, 0x02014b50, true);
+            cv.setUint16(4, 20, true);
+            cv.setUint16(6, 20, true);
+            cv.setUint16(10, 0, true); // STORE
+            cv.setUint32(16, crc, true);
+            cv.setUint32(20, dataBytes.length, true);
+            cv.setUint32(24, dataBytes.length, true);
+            cv.setUint16(28, nameBytes.length, true);
+            cv.setUint32(42, offset, true);
+            ch.set(nameBytes, 46);
+            centralParts.push(ch);
+
+            offset += lh.length + dataBytes.length;
+          }
+          const cdOffset = offset;
+          let cdSize = 0;
+          for (const c of centralParts) cdSize += c.length;
+          const eocd = new Uint8Array(22);
+          const ev = new DataView(eocd.buffer);
+          ev.setUint32(0, 0x06054b50, true);
+          ev.setUint16(8, entries.length, true);
+          ev.setUint16(10, entries.length, true);
+          ev.setUint32(12, cdSize, true);
+          ev.setUint32(16, cdOffset, true);
+
+          const total = cdOffset + cdSize + eocd.length;
+          const out = new Uint8Array(total);
+          let pos = 0;
+          for (const p of [...localParts, ...centralParts, eocd]) {
+            out.set(p, pos);
+            pos += p.length;
+          }
+          return out;
+        };
+
+        const indexJson = JSON.stringify({
+          schema_version: "1.0",
+          graphs: [{ slug: "demo", title: "Demo ZIP Graph", file: "graphs/demo.jsonl" }],
+        });
+        const demoJsonl = [
+          JSON.stringify({
+            record_type: "node",
+            id: "n:demo:1",
+            node_type: "concept",
+            label: "ZIP Demo Node",
+            status: "active",
+            properties: {},
+          }),
+        ].join("\\n") + "\\n";
+
+        const zipBytes = buildStoreZip([
+          { name: "index.json", content: indexJson },
+          { name: "graphs/demo.jsonl", content: demoJsonl },
+        ]);
+
+        const { extractZipTextFiles } = await import("/static/js/zip_reader.js");
+        const { createLocalModeProviderFromFileMap } = await import("/static/js/local_fs_adapter.js");
+
+        const origFetch = window.fetch;
+        let httpRequests = 0;
+        window.fetch = (...args) => {
+          const url = String(args[0] || "");
+          if (!url.includes("knowgraph_core")) httpRequests += 1;
+          return origFetch(...args);
+        };
+        try {
+          const fileMap = await extractZipTextFiles(zipBytes.buffer);
+          const provider = await createLocalModeProviderFromFileMap(fileMap, "demo.zip");
+          const meta = provider.meta();
+          const graphCount = Array.isArray(meta?.graphs)
+            ? meta.graphs.length
+            : Array.isArray(meta?.hubs)
+              ? meta.hubs.length
+              : 0;
+          const graph = typeof provider.graph === "function"
+            ? provider.graph("demo", "folded")
+            : provider.skeleton("demo", "folded");
+          return {
+            extractedCount: fileMap instanceof Map ? fileMap.size : Object.keys(fileMap || {}).length,
+            graphCount,
+            nodeCount: Array.isArray(graph?.nodes) ? graph.nodes.length : 0,
+            httpRequests,
+          };
+        } finally {
+          window.fetch = origFetch;
+        }
+      })()`);
+
+      assert.equal(zipResult.extractedCount, 2, "Expected 2 files extracted from STORE ZIP");
+      assert.equal(zipResult.graphCount, 1, "Expected meta to contain 1 compiled graph");
+      assert.ok(zipResult.nodeCount >= 1, `Expected >= 1 node in compiled demo graph, got ${zipResult.nodeCount}`);
+      assert.equal(zipResult.httpRequests, 0, "Expected zero HTTP requests during ZIP WASM compilation");
+    });
+
     const passed = results.filter((r) => r.status === "PASS").length;
     const skipped = results.filter((r) => r.status === "SKIP").length;
     const failed = results.filter((r) => r.status === "FAIL").length;

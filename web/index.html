@@ -42,6 +42,9 @@
         <span>Search all graphs...</span>
         <kbd>Ctrl+K</kbd>
       </button>
+      <button type="button" class="btn btn-sm btn-primary" id="btn-open-sources" title="Load graphs from GitHub, ZIP, local folder, files, Google Drive, or server">
+        Sources
+      </button>
       <button type="button" class="btn btn-sm" id="btn-open-local-folder" title="Open a local knowledge-graphs/ directory strictly read-only in your browser via knowgraph-core WASM">
         Open Local Folder (WASM)
       </button>
@@ -259,6 +262,86 @@
           <button type="button" class="btn btn-xs" id="gdrive-manual-select-btn">Open Folder ID</button>
         </div>
       </div>
+    </div>
+  </dialog>
+
+  <!-- Multi-Source Graph Loader Modal -->
+  <dialog id="sources-dialog" class="gdrive-dialog sources-dialog" closedby="any" aria-labelledby="sources-dialog-title">
+    <div class="gdrive-dialog-header">
+      <h1 id="sources-dialog-title">Graph Sources — Read-Only Loader</h1>
+      <button type="button" class="btn btn-xs" id="sources-close-btn" aria-label="Close Graph Sources dialog">Close</button>
+    </div>
+
+    <div class="gdrive-dialog-body">
+      <div id="sources-status-banner" class="gdrive-banner hidden" role="status" aria-live="polite"></div>
+
+      <section class="source-section" aria-label="Quick Sources">
+        <div class="section-title">Quick Sources</div>
+        <div class="sources-grid">
+          <div class="source-card">
+            <div class="source-card-title">Server Workspace</div>
+            <p class="muted-note">Use the active server-hosted knowledge-graphs directory.</p>
+            <button type="button" class="btn btn-sm" id="src-btn-server">Use Server Workspace</button>
+          </div>
+          <div class="source-card">
+            <div class="source-card-title">Google Drive</div>
+            <p class="muted-note">Browse a read-only Google Drive knowledge-graphs folder.</p>
+            <button type="button" class="btn btn-sm" id="src-btn-gdrive">Open Google Drive</button>
+          </div>
+          <div class="source-card">
+            <div class="source-card-title">Local Folder (FSAPI)</div>
+            <p class="muted-note">Pick a local folder directly in Chrome/Edge via WASM.</p>
+            <button type="button" class="btn btn-sm" id="src-btn-local-dir">Pick Local Folder</button>
+          </div>
+          <div class="source-card">
+            <div class="source-card-title">Local Folder (Browser Fallback)</div>
+            <p class="muted-note">Compatible with Firefox/Safari via directory file input.</p>
+            <label for="src-input-webkitdir" class="btn btn-sm source-file-label">Choose Folder...</label>
+            <input type="file" id="src-input-webkitdir" webkitdirectory multiple class="hidden" />
+          </div>
+        </div>
+      </section>
+
+      <section class="source-section" aria-label="Upload ZIP or JSONL Files">
+        <div class="section-title">Upload ZIP Archive or .jsonl Files (WASM, Browser-Only)</div>
+        <div id="src-drop-zone" class="drop-zone" tabindex="0" role="region" aria-label="Drop a .zip archive or .jsonl/.json files here">
+          <div class="drop-zone-title">Drop a <code>.zip</code> archive or <code>.jsonl</code> / <code>.json</code> files here</div>
+          <div class="muted-note">Compiled strictly read-only in your browser with zero server uploads.</div>
+          <div class="btn-row drop-zone-actions">
+            <label for="src-input-zip" class="btn btn-sm btn-primary source-file-label">Select .zip Archive</label>
+            <label for="src-input-files" class="btn btn-sm source-file-label">Select .jsonl / .json Files</label>
+          </div>
+          <input type="file" id="src-input-zip" accept=".zip" class="hidden" />
+          <input type="file" id="src-input-files" multiple accept=".jsonl,.json" class="hidden" />
+        </div>
+      </section>
+
+      <section class="source-section" aria-label="GitHub Repository">
+        <div class="section-title">GitHub Repository (Read-Only, WASM)</div>
+        <form id="src-github-form" class="source-card source-github-card">
+          <div class="source-form-grid">
+            <label class="source-field">
+              <span class="source-field-label">Repository (<code>owner/repo</code>)</span>
+              <input type="text" id="src-gh-repo" class="text-input" placeholder="owner/repo" autocomplete="off" required />
+            </label>
+            <label class="source-field">
+              <span class="source-field-label">Branch / Ref</span>
+              <input type="text" id="src-gh-branch" class="text-input" value="main" placeholder="main" autocomplete="off" />
+            </label>
+            <label class="source-field">
+              <span class="source-field-label">Subdirectory (optional)</span>
+              <input type="text" id="src-gh-path" class="text-input" placeholder="knowledge-graphs" autocomplete="off" />
+            </label>
+            <label class="source-field">
+              <span class="source-field-label">GitHub Token (optional, in-memory only)</span>
+              <input type="password" id="src-gh-token" class="text-input" placeholder="ghp_... (for private repos or higher rate limits)" autocomplete="off" />
+            </label>
+          </div>
+          <div class="btn-row">
+            <button type="submit" class="btn btn-sm btn-primary" id="src-btn-gh-load">Load from GitHub</button>
+          </div>
+        </form>
+      </section>
     </div>
   </dialog>
 </body>

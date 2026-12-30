@@ -1,6 +1,6 @@
-# knowgraph-app (`v4.2.0`)
+# knowgraph-app (`v4.3.0`)
 
-[![Release v4.2.0](https://img.shields.io/badge/release-v4.2.0-6366f1.svg)](https://github.com/sadatian/llm-knowgraph/releases/tag/v4.2.0)
+[![Release v4.3.0](https://img.shields.io/badge/release-v4.3.0-6366f1.svg)](https://github.com/sadatian/llm-knowgraph/releases/tag/v4.3.0)
 [![Rust knowgraph-rs](https://img.shields.io/badge/Rust-knowgraph--rs-dea584.svg)](#3-rust-deployment-knowgraph-rs-canonical)
 [![Rust](https://img.shields.io/badge/rust-1.80%2B-dea584.svg)](https://www.rust-lang.org/)
 [![Schema v1.2.0](https://img.shields.io/badge/schema-v1.2.0-0ea5e9.svg)](#expected-data-store-layout)
@@ -149,7 +149,7 @@ Alternatively, double-click `scripts\run-windows.bat` to launch immediately with
 
 ### Docker & Docker Compose
 
-`docker-compose.yml` builds the canonical distroless Rust image (`Dockerfile`, tagged `knowgraph-app:4.2.0`):
+`docker-compose.yml` builds the canonical distroless Rust image (`Dockerfile`, tagged `knowgraph-app:4.3.0`):
 
 ```bash
 # Local folder mounted strictly read-only (:ro)
@@ -418,6 +418,7 @@ The single-page UI (`web/`, served at `/` with assets under `/static/`) uses pla
 - **Views:** `Meta-Graph` · `Big Image` · `Subgraph` · `Table` · `Audit` · `Schema` · `Archive` · `Delta Studio` *(unified home for Live Deltas, Materialization Mode, Time-Travel Scrubber, and Schema v1.2.0 Draft Composer)*
 - **Size-Adaptive & Guided UX:** Single-page, orientation-aware layout adapting seamlessly across phones (portrait & short-height landscape), tablets (portrait drawers & landscape collapsible panels), and desktops with zero reloads, multi-touch WebGL pinch/pan, safe-area insets, and a by-default collapsed `ⓘ` guide block on every tab.
 - **Client State & Source Session Persistence:** Automatically saves non-sensitive UI preferences (active view, graph, layout, renderer, filters) in `localStorage`, caches Browser Local Folder handles in `IndexedDB` for silent/1-click reconnect, and auto-restores your last Google Drive folder when your HttpOnly OAuth session cookie is active (with a one-click **Reset Saved State** control in the sidebar).
+- **Multi-Source Graph Loader (`Sources` modal):** Load strictly read-only knowledge graphs from **Server Workspace**, **Google Drive** (OAuth2 PKCE), **Local Directory** (File System Access API or `<input webkitdirectory>` fallback), **ZIP Archive Upload** (zero-dependency client-side extraction via `DecompressionStream`), **GitHub Repository** (`owner/repo` + branch + subpath, with optional in-memory PAT for private repos), or **Direct `.jsonl` / JSON File Upload & Drag-and-Drop** — all compiled in-browser via `knowgraph-core` WASM with zero CDN dependencies.
 - **UX Optimizations:** `150 ms` hover-intent prefetch with client-side LRU cache, LOD label culling on zoom, virtualized Table Explorer, URL hash deep-linking (`#/graph/<slug>?node=<id>`), and live cache telemetry pill in the top bar.
 
 | Shortcut | Action |
@@ -434,7 +435,7 @@ The single-page UI (`web/`, served at `/` with assets under `/static/`) uses pla
 ```text
 llm-knowgraph/
 ├── rust/                           # Canonical Rust Cargo workspace
-│   ├── Cargo.toml                  # [workspace.package] version = "4.2.0"
+│   ├── Cargo.toml                  # [workspace.package] version = "4.3.0"
 │   ├── knowgraph-core/             # Pure-Rust models, compiler/* (fold/layout/audit/search), delta_studio
 │   └── knowgraph-rs/               # Axum HTTP server, MCP (stdio/HTTP), CLI audit/validate-delta, Local/GDrive/GitHub backends
 │       └── tests/                  # Integration, security, E2E & repo_alignment.rs (version / env-var / frontend contract guards)
@@ -445,8 +446,8 @@ llm-knowgraph/
 ├── deploy/                         # Cloud Run manifest (cloud-run.yaml) & Cloud Build pipeline (cloudbuild.yaml)
 ├── docs/                           # Architecture, implementation plans, red-team audit ledger & v4 roadmap
 ├── scripts/                        # Turnkey WSL2/Linux & Windows launchers, frontend-smoke.mjs
-├── Dockerfile                      # Canonical multi-stage distroless non-root Rust container (knowgraph-app:4.2.0)
-├── docker-compose.yml              # Builds Dockerfile as knowgraph-app:4.2.0 with :ro store mount
+├── Dockerfile                      # Canonical multi-stage distroless non-root Rust container (knowgraph-app:4.3.0)
+├── docker-compose.yml              # Builds Dockerfile as knowgraph-app:4.3.0 with :ro store mount
 ├── render.yaml                     # Render blueprint (multi-tenant OAuth default + fail-closed /metrics)
 ├── .env.example                    # Documented environment variables
 └── tests/fixtures/sample_kg/       # Bundled v1.2.0 sample knowledge-graphs/ store (Rust & E2E tests)
@@ -506,7 +507,7 @@ KNOWGRAPH_STATIC_DIR=../web \
   ./target/release/knowgraph-rs serve --port 8420 --watch
 cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
 
-# Containerized dev (builds Dockerfile as knowgraph-app:4.2.0 with read-only mount)
+# Containerized dev (builds Dockerfile as knowgraph-app:4.3.0 with read-only mount)
 cd .. && KNOWGRAPH_ROOT=./tests/fixtures/sample_kg docker compose up --build
 ```
 
@@ -514,7 +515,7 @@ cd .. && KNOWGRAPH_ROOT=./tests/fixtures/sample_kg docker compose up --build
 
 ### 2. Rust deployment (`knowgraph-rs`)
 
-The Rust Cargo workspace (`rust/Cargo.toml`, `version = "4.2.0"`) splits pure-Rust, WASM-ready domain logic into `knowgraph-core` (`models`, `compiler/*`, `delta_studio`) and keeps the Axum HTTP/MCP/CLI runtime in `knowgraph-rs`. By default, `knowgraph-rs` keeps the compiled graph in memory (and supports optional embedded SQLite WAL + 32 MiB mmap + FTS5 cold payload offloading via `--features sqlite-cold-store` above `KNOWGRAPH_COLD_STORE_THRESHOLD`). It needs the static UI directory via `KNOWGRAPH_STATIC_DIR` (fallbacks: `/app/static`, `web`).
+The Rust Cargo workspace (`rust/Cargo.toml`, `version = "4.3.0"`) splits pure-Rust, WASM-ready domain logic into `knowgraph-core` (`models`, `compiler/*`, `delta_studio`) and keeps the Axum HTTP/MCP/CLI runtime in `knowgraph-rs`. By default, `knowgraph-rs` keeps the compiled graph in memory (and supports optional embedded SQLite WAL + 32 MiB mmap + FTS5 cold payload offloading via `--features sqlite-cold-store` above `KNOWGRAPH_COLD_STORE_THRESHOLD`). It needs the static UI directory via `KNOWGRAPH_STATIC_DIR` (fallbacks: `/app/static`, `web`).
 
 **Bare binary:**
 
@@ -532,12 +533,12 @@ KNOWGRAPH_ROOT=/data/kg KNOWGRAPH_STATIC_DIR=/srv/static ./target/release/knowgr
 **Docker (distroless, non-root):**
 
 ```bash
-docker build -t knowgraph-app:4.2.0 .
+docker build -t knowgraph-app:4.3.0 .
 docker run -p 8080:8080 -e KNOWGRAPH_BACKEND=local \
-  -v /path/to/knowledge-graphs:/data/knowledge-graphs:ro knowgraph-app:4.2.0
+  -v /path/to/knowledge-graphs:/data/knowledge-graphs:ro knowgraph-app:4.3.0
 ```
 
-**Docker Compose:** `docker compose up -d` (builds `Dockerfile` as `knowgraph-app:4.2.0`, mounts `${KNOWGRAPH_ROOT}` strictly read-only).
+**Docker Compose:** `docker compose up -d` (builds `Dockerfile` as `knowgraph-app:4.3.0`, mounts `${KNOWGRAPH_ROOT}` strictly read-only).
 
 **Google Cloud Run (`deploy/cloudbuild.yaml` + `deploy/cloud-run.yaml`):** builds `Dockerfile` and deploys with multi-tenant Google OAuth (`KNOWGRAPH_REQUIRE_AUTH=true`, `KNOWGRAPH_TRUST_PROXY=true`) by default. Run `gcloud builds submit --config deploy/cloudbuild.yaml --substitutions=_GDRIVE_REDIRECT_URI=https://<service-url>/api/v1/auth/gdrive/callback` and provide `knowgraph-gdrive-client-id`, `knowgraph-gdrive-client-secret`, `knowgraph-session-secret`, `knowgraph-reload-token`, and `knowgraph-metrics-token` via Secret Manager (single-tenant `KNOWGRAPH_GDRIVE_TOKEN_JSON` + `KNOWGRAPH_REQUIRE_AUTH=false` is documented as a commented option).
 

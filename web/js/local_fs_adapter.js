@@ -1003,3 +1003,85 @@ export async function loadLocalKnowledgeGraphsWorkspace(rootHandle) {
     rootHandle
   );
 }
+
+const WORKSPACE_ROOT_DIRS = new Set(["graphs", "deltas", "archive", "schema"]);
+
+function normalizeFileMapEntries(fileMap) {
+  if (!fileMap || typeof fileMap !== "object") {
+    throw new TypeError("fileMap must be a plain object mapping relative paths to text content.");
+  }
+
+  let entries = [];
+  for (const [rawKey, rawVal] of Object.entries(fileMap)) {
+    const cleanKey = String(rawKey || "")
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "")
+      .replace(/^\.\//, "")
+      .trim();
+    if (!cleanKey || cleanKey.endsWith("/") || cleanKey.includes("..")) continue;
+    entries.push({
+      relpath: cleanKey,
+      content: typeof rawVal === "string" ? rawVal : String(rawVal ?? ""),
+    });
+  }
+
+  if (entries.length === 0) {
+    throw new Error("No readable knowledge-graph files were found.");
+  }
+
+  // Strip common wrapper directories (e.g. `my-export/knowledge-graphs/graphs/a.jsonl` -> `graphs/a.jsonl`)
+  // while preserving canonical workspace directories (`graphs/`, `deltas/`, `archive/`, `schema/`).
+  for (let depth = 0; depth < 6; depth += 1) {
+    const firstSlash = entries[0].relpath.indexOf("/");
+    if (firstSlash <= 0) break;
+    const candidate = entries[0].relpath.slice(0, firstSlash);
+    if (WORKSPACE_ROOT_DIRS.has(candidate.toLowerCase())) break;
+    const prefix = `${candidate}/`;
+    const allShare = entries.every(
+      (e) => e.relpath.startsWith(prefix) && e.relpath.length > prefix.length
+    );
+    if (!allShare) break;
+    entries = entries.map((e) => ({
+      relpath: e.relpath.slice(prefix.length),
+      content: e.content,
+    }));
+  }
+
+  // If bare `.jsonl` files were uploaded at root without any `graphs/` directory,
+  // place them under `graphs/<name>` so even a single dropped `.jsonl` file loads cleanly.
+  const hasGraphsDir = entries.some((e) => e.relpath.startsWith("graphs/"));
+  if (!hasGraphsDir) {
+    entries = entries.map((e) => {
+      if (!e.relpath.includes("/") && e.relpath.toLowerCase().endsWith(".jsonl")) {
+        return { relpath: `graphs/${e.relpath}`, content: e.content };
+      }
+      return e;
+    });
+  }
+
+  return entries;
+}
+
+/**
+ * Compiles an in-memory `{ [relPath]: textContent }` map (from ZIP, file upload,
+ * webkitdirectory, or GitHub raw fetch) using `knowgraph-core` WASM into a Local Mode
+ * workspace provider.
+ *
+ * @param {Record<string, string>} fileMap
+ * @param {string} [sourceLabel="Uploaded Files"]
+ * @returns {Promise<object>}
+ */
+export async function createLocalModeProviderFromFileMap(
+  fileMap,
+  sourceLabel = "Uploaded Files"
+) {
+  const entries = normalizeFileMapEntries(fileMap);
+  const label = String(sourceLabel || "Uploaded Files").trim() || "Uploaded Files";
+  const provider = await compileLocalFilesWithWasm(entries, label, null);
+  return {
+    ...provider,
+    isLocalMode: true,
+    sourceLabel: label,
+  };
+}
+

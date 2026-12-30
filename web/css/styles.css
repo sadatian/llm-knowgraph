@@ -1608,6 +1608,104 @@ dialog.gdrive-dialog::backdrop {
   gap: 12px;
 }
 
+/* Multi-Source Graph Loader Modal */
+.sources-dialog {
+  width: min(760px, calc(100vw - 24px));
+  max-width: calc(100vw - 16px);
+}
+
+.source-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sources-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 10px;
+}
+
+.source-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.source-card .muted-note {
+  margin: 0;
+  flex: 1;
+}
+
+.source-card-title {
+  font-weight: 600;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.source-file-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  text-align: center;
+}
+
+.drop-zone {
+  background: rgba(15, 23, 42, 0.55);
+  border: 1.5px dashed var(--border);
+  border-radius: 10px;
+  padding: 16px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.drop-zone:focus-visible,
+.drop-zone.drag-over {
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.1);
+  outline: none;
+}
+
+.drop-zone-title {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.drop-zone-actions {
+  justify-content: center;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.source-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 10px;
+}
+
+.source-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.source-field-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+
 /* Touch Target Sizing (WCAG 2.5.5 for coarse pointers) */
 @media (pointer: coarse) {
   :root {
@@ -1616,6 +1714,7 @@ dialog.gdrive-dialog::backdrop {
 
   .nav-btn,
   .btn,
+  .source-file-label,
   .seg-btn,
   .search-trigger,
   .select-input,

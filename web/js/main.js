@@ -39,6 +39,7 @@ import {
   saveLocalDirHandle,
 } from "./persistence.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
+import { initSourcesModal } from "./sources_modal.js";
 import { appState, parseInitialHash, syncHash } from "./state.js";
 import { createTabInfoBlock } from "./tab_info.js";
 import {
@@ -1216,8 +1217,10 @@ function bindEvents() {
   });
 }
 
-async function loadWorkspaceData() {
-  setLocalModeProvider(null);
+async function loadWorkspaceData({ preserveLocalProvider = false } = {}) {
+  if (!preserveLocalProvider) {
+    setLocalModeProvider(null);
+  }
   clearInspector();
   syncSelectionAffordance(null);
   appState.selectedRecordId = null;
@@ -1298,6 +1301,44 @@ async function bootstrap() {
   initGDriveModal({
     onSourceChanged: async () => {
       await loadWorkspaceData();
+    },
+  });
+  initSourcesModal({
+    onActivateProvider: async (provider, meta = {}) => {
+      setLocalModeProvider(provider);
+      _pendingLocalDirHandle = null;
+      document.getElementById("reconnect-local-banner")?.classList.add("hidden");
+      clearInspector();
+      syncSelectionAffordance(null);
+      appState.selectedRecordId = null;
+      appState.activeSlug = null;
+      appState.currentSkeleton = null;
+      await loadWorkspaceData({ preserveLocalProvider: true });
+      const pill = document.getElementById("cache-telemetry");
+      if (pill) {
+        const label = meta?.sourceLabel || provider?.folderName || "Browser WASM";
+        const slugCount = Number(provider?.slugCount ?? appState.meta?.hubs?.length ?? 0);
+        const elapsedPart =
+          provider?.elapsedMs !== undefined ? ` (${provider.elapsedMs} ms)` : "";
+        pill.style.background = "";
+        pill.style.color = "";
+        pill.style.borderColor = "";
+        pill.title = `Browser-only Read-Only WASM Source (${label})`;
+        pill.textContent = `Source: ${label}${elapsedPart} · ${slugCount} graph${slugCount === 1 ? "" : "s"}`;
+      }
+    },
+    onSwitchServer: async () => {
+      setLocalModeProvider(null);
+      saveClientState({ lastSource: "server" });
+      await loadWorkspaceData();
+    },
+    onOpenGDrive: () => {
+      document.getElementById("gdrive-btn")?.click();
+    },
+    onOpenLocalDirPicker: () => {
+      if (_openLocalFolderMode) {
+        _openLocalFolderMode();
+      }
     },
   });
 
