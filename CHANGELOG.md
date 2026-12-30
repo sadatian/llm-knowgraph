@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Release notes are managed by [release-please](https://github.com/googleapis/release-please).
 
+## [4.4.0](https://github.com/sadatian/llm-knowgraph/compare/v4.3.1...v4.4.0) (2026-12-30)
+
+
+### Features
+
+* **ui:** display bracketed low-opacity app version next to brand name ([6df2c34](https://github.com/sadatian/llm-knowgraph/commit/6df2c3439a33dce0b09fbf13f5f15d3f5724911c))
+* **ui:** polish UI alignment and add adaptive Light/Dark/System theming (WS-4.4) ([c1d7e55](https://github.com/sadatian/llm-knowgraph/commit/c1d7e55889bd54ea6b1de65f8860f1ef0b6ebe49))
+
+
+### Bug Fixes
+
+* **ui:** open Sources modal in bootstrap on auth_required instead of Google Drive modal ([6d81075](https://github.com/sadatian/llm-knowgraph/commit/6d81075137aacf3d8e49c3a1442669c6163cb184))
+
+
+### Documentation
+
+* **plan:** add WS-4.4 (v4.4.0) visual polish & theming and tie WS versions to releases ([1eaff31](https://github.com/sadatian/llm-knowgraph/commit/1eaff314a7872ddd861819a49561a6f9e2a58ba3))
+
 ## [4.3.1](https://github.com/sadatian/llm-knowgraph/compare/v4.3.0...v4.3.1) (2026-12-30)
 
 
