@@ -44,23 +44,23 @@ import {
 } from "./persistence.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { initSourcesModal, openSourcesModal } from "./sources_modal.js";
-import { appState, parseInitialHash, syncHash } from "./state.js";
+import { appState, DATA_SUBTABS, DELTA_STUDIO_TABS, GRAPH_MODES, parseInitialHash, syncHash } from "./state.js";
 import { createTabInfoBlock } from "./tab_info.js";
 import {
-  renderArchiveView,
   renderAuditView,
   renderSchemaView,
   renderTableView,
 } from "./views.js";
 
 const VALID_VIEWS = new Set([
+  "graph-view",
   "meta",
   "overview",
   "graph",
+  "data",
   "table",
   "audit",
   "schema",
-  "archive",
   "delta-studio",
 ]);
 const VALID_LAYOUTS = new Set(["force", "hierarchical", "concentric"]);
@@ -149,6 +149,9 @@ let _pendingLocalDirHandle = null;
 function persistUiState(extra = {}) {
   saveClientState({
     view: appState.view,
+    graphMode: appState.graphMode,
+    dataSubtab: appState.dataSubtab,
+    deltaStudioTab: appState.deltaStudioTab,
     activeSlug: appState.activeSlug,
     layout: appState.layout,
     mode: appState.mode,
@@ -382,6 +385,134 @@ async function waitForReady(initialHealth, { maxTotalMs = 60_000 } = {}) {
   return health;
 }
 
+function getActiveSubgraphLabel() {
+  if (!appState.activeSlug) return "";
+  const hub = (appState.meta?.hubs || []).find((h) => h.id === appState.activeSlug);
+  return String(hub?.title || appState.activeSlug);
+}
+
+function syncSubgraphModeButton() {
+  const btn = document.getElementById("graph-mode-subgraph-btn");
+  if (!btn) return;
+  const active = Boolean(appState.hasActiveSubgraph && appState.activeSlug);
+  btn.disabled = !active;
+  btn.classList.toggle("has-subgraph", active);
+  if (active) {
+    btn.title = `Active subgraph: ${getActiveSubgraphLabel()}`;
+  } else {
+    btn.title = "Select a cluster or node subgraph first";
+  }
+}
+
+let _auditBadgeSeq = 0;
+
+function getKnownRecordCountForGraph(slug) {
+  if (!slug) return null;
+  const hub = (appState.meta?.hubs || []).find((h) => h.id === slug);
+  if (!hub) return null;
+  const counts = appState.mode === "canonical" ? hub.canonical_counts : hub.folded_counts;
+  const src = counts || hub.folded_counts;
+  if (!src) return null;
+  return (Number(src.nodes) || 0) + (Number(src.edges) || 0) + (Number(src.conflicts) || 0);
+}
+
+function updateTableSubtabBadge(count) {
+  const badge = document.getElementById("data-subtab-table-badge");
+  if (!badge) return;
+  if (count === null || count === undefined || !Number.isFinite(Number(count))) {
+    badge.textContent = "";
+    badge.classList.add("hidden");
+    badge.removeAttribute("title");
+    return;
+  }
+  const n = Math.max(0, Math.floor(Number(count)));
+  badge.textContent = n.toLocaleString();
+  badge.classList.remove("hidden");
+  badge.title = `${n.toLocaleString()} record${n === 1 ? "" : "s"}`;
+}
+
+function updateAuditSubtabBadge(report) {
+  const badge = document.getElementById("data-subtab-audit-badge");
+  if (!badge) return;
+  if (!report) {
+    badge.textContent = "";
+    badge.classList.add("hidden");
+    badge.classList.remove("has-issues", "is-warn-only");
+    badge.removeAttribute("title");
+    return;
+  }
+  const failCount = Number(report.fail_count ?? 0);
+  const warnCount = Number(report.warn_count ?? 0);
+  const issueCount =
+    report.fail_count !== undefined || report.warn_count !== undefined
+      ? failCount + warnCount
+      : (report.findings || []).length;
+  badge.textContent = String(issueCount);
+  badge.classList.remove("hidden");
+  badge.classList.toggle("has-issues", issueCount > 0);
+  badge.classList.toggle("is-warn-only", failCount === 0 && warnCount > 0);
+  badge.title = `${failCount} fail, ${warnCount} warn`;
+}
+
+function refreshDataSubtabBadges({ fetchAudit = true } = {}) {
+  updateTableSubtabBadge(getKnownRecordCountForGraph(appState.activeSlug));
+  if (!fetchAudit) return;
+  const seq = ++_auditBadgeSeq;
+  api
+    .audit(null, appState.mode)
+    .then((report) => {
+      if (seq !== _auditBadgeSeq) return;
+      updateAuditSubtabBadge(report);
+    })
+    .catch(() => {
+      // Ignore background audit badge fetch errors
+    });
+}
+
+function syncDataNavUi(viewName) {
+  const isData = DATA_SUBTABS.has(viewName);
+  if (isData) {
+    appState.dataSubtab = viewName;
+  }
+  const bar = document.getElementById("data-subtab-bar");
+  if (bar) {
+    bar.classList.toggle("hidden", !isData);
+    bar.hidden = !isData;
+  }
+  document.querySelectorAll("#data-subtab-bar .workspace-subtab-btn").forEach((b) => {
+    const active = isData && b.dataset.dataSubtab === appState.dataSubtab;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", active ? "true" : "false");
+  });
+}
+
+function syncGraphNavUi(viewName) {
+  const isCanvas = GRAPH_MODES.has(viewName);
+  const isData = DATA_SUBTABS.has(viewName);
+  if (isCanvas) {
+    appState.graphMode = viewName;
+  }
+  if (isData) {
+    appState.dataSubtab = viewName;
+  }
+  document.querySelectorAll("#main-nav .nav-btn").forEach((b) => {
+    const active = isCanvas
+      ? b.dataset.view === "graph-view"
+      : isData
+        ? b.dataset.view === "data"
+        : b.dataset.view === viewName;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  document.querySelectorAll("#canvas-mode-switcher .canvas-mode-btn").forEach((b) => {
+    const active = isCanvas && b.dataset.graphMode === appState.graphMode;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  syncSubgraphModeButton();
+  syncDataNavUi(viewName);
+}
+
 function populateGraphSelector(meta) {
   const sel = document.getElementById("graph-selector");
   const hubs = meta?.hubs || [];
@@ -399,10 +530,14 @@ function populateGraphSelector(meta) {
     sel.value = appState.activeSlug;
   } else if (hubs.length > 0) {
     appState.activeSlug = hubs[0].id;
+    appState.hasActiveSubgraph = false;
     sel.value = appState.activeSlug;
+  } else {
+    appState.activeSlug = null;
+    appState.hasActiveSubgraph = false;
   }
-  const navGraph = document.getElementById("nav-graph-btn");
-  if (navGraph) navGraph.disabled = !appState.activeSlug;
+  syncSubgraphModeButton();
+  updateTableSubtabBadge(getKnownRecordCountForGraph(appState.activeSlug));
 }
 
 function updateGraphKpis(skeleton) {
@@ -456,11 +591,13 @@ async function openGraph(slug, { focusId = null, recordType = "node" } = {}) {
     largeGraphState.overrideFull = false;
   }
   appState.activeSlug = slug;
+  appState.hasActiveSubgraph = Boolean(slug);
   appState.view = "graph";
+  appState.graphMode = "graph";
   const sel = document.getElementById("graph-selector");
   if (sel) sel.value = slug;
-  const navGraph = document.getElementById("nav-graph-btn");
-  if (navGraph) navGraph.disabled = false;
+  syncSubgraphModeButton();
+  updateTableSubtabBadge(getKnownRecordCountForGraph(slug));
 
   await switchView("graph");
   if (focusId) {
@@ -584,19 +721,30 @@ async function handleExpandEgo(slug, nodeId, { mode = appState.mode, isOverview 
 }
 
 async function switchView(viewName) {
+  if (viewName === "graph-view") {
+    const preferred = GRAPH_MODES.has(appState.graphMode) ? appState.graphMode : "meta";
+    viewName = preferred === "graph" && !appState.activeSlug ? "meta" : preferred;
+  }
+  if (viewName === "data") {
+    viewName = DATA_SUBTABS.has(appState.dataSubtab) ? appState.dataSubtab : "table";
+  }
   if (viewName === "deltas") {
     viewName = "delta-studio";
   }
+  if (viewName === "archive") {
+    appState.deltaStudioTab = "archive";
+    viewName = "delta-studio";
+  }
+  if (viewName === "graph") {
+    if (!appState.activeSlug) return switchView("meta");
+    appState.hasActiveSubgraph = true;
+  }
   appState.view = viewName;
-  document.querySelectorAll(".nav-btn").forEach((b) => {
-    const active = b.dataset.view === viewName;
-    b.classList.toggle("active", active);
-    b.setAttribute("aria-selected", active ? "true" : "false");
-  });
+  syncGraphNavUi(viewName);
 
   const canvasStage = document.getElementById("canvas-stage");
   const secondary = document.getElementById("secondary-view");
-  const isCanvas = viewName === "meta" || viewName === "overview" || viewName === "graph";
+  const isCanvas = GRAPH_MODES.has(viewName);
   canvasStage.classList.toggle("hidden", !isCanvas);
   secondary.classList.toggle("hidden", isCanvas);
   if (isCanvas) {
@@ -619,7 +767,6 @@ async function switchView(viewName) {
       const ov = await api.overview(buildAutoScaleOpts(getKnownNodeCountForOverview()));
       renderOverviewSupergraph(ov);
     } else if (viewName === "graph") {
-      if (!appState.activeSlug) return switchView("meta");
       const skel = await api.skeleton(
         appState.activeSlug,
         appState.mode,
@@ -640,6 +787,7 @@ async function switchView(viewName) {
     } else if (viewName === "table") {
       await renderTableView(secondary, appState.activeSlug, {
         onInspectRecord: handleInspectRecord,
+        onCountChange: (total) => updateTableSubtabBadge(total),
       });
     } else if (viewName === "audit") {
       await renderAuditView(secondary, {
@@ -648,16 +796,16 @@ async function switchView(viewName) {
             focusId: finding.target_id,
             recordType: finding.record_type || "node",
           }),
+        onAuditLoaded: (report) => updateAuditSubtabBadge(report),
       });
     } else if (viewName === "schema") {
       renderSchemaView(secondary, appState.schema);
-    } else if (viewName === "archive") {
-      await renderArchiveView(secondary);
     } else if (viewName === "delta-studio") {
       await renderDeltaStudioView(secondary, {
         onPreviewOnCanvas: (preview) => {
           if (preview && preview.slug) {
             appState.activeSlug = preview.slug;
+            appState.hasActiveSubgraph = true;
             const sel = document.getElementById("graph-selector");
             if (sel) sel.value = preview.slug;
           }
@@ -665,12 +813,9 @@ async function switchView(viewName) {
         },
         onOpenReplay: (snapshotProj) => {
           appState.currentSkeleton = snapshotProj;
+          appState.hasActiveSubgraph = Boolean(appState.activeSlug);
           appState.view = "graph";
-          document.querySelectorAll(".nav-btn").forEach((b) => {
-            const active = b.dataset.view === "graph";
-            b.classList.toggle("active", active);
-            b.setAttribute("aria-selected", active ? "true" : "false");
-          });
+          syncGraphNavUi("graph");
           canvasStage.classList.remove("hidden");
           secondary.classList.add("hidden");
           const canvasTabInfo = document.getElementById("canvas-tab-info");
@@ -679,6 +824,7 @@ async function switchView(viewName) {
           }
           syncSelectionAffordance();
           syncHash();
+          persistUiState();
           updateGraphKpis(snapshotProj);
           renderSubgraph(snapshotProj);
         },
@@ -688,6 +834,7 @@ async function switchView(viewName) {
           appState.mode = mode;
           syncHash();
           persistUiState();
+          refreshDataSubtabBadges();
           if (appState.view === "graph" || appState.view === "table" || appState.view === "audit") {
             switchView(appState.view);
           }
@@ -696,6 +843,13 @@ async function switchView(viewName) {
           appState.highlightDelta = Boolean(checked);
           persistUiState();
           applyCanvasFilters();
+        },
+        onTabChange: (tab) => {
+          if (DELTA_STUDIO_TABS.has(tab)) {
+            appState.deltaStudioTab = tab;
+            syncHash();
+            persistUiState();
+          }
         },
         reloadRequiresToken: _reloadRequiresToken,
       });
@@ -958,6 +1112,62 @@ function bindEvents() {
     });
   });
 
+  document.querySelectorAll("#canvas-mode-switcher .canvas-mode-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.disabled) return;
+      const mode = btn.dataset.graphMode;
+      if (mode && GRAPH_MODES.has(mode)) {
+        setMobileDrawer(null);
+        switchView(mode);
+      }
+    });
+  });
+
+  document.getElementById("canvas-mode-switcher")?.addEventListener("keydown", (e) => {
+    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
+    const tabs = Array.from(
+      document.querySelectorAll("#canvas-mode-switcher .canvas-mode-btn:not(:disabled)")
+    );
+    if (!tabs.length) return;
+    const idx = tabs.indexOf(document.activeElement);
+    if (idx === -1) return;
+    e.preventDefault();
+    let nextIdx = idx;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabs.length - 1;
+    tabs[nextIdx].focus();
+  });
+
+  document.querySelectorAll("#data-subtab-bar .workspace-subtab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.disabled) return;
+      const subtab = btn.dataset.dataSubtab;
+      if (subtab && DATA_SUBTABS.has(subtab)) {
+        setMobileDrawer(null);
+        switchView(subtab);
+      }
+    });
+  });
+
+  document.getElementById("data-subtab-bar")?.addEventListener("keydown", (e) => {
+    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
+    const tabs = Array.from(
+      document.querySelectorAll("#data-subtab-bar .workspace-subtab-btn:not(:disabled)")
+    );
+    if (!tabs.length) return;
+    const idx = tabs.indexOf(document.activeElement);
+    if (idx === -1) return;
+    e.preventDefault();
+    let nextIdx = idx;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabs.length - 1;
+    tabs[nextIdx].focus();
+  });
+
   document.getElementById("graph-selector")?.addEventListener("change", (e) => {
     setMobileDrawer(null);
     openGraph(e.target.value);
@@ -1086,6 +1296,7 @@ function bindEvents() {
       syncSelectionAffordance(null);
       appState.selectedRecordId = null;
       appState.activeSlug = null;
+      appState.hasActiveSubgraph = false;
       appState.currentSkeleton = null;
 
       const health = workspace.health();
@@ -1103,6 +1314,7 @@ function bindEvents() {
       }
       populateGraphSelector(appState.meta);
       renderNodeTypeChips();
+      refreshDataSubtabBadges();
       await switchView("meta");
     } catch (err) {
       if (err && err.name === "AbortError") return;
@@ -1149,6 +1361,10 @@ function bindEvents() {
     appState.layout = "force";
     appState.mode = "folded";
     appState.renderer = "auto";
+    appState.graphMode = "meta";
+    appState.dataSubtab = "table";
+    appState.deltaStudioTab = "draft";
+    appState.hasActiveSubgraph = false;
     appState.highlightDelta = true;
     appState.onlyConflicts = false;
     appState.hideInactive = false;
@@ -1157,6 +1373,11 @@ function bindEvents() {
     const filterInput = document.getElementById("local-filter-input");
     if (filterInput) filterInput.value = "";
     syncControlsFromState();
+    syncSubgraphModeButton();
+    syncDataNavUi(appState.view);
+    if (appState.view === "delta-studio") {
+      document.getElementById("ds-tab-draft")?.click();
+    }
     setRendererPreference("auto");
     renderNodeTypeChips();
     applyCanvasFilters();
@@ -1203,6 +1424,7 @@ function bindEvents() {
       updateBuildErrorBanner(health);
       updateReloadButton(health);
       populateGraphSelector(meta);
+      refreshDataSubtabBadges();
       await switchView(appState.view);
     } catch (err) {
       const pill = document.getElementById("cache-telemetry");
@@ -1310,6 +1532,7 @@ async function loadWorkspaceData({ preserveLocalProvider = false } = {}) {
   syncSelectionAffordance(null);
   appState.selectedRecordId = null;
   appState.activeSlug = null;
+  appState.hasActiveSubgraph = false;
   appState.currentSkeleton = null;
 
   let health = await api.health();
@@ -1324,6 +1547,7 @@ async function loadWorkspaceData({ preserveLocalProvider = false } = {}) {
     const secondary = document.getElementById("secondary-view");
     if (secondary) replaceChildrenSafe(secondary);
     populateGraphSelector(appState.meta);
+    updateAuditSubtabBadge(null);
     openSourcesModal();
     return;
   }
@@ -1340,6 +1564,7 @@ async function loadWorkspaceData({ preserveLocalProvider = false } = {}) {
   appState.meta = meta;
   populateGraphSelector(meta);
   renderNodeTypeChips();
+  refreshDataSubtabBadges();
   await switchView("meta");
 }
 
@@ -1358,13 +1583,46 @@ async function bootstrap() {
   if (typeof saved.highlightDelta === "boolean") appState.highlightDelta = saved.highlightDelta;
   if (typeof saved.onlyConflicts === "boolean") appState.onlyConflicts = saved.onlyConflicts;
   if (typeof saved.hideInactive === "boolean") appState.hideInactive = saved.hideInactive;
+  if (GRAPH_MODES.has(saved.graphMode)) {
+    appState.graphMode = saved.graphMode;
+  } else if (GRAPH_MODES.has(saved.view)) {
+    appState.graphMode = saved.view;
+  }
+  if (DATA_SUBTABS.has(saved.dataSubtab)) {
+    appState.dataSubtab = saved.dataSubtab;
+  } else if (DATA_SUBTABS.has(saved.view)) {
+    appState.dataSubtab = saved.view;
+  }
+  if (DELTA_STUDIO_TABS.has(saved.deltaStudioTab)) {
+    appState.deltaStudioTab = saved.deltaStudioTab;
+  }
   if (!hasExplicitHash) {
-    if (VALID_VIEWS.has(saved.view)) appState.view = saved.view;
+    if (saved.view === "graph-view") {
+      appState.view = appState.graphMode || "meta";
+    } else if (saved.view === "data") {
+      appState.view = appState.dataSubtab || "table";
+    } else if (saved.view === "archive") {
+      appState.view = "delta-studio";
+      appState.deltaStudioTab = "archive";
+    } else if (saved.view === "deltas") {
+      appState.view = "delta-studio";
+    } else if (VALID_VIEWS.has(saved.view)) {
+      appState.view = saved.view;
+    }
     if (typeof saved.activeSlug === "string" && saved.activeSlug) appState.activeSlug = saved.activeSlug;
     if (VALID_MODES.has(saved.mode)) appState.mode = saved.mode;
   }
 
   parseInitialHash();
+  if (GRAPH_MODES.has(appState.view)) {
+    appState.graphMode = appState.view;
+  }
+  if (DATA_SUBTABS.has(appState.view)) {
+    appState.dataSubtab = appState.view;
+  }
+  if ((appState.view === "graph" || appState.graphMode === "graph") && appState.activeSlug) {
+    appState.hasActiveSubgraph = true;
+  }
   syncControlsFromState();
 
   initCanvas({
@@ -1397,6 +1655,7 @@ async function bootstrap() {
       syncSelectionAffordance(null);
       appState.selectedRecordId = null;
       appState.activeSlug = null;
+      appState.hasActiveSubgraph = false;
       appState.currentSkeleton = null;
       await loadWorkspaceData({ preserveLocalProvider: true });
       const pill = document.getElementById("cache-telemetry");
@@ -1467,6 +1726,7 @@ async function bootstrap() {
     appState.meta = meta;
     populateGraphSelector(meta);
     renderNodeTypeChips();
+    refreshDataSubtabBadges();
 
     await switchView(appState.view);
     if (appState.view === "graph" && appState.selectedRecordId && appState.activeSlug) {
@@ -1477,6 +1737,7 @@ async function bootstrap() {
     }
   } else if (health.status === "auth_required") {
     populateGraphSelector({ hubs: [] });
+    updateAuditSubtabBadge(null);
   }
 
   if (gdriveErrMatch) {

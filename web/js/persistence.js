@@ -4,6 +4,9 @@
 export const STORAGE_KEY = "knowgraph_client_state_v1";
 export const THEME_STORAGE_KEY = "knowgraph_theme_v1";
 const VALID_THEMES = new Set(["system", "light", "dark"]);
+const VALID_GRAPH_MODES = new Set(["meta", "overview", "graph"]);
+const VALID_DATA_SUBTABS = new Set(["table", "audit", "schema"]);
+const VALID_DELTA_STUDIO_TABS = new Set(["draft", "archive"]);
 const DB_NAME = "knowgraph_client_store";
 const DB_VERSION = 1;
 const STORE_NAME = "handles";
@@ -41,7 +44,17 @@ export function loadClientState() {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    if (parsed.graphMode !== undefined && !VALID_GRAPH_MODES.has(parsed.graphMode)) {
+      delete parsed.graphMode;
+    }
+    if (parsed.dataSubtab !== undefined && !VALID_DATA_SUBTABS.has(parsed.dataSubtab)) {
+      delete parsed.dataSubtab;
+    }
+    if (parsed.deltaStudioTab !== undefined && !VALID_DELTA_STUDIO_TABS.has(parsed.deltaStudioTab)) {
+      delete parsed.deltaStudioTab;
+    }
+    return parsed;
   } catch {
     return {};
   }
@@ -50,6 +63,15 @@ export function loadClientState() {
 export function saveClientState(patch) {
   if (!patch || typeof patch !== "object") return loadClientState();
   const next = { ...loadClientState(), ...patch };
+  if (next.graphMode !== undefined && !VALID_GRAPH_MODES.has(next.graphMode)) {
+    delete next.graphMode;
+  }
+  if (next.dataSubtab !== undefined && !VALID_DATA_SUBTABS.has(next.dataSubtab)) {
+    delete next.dataSubtab;
+  }
+  if (next.deltaStudioTab !== undefined && !VALID_DELTA_STUDIO_TABS.has(next.deltaStudioTab)) {
+    delete next.deltaStudioTab;
+  }
   try {
     if (typeof window !== "undefined" && window.localStorage) {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));

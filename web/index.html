@@ -20,14 +20,9 @@
         <span class="badge-ro" id="app-version">READ-ONLY</span>
       </div>
       <nav class="nav-tabs" id="main-nav" role="tablist" aria-label="Primary views">
-        <button class="nav-btn active" role="tab" aria-selected="true" data-view="meta">Meta-Graph</button>
-        <button class="nav-btn" role="tab" aria-selected="false" data-view="overview">Big Image</button>
-        <button class="nav-btn" role="tab" aria-selected="false" data-view="graph" id="nav-graph-btn" disabled>Subgraph</button>
-        <button class="nav-btn" role="tab" aria-selected="false" data-view="table">Table</button>
-        <button class="nav-btn" role="tab" aria-selected="false" data-view="audit">Audit</button>
-        <button class="nav-btn" role="tab" aria-selected="false" data-view="schema">Schema</button>
-        <button class="nav-btn" role="tab" aria-selected="false" data-view="archive">Archive</button>
-        <button class="nav-btn nav-btn-accent" role="tab" aria-selected="false" data-view="delta-studio">Delta Studio</button>
+        <button type="button" class="nav-btn active" role="tab" aria-selected="true" data-view="graph-view" id="nav-graph-workspace-btn">Graph</button>
+        <button type="button" class="nav-btn" role="tab" aria-selected="false" data-view="data" id="nav-data-btn">Data</button>
+        <button type="button" class="nav-btn nav-btn-accent" role="tab" aria-selected="false" data-view="delta-studio">Delta Studio</button>
       </nav>
     </div>
 
@@ -157,6 +152,11 @@
     <section class="viewport">
       <div id="canvas-stage" class="canvas-stage">
         <div id="cy" class="cy-container"></div>
+        <div class="canvas-mode-switcher" id="canvas-mode-switcher" role="tablist" aria-label="Graph view mode">
+          <button type="button" class="canvas-mode-btn active" role="tab" aria-selected="true" data-graph-mode="meta" id="graph-mode-meta-btn">Meta-Graph</button>
+          <button type="button" class="canvas-mode-btn" role="tab" aria-selected="false" data-graph-mode="overview" id="graph-mode-overview-btn">Big Image</button>
+          <button type="button" class="canvas-mode-btn" role="tab" aria-selected="false" data-graph-mode="graph" id="graph-mode-subgraph-btn" disabled title="Select a cluster or node subgraph first">Subgraph</button>
+        </div>
         <div id="canvas-truncation-hud" class="canvas-truncation-hud hidden" role="status" aria-live="polite">
           <span id="canvas-truncation-text"></span>
           <button type="button" class="btn btn-xs" id="btn-truncation-rank" title="Switch hub ranking between degree and PageRank">Rank: degree</button>
@@ -169,6 +169,20 @@
           <span class="selection-chip-cta">Inspect</span>
         </button>
         <div id="canvas-tab-info" class="canvas-tab-info"></div>
+      </div>
+
+      <div id="data-subtab-bar" class="workspace-subtab-bar hidden" role="tablist" aria-label="Data views" hidden>
+        <button type="button" class="workspace-subtab-btn active" role="tab" aria-selected="true" data-data-subtab="table" id="data-subtab-table-btn">
+          <span>Table</span>
+          <span class="subtab-badge hidden" id="data-subtab-table-badge"></span>
+        </button>
+        <button type="button" class="workspace-subtab-btn" role="tab" aria-selected="false" data-data-subtab="audit" id="data-subtab-audit-btn">
+          <span>Audit</span>
+          <span class="subtab-badge hidden" id="data-subtab-audit-badge"></span>
+        </button>
+        <button type="button" class="workspace-subtab-btn" role="tab" aria-selected="false" data-data-subtab="schema" id="data-subtab-schema-btn">
+          <span>Schema</span>
+        </button>
       </div>
 
       <div id="secondary-view" class="secondary-view hidden"></div>

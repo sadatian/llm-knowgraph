@@ -366,8 +366,9 @@ export function mountVirtualizedTable(
   };
 }
 
-export async function renderTableView(container, slug, { onInspectRecord }) {
+export async function renderTableView(container, slug, { onInspectRecord, onCountChange } = {}) {
   if (!slug) {
+    if (typeof onCountChange === "function") onCountChange(null);
     replaceChildrenSafe(
       container,
       createTabInfoBlock("table"),
@@ -478,6 +479,7 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
         if (batch.length === 0 || items.length >= total) break;
       }
       tblState.total = total;
+      if (typeof onCountChange === "function") onCountChange(total);
       const startIdx = items.length === 0 ? 0 : 1;
       const capNote = total > VIRTUAL_TABLE_MAX_ALL_ROWS ? ` (capped at ${VIRTUAL_TABLE_MAX_ALL_ROWS.toLocaleString()})` : "";
       countEl.textContent = `${startIdx}–${items.length} of ${total}${capNote} (virtualized)`;
@@ -498,6 +500,7 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
       items = Array.isArray(res?.items) ? res.items : [];
       total = Number(res?.total) || 0;
       tblState.total = total;
+      if (typeof onCountChange === "function") onCountChange(total);
       const startIdx = total === 0 ? 0 : tblState.offset + 1;
       const endIdx = Math.min(tblState.offset + items.length, total);
       countEl.textContent = `${startIdx}–${endIdx} of ${total}`;
@@ -566,8 +569,10 @@ export async function renderTableView(container, slug, { onInspectRecord }) {
   await loadRows();
 }
 
-export async function renderAuditView(container, { onFocusFinding }) {
+export async function renderAuditView(container, { onFocusFinding, onAuditLoaded } = {}) {
   const report = await api.audit(null, appState.mode);
+  if (typeof onAuditLoaded === "function") onAuditLoaded(report);
+  if (appState.view !== "audit") return;
   const findings = report.findings || [];
 
   const statusPillClass =
@@ -921,7 +926,7 @@ export async function renderArchiveView(container) {
           el(
             "div",
             { class: "muted-note" },
-            `${res.size_bytes.toLocaleString()} bytes · ${res.line_count} lines`,
+            `${Number(res.size_bytes || 0).toLocaleString()} bytes · ${res.line_count ?? 0} lines`,
           ),
           diffNodes,
           el("pre", { class: "code-block" }, res.preview ?? ""),

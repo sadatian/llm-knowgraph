@@ -547,7 +547,11 @@ async function runSuite() {
         tabs[0].focus();
         return tabs.map((t) => t.dataset.view);
       })()`);
-      assert.ok(tabOrder.length >= 4, `Expected >= 4 enabled tabs, got ${tabOrder.length}`);
+      assert.deepEqual(
+        tabOrder,
+        ["graph-view", "data", "delta-studio"],
+        `Expected exact 3 topbar tabs, got ${JSON.stringify(tabOrder)}`,
+      );
 
       await cdp.dispatchKey({ key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
       assert.equal(await cdp.evalJs(`document.activeElement?.dataset?.view`), tabOrder[1]);
@@ -609,7 +613,7 @@ async function runSuite() {
 
       await cdp.evalJs(`document.getElementById('ds-preview-canvas-btn').click()`);
       await cdp.waitFor(
-        `document.querySelector('#main-nav button[data-view="graph"]')?.classList.contains('active') && Boolean(document.querySelector('#cy canvas'))`,
+        `document.getElementById('nav-graph-workspace-btn')?.classList.contains('active') && document.getElementById('graph-mode-subgraph-btn')?.classList.contains('active') && Boolean(document.querySelector('#cy canvas'))`,
         { timeoutMs: 8000, label: "Switched to subgraph view for preview" },
       );
 
@@ -1045,18 +1049,24 @@ async function runSuite() {
             { timeoutMs: 5000, label: `${vp.name} drawer Escape close` },
           );
 
-          // Audit every secondary view for zero horizontal page overflow
-          for (const view of ["overview", "table", "audit", "schema", "archive", "delta-studio"]) {
-            await cdp.evalJs(
-              `document.querySelector('.nav-btn[data-view="${view}"]')?.click()`,
-            );
-            await cdp.evalJs(`new Promise((r) => setTimeout(r, 120))`);
+          // Audit every view/sub-tab for zero horizontal page overflow
+          const navSteps = [
+            { label: "overview", click: `document.getElementById('nav-graph-workspace-btn')?.click(); document.getElementById('graph-mode-overview-btn')?.click();` },
+            { label: "table", click: `document.getElementById('nav-data-btn')?.click(); document.getElementById('data-subtab-table-btn')?.click();` },
+            { label: "audit", click: `document.getElementById('nav-data-btn')?.click(); document.getElementById('data-subtab-audit-btn')?.click();` },
+            { label: "schema", click: `document.getElementById('nav-data-btn')?.click(); document.getElementById('data-subtab-schema-btn')?.click();` },
+            { label: "delta-studio", click: `document.querySelector('#main-nav .nav-btn[data-view="delta-studio"]')?.click();` },
+            { label: "archive", click: `document.getElementById('ds-tab-archive')?.click();` },
+          ];
+          for (const step of navSteps) {
+            await cdp.evalJs(`(() => { ${step.click} })()`);
+            await cdp.evalJs(`new Promise((r) => setTimeout(r, 140))`);
             const ov = await cdp.evalJs(
               `({ scrollW: document.documentElement.scrollWidth, clientW: document.documentElement.clientWidth })`,
             );
             assert.ok(
               ov.scrollW <= ov.clientW + 1,
-              `${vp.name} view=${view}: horizontal overflow (${ov.scrollW} > ${ov.clientW})`,
+              `${vp.name} view=${step.label}: horizontal overflow (${ov.scrollW} > ${ov.clientW})`,
             );
           }
 
@@ -1090,16 +1100,27 @@ async function runSuite() {
         await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
       }
 
-      // Verify delta clutter removal and collapsible tab-info-details on every tab
+      // Verify delta clutter removal and collapsible tab-info-details on every view/sub-tab
       const clutter = await cdp.evalJs(`({
         deltasTab: document.querySelector('.nav-btn[data-view="deltas"]') !== null,
+        archiveTab: document.querySelector('.nav-btn[data-view="archive"]') !== null,
         driftBanner: document.getElementById("drift-banner") !== null,
       })`);
       assert.equal(clutter.deltasTab, false, "Legacy deltas nav button should be removed");
+      assert.equal(clutter.archiveTab, false, "Legacy standalone archive nav button should be removed");
       assert.equal(clutter.driftBanner, false, "Global #drift-banner should be removed");
 
-      for (const tab of ["meta", "overview", "table", "audit", "schema", "archive", "delta-studio"]) {
-        await cdp.evalJs(`document.querySelector('.nav-btn[data-view="${tab}"]')?.click()`);
+      const infoTargets = [
+        { tab: "meta", open: `document.getElementById('nav-graph-workspace-btn')?.click(); document.getElementById('graph-mode-meta-btn')?.click();` },
+        { tab: "overview", open: `document.getElementById('nav-graph-workspace-btn')?.click(); document.getElementById('graph-mode-overview-btn')?.click();` },
+        { tab: "table", open: `document.getElementById('nav-data-btn')?.click(); document.getElementById('data-subtab-table-btn')?.click();` },
+        { tab: "audit", open: `document.getElementById('nav-data-btn')?.click(); document.getElementById('data-subtab-audit-btn')?.click();` },
+        { tab: "schema", open: `document.getElementById('nav-data-btn')?.click(); document.getElementById('data-subtab-schema-btn')?.click();` },
+        { tab: "delta-studio", open: `document.querySelector('#main-nav .nav-btn[data-view="delta-studio"]')?.click(); document.getElementById('ds-tab-draft')?.click();` },
+        { tab: "archive", open: `document.querySelector('#main-nav .nav-btn[data-view="delta-studio"]')?.click(); document.getElementById('ds-tab-archive')?.click();` },
+      ];
+      for (const { tab, open } of infoTargets) {
+        await cdp.evalJs(`(() => { ${open} })()`);
         await cdp.waitFor(
           `Boolean(document.querySelector('.tab-info-details[data-tab-info="${tab}"]'))`,
           { timeoutMs: 5000, label: `tab-info-details rendered for ${tab}` },
@@ -1119,7 +1140,8 @@ async function runSuite() {
     // Test 8: Client state persistence across page reload (localStorage)
     await runTest("8. Client state persistence across page reload (localStorage)", async () => {
       await cdp.evalJs(`(() => {
-        document.querySelector('.nav-btn[data-view="table"]').click();
+        document.getElementById("nav-data-btn").click();
+        document.getElementById("data-subtab-table-btn").click();
         document.querySelector('#layout-toggle .seg-btn[data-layout="concentric"]').click();
         const chk = document.getElementById("flt-hide-inactive");
         if (!chk.checked) chk.click();
@@ -1129,7 +1151,7 @@ async function runSuite() {
           const raw = localStorage.getItem("knowgraph_client_state_v1");
           if (!raw) return false;
           const s = JSON.parse(raw);
-          return s.view === "table" && s.layout === "concentric" && s.hideInactive === true;
+          return s.view === "table" && s.dataSubtab === "table" && s.layout === "concentric" && s.hideInactive === true;
         })()`,
         { timeoutMs: 5000, label: "client state persisted to localStorage" },
       );
@@ -1138,16 +1160,18 @@ async function runSuite() {
       await cdp.evalJs(`window.history.replaceState(null, "", "/")`);
       await cdp.send("Page.reload");
       await cdp.waitFor(
-        `document.querySelectorAll('#graph-selector option').length >= 2 && document.querySelector('.nav-btn[data-view="table"]')?.classList.contains('active')`,
+        `document.querySelectorAll('#graph-selector option').length >= 2 && document.getElementById('nav-data-btn')?.classList.contains('active') && document.getElementById('data-subtab-table-btn')?.classList.contains('active')`,
         { timeoutMs: 15000, label: "persisted view restored after reload" },
       );
 
       const restored = await cdp.evalJs(`({
-        tableActive: document.querySelector('.nav-btn[data-view="table"]')?.classList.contains('active'),
+        dataActive: document.getElementById("nav-data-btn")?.classList.contains("active"),
+        tableActive: document.getElementById("data-subtab-table-btn")?.classList.contains("active"),
         concentricActive: document.querySelector('#layout-toggle .seg-btn[data-layout="concentric"]')?.classList.contains('active'),
         hideInactiveChecked: Boolean(document.getElementById("flt-hide-inactive")?.checked),
       })`);
-      assert.equal(restored.tableActive, true, "Saved view should restore after reload");
+      assert.equal(restored.dataActive, true, "Saved Data workspace should restore after reload");
+      assert.equal(restored.tableActive, true, "Saved Table sub-tab should restore after reload");
       assert.equal(restored.concentricActive, true, "Saved layout should restore after reload");
       assert.equal(restored.hideInactiveChecked, true, "Saved filter checkbox should restore after reload");
 
@@ -1517,18 +1541,22 @@ async function runSuite() {
       assert.notEqual(dark.canvasBg, light.canvasBg, "Computed --canvas-bg should differ between light and dark themes");
 
       // 5. Live canvas theme updates in Cytoscape & WebGL without errors
-      await cdp.evalJs(`document.querySelector('.nav-btn[data-view="graph"]').click()`);
-      await cdp.waitFor(`Boolean(document.querySelector('#cy canvas'))`, {
-        timeoutMs: 8000,
-        label: "Subgraph canvas rendered for theme parity",
-      });
+      await cdp.evalJs(`(() => {
+        const sel = document.getElementById("graph-selector");
+        sel.value = "alpha_pipeline";
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+      await cdp.waitFor(
+        `document.getElementById('nav-graph-workspace-btn')?.classList.contains('active') && document.getElementById('graph-mode-subgraph-btn')?.classList.contains('active') && Boolean(document.querySelector('#cy canvas'))`,
+        { timeoutMs: 8000, label: "Subgraph canvas rendered for theme parity" },
+      );
       await cdp.evalJs(`document.querySelector('#renderer-toggle button[data-renderer="webgl"]').click()`);
       await cdp.waitFor(
         `document.getElementById('renderer-status')?.textContent?.includes('WebGL') && Boolean(document.querySelector('#cy canvas.webgl-label-overlay'))`,
         { timeoutMs: 8000, label: "WebGL renderer active for theme parity" },
       );
 
-      // Cycle dark -> system -> light -> dark -> system while WebGL is active
+      // Cycle dark -> system while WebGL is active
       await cdp.evalJs(`document.getElementById("theme-toggle").click()`); // -> system
       await cdp.evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
       const backToSys = await readThemeState();
@@ -1538,6 +1566,418 @@ async function runSuite() {
       assert.equal(backToSys.sysVis, true, "System icon should be visible after cycling back");
 
       await cdp.evalJs(`document.querySelector('#renderer-toggle button[data-renderer="auto"]').click()`);
+    });
+
+    // Test 12: WS-4.5 3-tab topbar & zero overflow across desktop, tablet, and phone
+    await runTest("12. WS-4.5 3-tab topbar & zero overflow across viewports", async () => {
+      const navInfo = await cdp.evalJs(`(() => {
+        const btns = Array.from(document.querySelectorAll("#main-nav .nav-btn"));
+        return {
+          count: btns.length,
+          views: btns.map((b) => b.dataset.view),
+          labels: btns.map((b) => b.textContent.trim()),
+        };
+      })()`);
+      assert.equal(navInfo.count, 3, `Expected exact 3 primary topbar tabs, got ${navInfo.count}`);
+      assert.deepEqual(navInfo.views, ["graph-view", "data", "delta-studio"]);
+      assert.deepEqual(navInfo.labels, ["Graph", "Data", "Delta Studio"]);
+
+      const viewports = [
+        { name: "desktop-1440", width: 1440, height: 900, dpr: 1, mobile: false },
+        { name: "tablet-768", width: 768, height: 1024, dpr: 2, mobile: true },
+        { name: "phone-390", width: 390, height: 844, dpr: 3, mobile: true },
+      ];
+      try {
+        for (const vp of viewports) {
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: vp.width,
+            height: vp.height,
+            deviceScaleFactor: vp.dpr,
+            mobile: vp.mobile,
+          });
+          await cdp.evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+          const ov = await cdp.evalJs(`(() => {
+            const doc = document.documentElement;
+            const nav = document.getElementById("main-nav");
+            const topbar = document.querySelector(".topbar");
+            return {
+              docScrollW: doc.scrollWidth,
+              docClientW: doc.clientWidth,
+              navScrollW: nav ? nav.scrollWidth : 0,
+              navClientW: nav ? nav.clientWidth : 0,
+              topbarScrollW: topbar ? topbar.scrollWidth : 0,
+              topbarClientW: topbar ? topbar.clientWidth : 0,
+            };
+          })()`);
+          assert.ok(
+            ov.docScrollW <= ov.docClientW + 1,
+            `${vp.name}: document horizontal overflow (${ov.docScrollW} > ${ov.docClientW})`,
+          );
+          assert.ok(
+            ov.navScrollW <= ov.navClientW + 1,
+            `${vp.name}: #main-nav horizontal overflow (${ov.navScrollW} > ${ov.navClientW})`,
+          );
+          assert.ok(
+            ov.topbarScrollW <= ov.topbarClientW + 1,
+            `${vp.name}: .topbar horizontal overflow (${ov.topbarScrollW} > ${ov.topbarClientW})`,
+          );
+        }
+      } finally {
+        await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+      }
+    });
+
+    // Test 13: WS-4.5.0 Unified Graph Workspace (#canvas-mode-switcher, HUD non-overlap, persistence)
+    await runTest("13. WS-4.5.0 Unified Graph Workspace, HUD non-overlap & persistence", async () => {
+      await cdp.evalJs(`localStorage.removeItem("knowgraph_client_state_v1")`);
+      await cdp.send("Page.navigate", { url: `${baseUrl}/?ws450=1` });
+      await cdp.waitFor(
+        `document.querySelectorAll('#graph-selector option').length >= 2 && document.getElementById('graph-mode-meta-btn')?.classList.contains('active')`,
+        { timeoutMs: 15000, label: "fresh bootstrap on Meta-Graph" },
+      );
+
+      // Subgraph segment starts disabled without .has-subgraph
+      const initSubgraph = await cdp.evalJs(`(() => {
+        const btn = document.getElementById("graph-mode-subgraph-btn");
+        return {
+          disabled: Boolean(btn?.disabled),
+          hasSubgraph: Boolean(btn?.classList.contains("has-subgraph")),
+        };
+      })()`);
+      assert.equal(initSubgraph.disabled, true, "#graph-mode-subgraph-btn should start disabled");
+      assert.equal(initSubgraph.hasSubgraph, false, "#graph-mode-subgraph-btn should not have .has-subgraph initially");
+
+      // Keyboard ArrowRight / ArrowLeft on #canvas-mode-switcher (with subgraph disabled -> cycles meta <-> overview)
+      await cdp.evalJs(`document.getElementById("graph-mode-meta-btn").focus()`);
+      await cdp.dispatchKey({ key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+      assert.equal(await cdp.evalJs(`document.activeElement?.id`), "graph-mode-overview-btn");
+      await cdp.dispatchKey({ key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 });
+      assert.equal(await cdp.evalJs(`document.activeElement?.id`), "graph-mode-meta-btn");
+
+      // Open a subgraph and verify #graph-mode-subgraph-btn enables with indicator
+      await cdp.evalJs(`(() => {
+        const sel = document.getElementById("graph-selector");
+        sel.value = "alpha_pipeline";
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+      await cdp.waitFor(
+        `!document.getElementById('graph-mode-subgraph-btn')?.disabled && document.getElementById('graph-mode-subgraph-btn')?.classList.contains('active') && document.getElementById('graph-mode-subgraph-btn')?.classList.contains('has-subgraph')`,
+        { timeoutMs: 8000, label: "Subgraph segment enabled and active" },
+      );
+
+      // Keyboard ArrowRight / ArrowLeft now cycles all 3 modes
+      await cdp.evalJs(`document.getElementById("graph-mode-meta-btn").focus()`);
+      await cdp.dispatchKey({ key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+      assert.equal(await cdp.evalJs(`document.activeElement?.id`), "graph-mode-overview-btn");
+      await cdp.dispatchKey({ key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+      assert.equal(await cdp.evalJs(`document.activeElement?.id`), "graph-mode-subgraph-btn");
+      await cdp.dispatchKey({ key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 });
+      assert.equal(await cdp.evalJs(`document.activeElement?.id`), "graph-mode-overview-btn");
+
+      // Zero bounding-box overlap between #canvas-mode-switcher, #canvas-tab-info, #canvas-truncation-hud, #canvas-hud
+      await cdp.waitFor(`Boolean(document.querySelector('#cy canvas'))`, {
+        timeoutMs: 8000,
+        label: "Subgraph canvas ready before HUD overlap check",
+      });
+      await cdp.evalJs(`new Promise((r) => setTimeout(r, 150))`);
+      const viewports = [
+        { name: "desktop-1440", width: 1440, height: 900, dpr: 1, mobile: false },
+        { name: "tablet-768", width: 768, height: 1024, dpr: 2, mobile: true },
+        { name: "phone-390", width: 390, height: 844, dpr: 3, mobile: true },
+      ];
+      try {
+        await cdp.evalJs(`(() => {
+          const hud = document.getElementById("canvas-truncation-hud");
+          const txt = document.getElementById("canvas-truncation-text");
+          if (txt) txt.textContent = "Showing top 200 of 1,500 hubs";
+          hud?.classList.remove("hidden");
+        })()`);
+
+        for (const vp of viewports) {
+          await cdp.send("Emulation.setDeviceMetricsOverride", {
+            width: vp.width,
+            height: vp.height,
+            deviceScaleFactor: vp.dpr,
+            mobile: vp.mobile,
+          });
+          await cdp.evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+          const overlaps = await cdp.evalJs(`(() => {
+            const ids = ["canvas-mode-switcher", "canvas-tab-info", "canvas-truncation-hud", "canvas-hud"];
+            const rects = [];
+            for (const id of ids) {
+              const el = document.getElementById(id);
+              if (!el || el.classList.contains("hidden")) continue;
+              const cs = getComputedStyle(el);
+              if (cs.display === "none" || cs.visibility === "hidden") continue;
+              const r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) continue;
+              rects.push({ id, left: r.left, right: r.right, top: r.top, bottom: r.bottom });
+            }
+            const collisions = [];
+            for (let i = 0; i < rects.length; i++) {
+              for (let j = i + 1; j < rects.length; j++) {
+                const a = rects[i];
+                const b = rects[j];
+                const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                if (overlapX > 1 && overlapY > 1) {
+                  collisions.push({ a: a.id, b: b.id, overlapX: Math.round(overlapX), overlapY: Math.round(overlapY) });
+                }
+              }
+            }
+            return { checked: rects.map((r) => r.id), collisions };
+          })()`);
+          assert.ok(
+            overlaps.checked.includes("canvas-mode-switcher") && overlaps.checked.includes("canvas-truncation-hud"),
+            `${vp.name}: expected canvas-mode-switcher and canvas-truncation-hud to be visible (checked=${JSON.stringify(overlaps.checked)})`,
+          );
+          assert.deepEqual(
+            overlaps.collisions,
+            [],
+            `${vp.name}: HUD bounding-box overlap detected: ${JSON.stringify(overlaps.collisions)}`,
+          );
+        }
+      } finally {
+        await cdp.evalJs(`document.getElementById("canvas-truncation-hud")?.classList.add("hidden")`).catch(() => {});
+        await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+      }
+
+      // Switch to Big Image -> switch away to Data -> switch back to Graph -> restores Big Image
+      await cdp.evalJs(`document.getElementById("graph-mode-overview-btn").click()`);
+      await cdp.waitFor(`document.getElementById('graph-mode-overview-btn')?.classList.contains('active')`, {
+        timeoutMs: 5000,
+        label: "Big Image active",
+      });
+      await cdp.evalJs(`document.getElementById("nav-data-btn").click()`);
+      await cdp.waitFor(`document.getElementById('nav-data-btn')?.classList.contains('active')`, {
+        timeoutMs: 5000,
+        label: "Switched away to Data",
+      });
+      await cdp.evalJs(`document.getElementById("nav-graph-workspace-btn").click()`);
+      await cdp.waitFor(
+        `document.getElementById('nav-graph-workspace-btn')?.classList.contains('active') && document.getElementById('graph-mode-overview-btn')?.classList.contains('active')`,
+        { timeoutMs: 5000, label: "Returned to Graph restoring Big Image" },
+      );
+
+      // Reload without hash -> persists graphMode ("overview")
+      await cdp.evalJs(`window.history.replaceState(null, "", "/")`);
+      await cdp.send("Page.reload");
+      await cdp.waitFor(
+        `document.querySelectorAll('#graph-selector option').length >= 2 && document.getElementById('nav-graph-workspace-btn')?.classList.contains('active') && document.getElementById('graph-mode-overview-btn')?.classList.contains('active')`,
+        { timeoutMs: 15000, label: "graphMode persisted across reload" },
+      );
+
+      // #brand-home jumps directly to Meta-Graph
+      await cdp.evalJs(`document.getElementById("brand-home").click()`);
+      await cdp.waitFor(
+        `document.getElementById('nav-graph-workspace-btn')?.classList.contains('active') && document.getElementById('graph-mode-meta-btn')?.classList.contains('active')`,
+        { timeoutMs: 5000, label: "#brand-home jumped to Meta-Graph" },
+      );
+    });
+
+    // Test 14: WS-4.5.1 Unified Data Workspace (#nav-data-btn + #data-subtab-bar)
+    await runTest("14. WS-4.5.1 Unified Data Workspace, badges, virtualized table & persistence", async () => {
+      const srvAudit = await fetch(`${baseUrl}/api/v1/audit?mode=folded`).then((r) => r.json());
+      const expectedAuditIssues = Number(srvAudit.fail_count ?? 0) + Number(srvAudit.warn_count ?? 0);
+
+      await cdp.evalJs(`document.getElementById("nav-data-btn").click()`);
+      await cdp.waitFor(
+        `!document.getElementById('data-subtab-bar')?.classList.contains('hidden') && document.getElementById('data-subtab-table-btn')?.classList.contains('active') && Boolean(document.querySelector('#tbl-host table thead'))`,
+        { timeoutMs: 8000, label: "Data workspace opened on Table sub-tab" },
+      );
+
+      // Wait for live badges to populate
+      await cdp.waitFor(
+        `!document.getElementById('data-subtab-table-badge')?.classList.contains('hidden') && !document.getElementById('data-subtab-audit-badge')?.classList.contains('hidden')`,
+        { timeoutMs: 8000, label: "Table and Audit sub-tab badges populated" },
+      );
+
+      const dataMetrics = await cdp.evalJs(`(() => {
+        const bar = document.getElementById("data-subtab-bar");
+        const secondary = document.getElementById("secondary-view");
+        const thead = document.querySelector("#tbl-host table thead");
+        const tblBadge = document.getElementById("data-subtab-table-badge")?.textContent?.trim() || "";
+        const auditBadge = document.getElementById("data-subtab-audit-badge")?.textContent?.trim() || "";
+        const barRect = bar.getBoundingClientRect();
+        const theadRect = thead.getBoundingClientRect();
+        const secCs = getComputedStyle(secondary);
+        return {
+          barBottom: barRect.bottom,
+          theadTop: theadRect.top,
+          secondaryOverflowY: secCs.overflowY,
+          tblBadgeNum: Number(tblBadge.replace(/,/g, "")),
+          auditBadgeNum: Number(auditBadge.replace(/,/g, "")),
+        };
+      })()`);
+
+      assert.ok(
+        dataMetrics.theadTop >= dataMetrics.barBottom - 1,
+        `Table header clipped by #data-subtab-bar (theadTop=${dataMetrics.theadTop} < barBottom=${dataMetrics.barBottom})`,
+      );
+      assert.equal(
+        dataMetrics.secondaryOverflowY,
+        "hidden",
+        `Expected .secondary-view overflowY=hidden in table mode to prevent double scrollbars, got ${dataMetrics.secondaryOverflowY}`,
+      );
+      assert.ok(dataMetrics.tblBadgeNum > 0, `Expected Table badge > 0, got ${dataMetrics.tblBadgeNum}`);
+      assert.equal(
+        dataMetrics.auditBadgeNum,
+        expectedAuditIssues,
+        `Expected Audit badge=${expectedAuditIssues}, got ${dataMetrics.auditBadgeNum}`,
+      );
+
+      // Keyboard nav on #data-subtab-bar
+      await cdp.evalJs(`document.getElementById("data-subtab-table-btn").focus()`);
+      await cdp.dispatchKey({ key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+      assert.equal(await cdp.evalJs(`document.activeElement?.id`), "data-subtab-audit-btn");
+      await cdp.dispatchKey({ key: "ArrowRight", code: "ArrowRight", keyCode: 39 });
+      assert.equal(await cdp.evalJs(`document.activeElement?.id`), "data-subtab-schema-btn");
+      await cdp.dispatchKey({ key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 });
+      assert.equal(await cdp.evalJs(`document.activeElement?.id`), "data-subtab-audit-btn");
+
+      // Click Audit then Schema
+      await cdp.evalJs(`document.getElementById("data-subtab-audit-btn").click()`);
+      await cdp.waitFor(
+        `document.getElementById('data-subtab-audit-btn')?.classList.contains('active') && Boolean(document.querySelector('.tab-info-details[data-tab-info="audit"]'))`,
+        { timeoutMs: 5000, label: "Audit sub-tab rendered" },
+      );
+      await cdp.evalJs(`document.getElementById("data-subtab-schema-btn").click()`);
+      await cdp.waitFor(
+        `document.getElementById('data-subtab-schema-btn')?.classList.contains('active') && Boolean(document.querySelector('.tab-info-details[data-tab-info="schema"]'))`,
+        { timeoutMs: 5000, label: "Schema sub-tab rendered" },
+      );
+
+      // Switch away to Graph and back to Data -> restores Schema
+      await cdp.evalJs(`document.getElementById("nav-graph-workspace-btn").click()`);
+      await cdp.waitFor(`document.getElementById('data-subtab-bar')?.classList.contains('hidden')`, {
+        timeoutMs: 5000,
+        label: "Data sub-tab bar hidden in Graph workspace",
+      });
+      await cdp.evalJs(`document.getElementById("nav-data-btn").click()`);
+      await cdp.waitFor(
+        `document.getElementById('nav-data-btn')?.classList.contains('active') && document.getElementById('data-subtab-schema-btn')?.classList.contains('active')`,
+        { timeoutMs: 5000, label: "Returning to Data restores Schema sub-tab" },
+      );
+
+      // Reload without hash -> persists dataSubtab ("schema")
+      await cdp.evalJs(`window.history.replaceState(null, "", "/")`);
+      await cdp.send("Page.reload");
+      await cdp.waitFor(
+        `document.querySelectorAll('#graph-selector option').length >= 2 && document.getElementById('nav-data-btn')?.classList.contains('active') && document.getElementById('data-subtab-schema-btn')?.classList.contains('active')`,
+        { timeoutMs: 15000, label: "dataSubtab persisted across reload" },
+      );
+    });
+
+    // Test 15: WS-4.5.2 Delta Studio + Archive Consolidation & Legacy #view=* Hash Aliases
+    await runTest("15. WS-4.5.2 Delta Studio Archive consolidation & legacy #view=* aliases", async () => {
+      await cdp.evalJs(`document.querySelector('#main-nav .nav-btn[data-view="delta-studio"]').click()`);
+      await cdp.waitFor(
+        `Boolean(document.getElementById('ds-subtab-bar') && document.getElementById('ds-tab-draft') && document.getElementById('ds-tab-archive'))`,
+        { timeoutMs: 5000, label: "Delta Studio sub-tab bar rendered" },
+      );
+
+      // Archive panel starts hidden and empty (lazy load)
+      const beforeArchive = await cdp.evalJs(`({
+        draftActive: document.getElementById("ds-tab-draft")?.classList.contains("active"),
+        archiveHidden: Boolean(document.getElementById("ds-panel-archive")?.hidden),
+        archiveChildren: document.getElementById("ds-panel-archive")?.childElementCount ?? -1,
+      })`);
+      assert.equal(beforeArchive.draftActive, true, "Draft tab should be active by default");
+      assert.equal(beforeArchive.archiveHidden, true, "Archive panel should be hidden initially");
+      assert.equal(beforeArchive.archiveChildren, 0, "Archive panel should load lazily (empty before activation)");
+
+      // Edit unsaved draft op and add a second op
+      await cdp.evalJs(`(() => {
+        const ta = document.querySelector(".ds-op-json");
+        ta.value = JSON.stringify({
+          op: "update_node",
+          target_id: "method:hurdle_model",
+          reason: "WS452_UNSAVED_DRAFT_MARKER",
+          source: "user:e2e",
+          data: { properties: { preserved: true } }
+        }, null, 2);
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
+        document.getElementById("ds-add-op-btn")?.click();
+      })()`);
+
+      const opCountBefore = await cdp.evalJs(`document.querySelectorAll(".ds-op-json").length`);
+      assert.equal(opCountBefore, 2, "Expected 2 draft op editors before switching to Archive");
+
+      // Switch to Archive sub-tab -> lazily loads archive entries
+      await cdp.evalJs(`document.getElementById("ds-tab-archive").click()`);
+      await cdp.waitFor(
+        `!document.getElementById('ds-panel-archive')?.hidden && document.getElementById('ds-panel-archive')?.textContent?.includes('alpha_pipeline__archived_20261226T120000Z.jsonl')`,
+        { timeoutMs: 8000, label: "Archive sub-tab lazily loaded archive entries" },
+      );
+      assert.equal(
+        await cdp.evalJs(`Boolean(document.getElementById("ds-panel-draft")?.hidden)`),
+        true,
+        "Draft panel should be hidden while Archive is active",
+      );
+
+      // Switch back to Draft -> unsaved draft ops preserved intact
+      await cdp.evalJs(`document.getElementById("ds-tab-draft").click()`);
+      await cdp.waitFor(`!document.getElementById('ds-panel-draft')?.hidden`, {
+        timeoutMs: 5000,
+        label: "Draft panel restored",
+      });
+      const preserved = await cdp.evalJs(`(() => {
+        const tas = Array.from(document.querySelectorAll(".ds-op-json"));
+        return {
+          count: tas.length,
+          firstValue: tas[0]?.value || "",
+        };
+      })()`);
+      assert.equal(preserved.count, 2, "Draft op count should be preserved across Archive toggle");
+      assert.ok(
+        preserved.firstValue.includes("WS452_UNSAVED_DRAFT_MARKER"),
+        "Unsaved draft op text should be preserved across Archive toggle",
+      );
+
+      // Verify all legacy #view=* hash aliases (plus #/archive)
+      const aliasCases = [
+        {
+          hash: "#view=meta",
+          check: `document.getElementById('nav-graph-workspace-btn')?.classList.contains('active') && document.getElementById('graph-mode-meta-btn')?.classList.contains('active')`,
+        },
+        {
+          hash: "#view=overview",
+          check: `document.getElementById('nav-graph-workspace-btn')?.classList.contains('active') && document.getElementById('graph-mode-overview-btn')?.classList.contains('active')`,
+        },
+        {
+          hash: "#view=graph&slug=alpha_pipeline",
+          check: `document.getElementById('nav-graph-workspace-btn')?.classList.contains('active') && document.getElementById('graph-mode-subgraph-btn')?.classList.contains('active')`,
+        },
+        {
+          hash: "#view=table",
+          check: `document.getElementById('nav-data-btn')?.classList.contains('active') && document.getElementById('data-subtab-table-btn')?.classList.contains('active')`,
+        },
+        {
+          hash: "#view=audit",
+          check: `document.getElementById('nav-data-btn')?.classList.contains('active') && document.getElementById('data-subtab-audit-btn')?.classList.contains('active')`,
+        },
+        {
+          hash: "#view=schema",
+          check: `document.getElementById('nav-data-btn')?.classList.contains('active') && document.getElementById('data-subtab-schema-btn')?.classList.contains('active')`,
+        },
+        {
+          hash: "#view=archive",
+          check: `document.querySelector('#main-nav .nav-btn[data-view="delta-studio"]')?.classList.contains('active') && document.getElementById('ds-tab-archive')?.classList.contains('active') && !document.getElementById('ds-panel-archive')?.hidden`,
+        },
+        {
+          hash: "#/archive",
+          check: `document.querySelector('#main-nav .nav-btn[data-view="delta-studio"]')?.classList.contains('active') && document.getElementById('ds-tab-archive')?.classList.contains('active') && !document.getElementById('ds-panel-archive')?.hidden`,
+        },
+      ];
+
+      for (let i = 0; i < aliasCases.length; i++) {
+        const { hash, check } = aliasCases[i];
+        await cdp.send("Page.navigate", { url: `${baseUrl}/?alias=${i}${hash}` });
+        await cdp.waitFor(
+          `document.querySelectorAll('#graph-selector option').length >= 2 && (${check})`,
+          { timeoutMs: 12000, label: `Legacy hash alias ${hash}` },
+        );
+      }
     });
 
     const passed = results.filter((r) => r.status === "PASS").length;

@@ -3,8 +3,9 @@
 import { api } from "./api.js";
 import { applyDeltaPreviewDiff, clearDeltaPreviewDiff } from "./canvas.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
-import { appState } from "./state.js";
+import { appState, DELTA_STUDIO_TABS } from "./state.js";
 import { createTabInfoBlock } from "./tab_info.js";
+import { renderArchiveView } from "./views.js";
 
 const OP_TEMPLATES = {
   add_node: {
@@ -92,10 +93,23 @@ const OP_TEMPLATES = {
 };
 
 let studioOps = [structuredClone(OP_TEMPLATES.update_node)];
+let studioOpRawTexts = null;
+const studioDraftForm = {
+  targetGraph: null,
+  actor: "user",
+  sourceChat: "knowgraph-app:delta-studio",
+  summary: "Validated delta draft composed in knowgraph-app Delta Studio",
+  autoCanon: true,
+  addOpKind: "add_node",
+};
 let lastCompiled = null;
+let lastCompiledTargetGraph = null;
 
 function syncTextareasIntoStudioOps() {
-  document.querySelectorAll(".ds-op-json").forEach((ta, i) => {
+  const textareas = document.querySelectorAll(".ds-op-json");
+  if (!textareas.length) return;
+  studioOpRawTexts = Array.from(textareas, (ta) => ta.value);
+  textareas.forEach((ta, i) => {
     try {
       studioOps[i] = JSON.parse(ta.value);
     } catch {
@@ -227,6 +241,158 @@ function buildLiveDeltasAndModeCard({
   );
 }
 
+function renderValidationResult(out, res, { onPreviewOnCanvas } = {}) {
+  if (!out || !res) return;
+  const dry = res.dry_run;
+  const preview = res.preview || dry;
+  const hasPreviewIds =
+    preview &&
+    ((Array.isArray(preview.added_ids) && preview.added_ids.length > 0) ||
+      (Array.isArray(preview.updated_ids) && preview.updated_ids.length > 0) ||
+      (Array.isArray(preview.conflict_ids) && preview.conflict_ids.length > 0));
+
+  const dryNodes = dry
+    ? [
+        el(
+          "div",
+          { class: "btn-row", style: "margin:6px 0;" },
+          el("span", { class: "pill" }, `Nodes: ${dry.before.nodes} → ${dry.after.nodes}`),
+          el("span", { class: "pill" }, `Edges: ${dry.before.edges} → ${dry.after.edges}`),
+          el(
+            "span",
+            { class: "pill" },
+            `Conflicts: ${dry.before.conflicts} → ${dry.after.conflicts}`
+          )
+        ),
+        ...(dry.op_outcomes || []).map((o) => {
+          const outcomeKind =
+            o.outcome === "applied" ? "ok" : o.outcome === "collision" ? "fail" : "warn";
+          const diffText = (o.diff_summary || []).join(", ");
+          return el(
+            "div",
+            { class: "muted-note" },
+            `Line ${o.line}: `,
+            el("strong", null, o.op),
+            ` ${o.target_id} → `,
+            el("span", { class: `pill pill-${outcomeKind}` }, o.outcome),
+            diffText ? ` ${diffText}` : ""
+          );
+        }),
+      ]
+    : [];
+
+  const previewCanvasBtn = hasPreviewIds
+    ? el(
+        "button",
+        {
+          type: "button",
+          class: "btn btn-primary btn-xs",
+          id: "ds-preview-canvas-btn",
+          onClick: () => {
+            if (typeof onPreviewOnCanvas === "function") {
+              onPreviewOnCanvas(appState.deltaPreviewDiff);
+            }
+          },
+        },
+        "Preview Diff on Canvas"
+      )
+    : null;
+
+  const clearPreviewBtn = hasPreviewIds
+    ? el(
+        "button",
+        {
+          type: "button",
+          class: "btn btn-xs",
+          id: "ds-clear-preview-btn",
+          onClick: () => {
+            appState.deltaPreviewDiff = null;
+            clearDeltaPreviewDiff();
+          },
+        },
+        "Clear Preview"
+      )
+    : null;
+
+  const copyBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn btn-xs",
+      id: "ds-copy-btn",
+      onClick: () => {
+        navigator.clipboard?.writeText(lastCompiled.compiled_jsonl).catch(() => {});
+      },
+    },
+    "Copy JSONL"
+  );
+
+  const downloadBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn btn-primary btn-xs",
+      id: "ds-download-btn",
+      title: `Download ${res.suggested_filename}`,
+      style: "white-space: normal; overflow-wrap: anywhere; max-width: 100%;",
+      onClick: () => {
+        const blob = new Blob([lastCompiled.compiled_jsonl], { type: "application/jsonl" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = lastCompiled.suggested_filename;
+        a.click();
+        URL.revokeObjectURL(url);
+      },
+    },
+    `Download ${res.suggested_filename}`
+  );
+
+  replaceChildrenSafe(
+    out,
+    el(
+      "div",
+      { class: "btn-row" },
+      el(
+        "span",
+        { class: `pill pill-${res.valid ? "ok" : "fail"}` },
+        res.valid ? "VALID v1.2.0 DELTA" : `INVALID (${res.errors.length} error(s))`
+      ),
+      el("span", { class: "pill pill-warn" }, `${res.warnings.length} warning(s)`)
+    ),
+    el(
+      "div",
+      { class: "muted-note", style: "margin:6px 0;" },
+      "Target filename: ",
+      el("span", { class: "record-id" }, res.suggested_relpath)
+    ),
+    ...res.errors.map((e) =>
+      el(
+        "div",
+        { class: "pill pill-fail ds-status-pill" },
+        `[ERR op#${e.index + 1} ${e.field}] ${e.message}`
+      )
+    ),
+    ...res.warnings.map((w) =>
+      el(
+        "div",
+        { class: "pill pill-warn ds-status-pill" },
+        `[WARN op#${w.index + 1} ${w.field}] ${w.message}`
+      )
+    ),
+    ...dryNodes,
+    el(
+      "div",
+      { class: "btn-row", style: "margin:8px 0;" },
+      previewCanvasBtn,
+      clearPreviewBtn,
+      downloadBtn,
+      copyBtn
+    ),
+    el("pre", { class: "code-block" }, res.compiled_jsonl)
+  );
+}
+
 export async function renderDeltaStudioView(
   container,
   {
@@ -236,12 +402,21 @@ export async function renderDeltaStudioView(
     onOpenAudit,
     onModeChange,
     onHighlightDeltaChange,
+    onTabChange,
     reloadRequiresToken = false,
   } = {}
 ) {
   const hubs = appState.meta?.hubs || [];
   const defaultSlug = appState.activeSlug || hubs[0]?.id || "";
+  const selectedTargetSlug =
+    studioDraftForm.targetGraph && hubs.some((h) => h.id === studioDraftForm.targetGraph)
+      ? studioDraftForm.targetGraph
+      : defaultSlug;
   const activeSlug = appState.activeSlug || "";
+  const initialTab = DELTA_STUDIO_TABS.has(appState.deltaStudioTab)
+    ? appState.deltaStudioTab
+    : "draft";
+  appState.deltaStudioTab = initialTab;
 
   let deltas = [];
   let deltasError = null;
@@ -367,8 +542,53 @@ export async function renderDeltaStudioView(
         )
       );
 
-  replaceChildrenSafe(
-    container,
+  const draftTabBtn = el(
+    "button",
+    {
+      type: "button",
+      id: "ds-tab-draft",
+      class: initialTab === "draft" ? "workspace-subtab-btn active" : "workspace-subtab-btn",
+      role: "tab",
+      "aria-selected": initialTab === "draft" ? "true" : "false",
+      dataset: { dsTab: "draft" },
+    },
+    "Draft & Deltas"
+  );
+
+  const archiveTabBtn = el(
+    "button",
+    {
+      type: "button",
+      id: "ds-tab-archive",
+      class: initialTab === "archive" ? "workspace-subtab-btn active" : "workspace-subtab-btn",
+      role: "tab",
+      "aria-selected": initialTab === "archive" ? "true" : "false",
+      dataset: { dsTab: "archive" },
+    },
+    "Archive"
+  );
+
+  const subtabBar = el(
+    "div",
+    {
+      id: "ds-subtab-bar",
+      class: "workspace-subtab-bar ds-subtab-bar",
+      role: "tablist",
+      "aria-label": "Delta Studio sections",
+    },
+    draftTabBtn,
+    archiveTabBtn
+  );
+
+  const draftPanel = el(
+    "div",
+    {
+      id: "ds-panel-draft",
+      class: "ds-tabpanel",
+      role: "tabpanel",
+      "aria-labelledby": "ds-tab-draft",
+      hidden: initialTab !== "draft",
+    },
     createTabInfoBlock("delta-studio"),
     buildLiveDeltasAndModeCard({
       onReload,
@@ -395,7 +615,7 @@ export async function renderDeltaStudioView(
         el(
           "select",
           { id: "ds-target-graph", class: "select-input" },
-          hubs.map((h) => el("option", { value: h.id, selected: h.id === defaultSlug }, h.id))
+          hubs.map((h) => el("option", { value: h.id, selected: h.id === selectedTargetSlug }, h.id))
         ),
         el(
           "div",
@@ -407,9 +627,9 @@ export async function renderDeltaStudioView(
             el(
               "select",
               { id: "ds-actor", class: "select-input" },
-              el("option", { value: "user", selected: true }, "user"),
-              el("option", { value: "gemini" }, "gemini"),
-              el("option", { value: "script" }, "script")
+              el("option", { value: "user", selected: studioDraftForm.actor === "user" }, "user"),
+              el("option", { value: "gemini", selected: studioDraftForm.actor === "gemini" }, "gemini"),
+              el("option", { value: "script", selected: studioDraftForm.actor === "script" }, "script")
             )
           ),
           el(
@@ -419,7 +639,7 @@ export async function renderDeltaStudioView(
             el("input", {
               id: "ds-source-chat",
               class: "text-input",
-              value: "knowgraph-app:delta-studio",
+              value: studioDraftForm.sourceChat,
             })
           )
         ),
@@ -427,12 +647,12 @@ export async function renderDeltaStudioView(
         el("input", {
           id: "ds-summary",
           class: "text-input",
-          value: "Validated delta draft composed in knowgraph-app Delta Studio",
+          value: studioDraftForm.summary,
         }),
         el(
           "label",
           { class: "check-row" },
-          el("input", { type: "checkbox", id: "ds-auto-canon", checked: true }),
+          el("input", { type: "checkbox", id: "ds-auto-canon", checked: Boolean(studioDraftForm.autoCanon) }),
           el("span", null, "Auto-canonicalize symmetric edges (src < dst)")
         ),
         el(
@@ -446,9 +666,11 @@ export async function renderDeltaStudioView(
           el(
             "select",
             { id: "ds-add-op-kind", class: "select-input-sm" },
-            Object.keys(OP_TEMPLATES).map((k) => el("option", { value: k }, k))
+            Object.keys(OP_TEMPLATES).map((k) =>
+              el("option", { value: k, selected: studioDraftForm.addOpKind === k }, k)
+            )
           ),
-          el("button", { class: "btn btn-xs", id: "ds-add-op-btn" }, "+ Add Op")
+          el("button", { type: "button", class: "btn btn-xs", id: "ds-add-op-btn" }, "+ Add Op")
         ),
         el("div", {
           id: "ds-ops-list",
@@ -457,7 +679,7 @@ export async function renderDeltaStudioView(
         el(
           "div",
           { class: "btn-row", style: "margin-top:8px;" },
-          el("button", { class: "btn btn-primary", id: "ds-validate-btn" }, "Validate & Dry-Run Fold")
+          el("button", { type: "button", class: "btn btn-primary", id: "ds-validate-btn" }, "Validate & Dry-Run Fold")
         )
       ),
       el(
@@ -479,13 +701,118 @@ export async function renderDeltaStudioView(
     )
   );
 
+  const archivePanel = el("div", {
+    id: "ds-panel-archive",
+    class: "ds-tabpanel",
+    role: "tabpanel",
+    "aria-labelledby": "ds-tab-archive",
+    hidden: initialTab !== "archive",
+  });
+
+  replaceChildrenSafe(container, subtabBar, draftPanel, archivePanel);
+
+  let archiveLoaded = false;
+  let archiveLoading = null;
+
+  const ensureArchiveLoaded = async () => {
+    if (archiveLoaded) return;
+    if (archiveLoading) return archiveLoading;
+    replaceChildrenSafe(archivePanel, el("div", { class: "muted-note" }, "Loading archive..."));
+    archiveLoading = renderArchiveView(archivePanel)
+      .then(() => {
+        archiveLoaded = true;
+      })
+      .catch((err) => {
+        replaceChildrenSafe(
+          archivePanel,
+          el(
+            "div",
+            { class: "meta-card" },
+            el("div", { class: "pill pill-fail ds-status-pill" }, `Failed to load archive: ${err?.message || err}`),
+            el(
+              "div",
+              { class: "btn-row", style: "margin-top:8px;" },
+              el(
+                "button",
+                {
+                  type: "button",
+                  class: "btn btn-xs",
+                  onClick: () => {
+                    archiveLoaded = false;
+                    ensureArchiveLoaded();
+                  },
+                },
+                "Retry"
+              )
+            )
+          )
+        );
+      })
+      .finally(() => {
+        archiveLoading = null;
+      });
+    return archiveLoading;
+  };
+
+  const activateTab = (tab, { notify = true } = {}) => {
+    const nextTab = DELTA_STUDIO_TABS.has(tab) ? tab : "draft";
+    syncTextareasIntoStudioOps();
+    appState.deltaStudioTab = nextTab;
+    const isDraft = nextTab === "draft";
+    draftTabBtn.classList.toggle("active", isDraft);
+    draftTabBtn.setAttribute("aria-selected", isDraft ? "true" : "false");
+    archiveTabBtn.classList.toggle("active", !isDraft);
+    archiveTabBtn.setAttribute("aria-selected", !isDraft ? "true" : "false");
+    draftPanel.hidden = !isDraft;
+    archivePanel.hidden = isDraft;
+    if (notify && typeof onTabChange === "function") {
+      onTabChange(nextTab);
+    }
+    if (!isDraft) {
+      ensureArchiveLoaded();
+    }
+  };
+
+  draftTabBtn.addEventListener("click", () => activateTab("draft"));
+  archiveTabBtn.addEventListener("click", () => activateTab("archive"));
+  subtabBar.addEventListener("keydown", (e) => {
+    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
+    const tabs = Array.from(subtabBar.querySelectorAll(".workspace-subtab-btn:not(:disabled)"));
+    if (!tabs.length) return;
+    const idx = tabs.indexOf(document.activeElement);
+    if (idx === -1) return;
+    e.preventDefault();
+    let nextIdx = idx;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabs.length - 1;
+    tabs[nextIdx].focus();
+  });
+
   const renderOpsList = () => {
     const heading = document.getElementById("ds-ops-heading");
     if (heading) heading.textContent = `2. Operations (${studioOps.length})`;
     const host = document.getElementById("ds-ops-list");
     if (!host) return;
-    const opCards = studioOps.map((op, idx) =>
-      el(
+    const opCards = studioOps.map((op, idx) => {
+      const rawText =
+        Array.isArray(studioOpRawTexts) && typeof studioOpRawTexts[idx] === "string"
+          ? studioOpRawTexts[idx]
+          : JSON.stringify(op, null, 2);
+      const ta = el("textarea", { class: "textarea-input ds-op-json", dataset: { idx } }, rawText);
+      ta.addEventListener("input", () => {
+        if (!Array.isArray(studioOpRawTexts) || studioOpRawTexts.length !== studioOps.length) {
+          studioOpRawTexts = studioOps.map((item) => JSON.stringify(item, null, 2));
+        }
+        studioOpRawTexts[idx] = ta.value;
+        try {
+          studioOps[idx] = JSON.parse(ta.value);
+        } catch {
+          // Keep last valid object while user is mid-edit
+        }
+      });
+      return el(
         "div",
         { class: "ds-op-card" },
         el(
@@ -495,28 +822,51 @@ export async function renderDeltaStudioView(
           el(
             "button",
             {
+              type: "button",
               class: "btn btn-xs ds-del-op",
               dataset: { idx },
               onClick: () => {
                 syncTextareasIntoStudioOps();
                 studioOps.splice(idx, 1);
+                if (Array.isArray(studioOpRawTexts)) studioOpRawTexts.splice(idx, 1);
                 renderOpsList();
               },
             },
             "Remove"
           )
         ),
-        el(
-          "textarea",
-          { class: "textarea-input ds-op-json", dataset: { idx } },
-          JSON.stringify(op, null, 2)
-        )
-      )
-    );
+        ta
+      );
+    });
     replaceChildrenSafe(host, opCards);
   };
 
   renderOpsList();
+
+  document.getElementById("ds-target-graph")?.addEventListener("change", (e) => {
+    studioDraftForm.targetGraph = e.target.value;
+  });
+  document.getElementById("ds-actor")?.addEventListener("change", (e) => {
+    studioDraftForm.actor = e.target.value;
+  });
+  document.getElementById("ds-source-chat")?.addEventListener("input", (e) => {
+    studioDraftForm.sourceChat = e.target.value;
+  });
+  document.getElementById("ds-summary")?.addEventListener("input", (e) => {
+    studioDraftForm.summary = e.target.value;
+  });
+  document.getElementById("ds-auto-canon")?.addEventListener("change", (e) => {
+    studioDraftForm.autoCanon = Boolean(e.target.checked);
+  });
+  document.getElementById("ds-add-op-kind")?.addEventListener("change", (e) => {
+    studioDraftForm.addOpKind = e.target.value;
+  });
+
+  if (lastCompiled && (!lastCompiledTargetGraph || lastCompiledTargetGraph === selectedTargetSlug)) {
+    renderValidationResult(document.getElementById("ds-output"), lastCompiled, {
+      onPreviewOnCanvas,
+    });
+  }
 
   if (activeSlug) {
     const slider = document.getElementById("delta-scrubber");
@@ -558,7 +908,11 @@ export async function renderDeltaStudioView(
   document.getElementById("ds-add-op-btn")?.addEventListener("click", () => {
     syncTextareasIntoStudioOps();
     const kind = document.getElementById("ds-add-op-kind").value;
-    studioOps.push(structuredClone(OP_TEMPLATES[kind]));
+    const nextOp = structuredClone(OP_TEMPLATES[kind]);
+    studioOps.push(nextOp);
+    if (Array.isArray(studioOpRawTexts)) {
+      studioOpRawTexts.push(JSON.stringify(nextOp, null, 2));
+    }
     renderOpsList();
   });
 
@@ -566,7 +920,9 @@ export async function renderDeltaStudioView(
     const out = document.getElementById("ds-output");
     const parsedOps = [];
     try {
-      document.querySelectorAll(".ds-op-json").forEach((ta, i) => {
+      const textareas = document.querySelectorAll(".ds-op-json");
+      studioOpRawTexts = Array.from(textareas, (ta) => ta.value);
+      textareas.forEach((ta, i) => {
         const obj = JSON.parse(ta.value);
         studioOps[i] = obj;
         parsedOps.push(obj);
@@ -592,10 +948,16 @@ export async function renderDeltaStudioView(
       ops: parsedOps,
       auto_canonicalize_symmetric: document.getElementById("ds-auto-canon").checked,
     };
+    studioDraftForm.targetGraph = payload.target_graph;
+    studioDraftForm.actor = payload.actor;
+    studioDraftForm.sourceChat = payload.source_chat;
+    studioDraftForm.summary = payload.summary;
+    studioDraftForm.autoCanon = payload.auto_canonicalize_symmetric;
 
     try {
       const res = await api.validateDeltaDraft(payload);
       lastCompiled = res;
+      lastCompiledTargetGraph = payload.target_graph;
       const dry = res.dry_run;
       const preview = res.preview || dry;
       const hasPreviewIds =
@@ -615,143 +977,7 @@ export async function renderDeltaStudioView(
         appState.deltaPreviewDiff = null;
         clearDeltaPreviewDiff();
       }
-
-      const dryNodes = dry
-        ? [
-            el(
-              "div",
-              { class: "btn-row", style: "margin:6px 0;" },
-              el("span", { class: "pill" }, `Nodes: ${dry.before.nodes} → ${dry.after.nodes}`),
-              el("span", { class: "pill" }, `Edges: ${dry.before.edges} → ${dry.after.edges}`),
-              el(
-                "span",
-                { class: "pill" },
-                `Conflicts: ${dry.before.conflicts} → ${dry.after.conflicts}`
-              )
-            ),
-            ...(dry.op_outcomes || []).map((o) => {
-              const outcomeKind =
-                o.outcome === "applied" ? "ok" : o.outcome === "collision" ? "fail" : "warn";
-              const diffText = (o.diff_summary || []).join(", ");
-              return el(
-                "div",
-                { class: "muted-note" },
-                `Line ${o.line}: `,
-                el("strong", null, o.op),
-                ` ${o.target_id} → `,
-                el("span", { class: `pill pill-${outcomeKind}` }, o.outcome),
-                diffText ? ` ${diffText}` : ""
-              );
-            }),
-          ]
-        : [];
-
-      const previewCanvasBtn = hasPreviewIds
-        ? el(
-            "button",
-            {
-              class: "btn btn-primary btn-xs",
-              id: "ds-preview-canvas-btn",
-              onClick: () => {
-                if (typeof onPreviewOnCanvas === "function") {
-                  onPreviewOnCanvas(appState.deltaPreviewDiff);
-                }
-              },
-            },
-            "Preview Diff on Canvas"
-          )
-        : null;
-
-      const clearPreviewBtn = hasPreviewIds
-        ? el(
-            "button",
-            {
-              class: "btn btn-xs",
-              id: "ds-clear-preview-btn",
-              onClick: () => {
-                appState.deltaPreviewDiff = null;
-                clearDeltaPreviewDiff();
-              },
-            },
-            "Clear Preview"
-          )
-        : null;
-
-      const copyBtn = el(
-        "button",
-        {
-          class: "btn btn-xs",
-          id: "ds-copy-btn",
-          onClick: () => {
-            navigator.clipboard?.writeText(lastCompiled.compiled_jsonl).catch(() => {});
-          },
-        },
-        "Copy JSONL"
-      );
-
-      const downloadBtn = el(
-        "button",
-        {
-          class: "btn btn-primary btn-xs",
-          id: "ds-download-btn",
-          title: `Download ${res.suggested_filename}`,
-          style: "white-space: normal; overflow-wrap: anywhere; max-width: 100%;",
-          onClick: () => {
-            const blob = new Blob([lastCompiled.compiled_jsonl], { type: "application/jsonl" });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = lastCompiled.suggested_filename;
-            a.click();
-            URL.revokeObjectURL(url);
-          },
-        },
-        `Download ${res.suggested_filename}`
-      );
-
-      replaceChildrenSafe(
-        out,
-        el(
-          "div",
-          { class: "btn-row" },
-          el(
-            "span",
-            { class: `pill pill-${res.valid ? "ok" : "fail"}` },
-            res.valid ? "VALID v1.2.0 DELTA" : `INVALID (${res.errors.length} error(s))`
-          ),
-          el("span", { class: "pill pill-warn" }, `${res.warnings.length} warning(s)`)
-        ),
-        el(
-          "div",
-          { class: "muted-note", style: "margin:6px 0;" },
-          "Target filename: ",
-          el("span", { class: "record-id" }, res.suggested_relpath)
-        ),
-        ...res.errors.map((e) =>
-          el(
-            "div",
-            { class: "pill pill-fail ds-status-pill" },
-            `[ERR op#${e.index + 1} ${e.field}] ${e.message}`
-          )
-        ),
-        ...res.warnings.map((w) =>
-          el(
-            "div",
-            { class: "pill pill-warn ds-status-pill" },
-            `[WARN op#${w.index + 1} ${w.field}] ${w.message}`
-          )
-        ),
-        ...dryNodes,
-        el(
-          "div",
-          { class: "btn-row", style: "margin:8px 0;" },
-          previewCanvasBtn,
-          clearPreviewBtn,
-          downloadBtn,
-          copyBtn
-        ),
-        el("pre", { class: "code-block" }, res.compiled_jsonl)
-      );
+      renderValidationResult(out, res, { onPreviewOnCanvas });
     } catch (err) {
       appState.deltaPreviewDiff = null;
       clearDeltaPreviewDiff();
@@ -761,4 +987,8 @@ export async function renderDeltaStudioView(
       );
     }
   });
+
+  if (initialTab === "archive") {
+    await ensureArchiveLoaded();
+  }
 }

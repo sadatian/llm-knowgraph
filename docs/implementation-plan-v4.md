@@ -1,9 +1,9 @@
 # `llm-knowgraph` — Implementation Plan `v4.0.0` (Post-v3 Hardening, Single-Runtime Consolidation, WASM & Scale)
 
 - **Document Version:** `4.0.0` (Post-`v3.0.0` GA Roadmap — Executed)
-- **Date:** 2026-12-29
-- **Status:** `[IN PROGRESS — WS-4.1–4.8 & WS-4.4 SHIPPED (v4.0.0–v4.4.0); WS-4.5 PLANNED FOR v4.5.0–v4.5.2]`
-- **Versioning Governance:** Follows **Semantic Versioning 2.0.0 + Conventional Commits 1.0.0** established at `v3.0.0` GA. **Starting with `v4.4.0`, Workstream IDs are tied 1:1 to their target SemVer release version** (e.g., `WS-4.4` → `v4.4.0`, `WS-4.5.0` → `v4.5.0`, `WS-4.5.1` → `v4.5.1`, `WS-4.5.2` → `v4.5.2`, `WS-5.0` → `v5.0.0`).
+- **Date:** 2026-12-30
+- **Status:** `[COMPLETED — WS-4.1–4.8, WS-4.4 & WS-4.5 SHIPPED (v4.0.0–v4.5.2)]`
+- **Versioning Governance:** Follows **Semantic Versioning 2.0.0 + Conventional Commits 1.0.0** established at `v3.0.0` GA. **Starting with `v4.4.0`, Workstream IDs are tied 1:1 to their target SemVer release version** (e.g., `WS-4.4` → `v4.4.0`, `WS-4.5.0`–`WS-4.5.2` shipped together in `v4.5.2`, `WS-5.0` → `v5.0.0`).
 - **Inputs:**
   - Master Combined Ledger: [`docs/red-team-remediations-combined.md`](./red-team-remediations-combined.md)
   - Pre-Release Gate: [`docs/implementation-plan-v3-prerelease.md`](./implementation-plan-v3-prerelease.md)
@@ -13,7 +13,7 @@
 
 ## 0. Scope & Strategic Theme
 
-`v4.0.0` prioritizes the **complete removal of the legacy Python stack** as **P0 (`WS-4.1`, expedited immediately after `v3.0.0` GA)** to eliminate dual-runtime maintenance drag and Python supply-chain overhead (including the temporary `orjson` `PYSEC-2026-4403..4406` `pip-audit` waiver in `.github/workflows/ci.yml`), followed by every **Low-priority** hardening item (`REM-030` – `REM-037`), the **non-critical heavy lifts** intentionally deferred from the `v3.0.0` release gate (`REM-012b`, `REM-014b`, `REM-016`, `REM-018`, `REM-028`, `REM-029`), **single-page, fully size-adaptive UI/UX (`WS-4.6`)**, **client-side state & source session persistence (`WS-4.7` → `v4.2.1`)**, **multi-source graph loading (`WS-4.8` → `v4.3.0`)**, **visual alignment polish + adaptive Light/Dark/System theming (`WS-4.4` → `v4.4.0`)**, and **navigation consolidation into 3 unified workspaces (`WS-4.5.0` – `WS-4.5.2` → `v4.5.0` – `v4.5.2`)**.
+`v4.0.0` prioritizes the **complete removal of the legacy Python stack** as **P0 (`WS-4.1`, expedited immediately after `v3.0.0` GA)** to eliminate dual-runtime maintenance drag and Python supply-chain overhead (including the temporary `orjson` `PYSEC-2026-4403..4406` `pip-audit` waiver in `.github/workflows/ci.yml`), followed by every **Low-priority** hardening item (`REM-030` – `REM-037`), the **non-critical heavy lifts** intentionally deferred from the `v3.0.0` release gate (`REM-012b`, `REM-014b`, `REM-016`, `REM-018`, `REM-028`, `REM-029`), **single-page, fully size-adaptive UI/UX (`WS-4.6`)**, **client-side state & source session persistence (`WS-4.7` → `v4.2.1`)**, **multi-source graph loading (`WS-4.8` → `v4.3.0`)**, **visual alignment polish + adaptive Light/Dark/System theming (`WS-4.4` → `v4.4.0`)**, and **navigation consolidation into 3 unified workspaces (`WS-4.5.0` – `WS-4.5.2` → shipped together in `v4.5.2`)**.
 
 ### Release-Train & Priority Order (Python Removal First)
 Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x` workstreams operate on a clean, single-runtime Rust + static `web/` repository with zero Python dependencies, zero `uv`/`pip-audit`/`pytest` CI jobs, and zero cross-runtime parity drag:
@@ -29,9 +29,9 @@ Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x
 | **P3** | **WS-4.7** *(Done)* | Client-Side State, Local Handle & Source Session Persistence (`localStorage` + `IndexedDB`) | `UX-4.7` | `fix` / `chore` | `v4.2.1` |
 | **P3** | **WS-4.8** *(Done)* | Multi-Source Graph Loader (GitHub Repo, Local Directory, ZIP Archive, File Upload & Google Drive) | `UX-4.8` | `feat` | `v4.3.0` |
 | **P3** | **WS-4.4 (`v4.4.0`)** *(Done)* | Visual Alignment & Sizing Audit + Adaptive Light/Dark/System Theming | `UX-4.4.0` | `feat` / `fix` | `v4.4.0` |
-| **P3 (Next)** | **WS-4.5.0 (`v4.5.0`)** | **Unified Graph View (Meta-Graph + Big Image + Subgraph) with In-Canvas Mode Switcher** | `UX-4.5.0` | `feat` | **`v4.5.0`** |
-| **P3 (Next)** | **WS-4.5.1 (`v4.5.1`)** | **Unified Data Workspace (Table + Audit + Schema) with Sub-Tab Bar** | `UX-4.5.1` | `feat` (`Release-As: 4.5.1`) | **`v4.5.1`** |
-| **P3 (Next)** | **WS-4.5.2 (`v4.5.2`)** | **Archive Consolidation into Delta Studio** | `UX-4.5.2` | `feat` (`Release-As: 4.5.2`) | **`v4.5.2`** |
+| **P3** | **WS-4.5.0** *(Done)* | **Unified Graph View (Meta-Graph + Big Image + Subgraph) with In-Canvas Mode Switcher** | `UX-4.5.0` | `feat` | **`v4.5.2`** |
+| **P3** | **WS-4.5.1** *(Done)* | **Unified Data Workspace (Table + Audit + Schema) with Sub-Tab Bar** | `UX-4.5.1` | `feat` | **`v4.5.2`** |
+| **P3** | **WS-4.5.2** *(Done)* | **Archive Consolidation into Delta Studio** | `UX-4.5.2` | `feat` (`Release-As: 4.5.2`) | **`v4.5.2`** |
 
 ```mermaid
 flowchart LR
@@ -320,14 +320,14 @@ flowchart LR
 
 ---
 
-## Workstream 4.5 (Releases `v4.5.0` – `v4.5.2`) — Navigation Consolidation & Unified Workspaces (`UX-4.5`)
+## Workstream 4.5 (Shipped Together in `v4.5.2`) — Navigation Consolidation & Unified Workspaces (`UX-4.5`)
 
-> **Strict 1:1 Release Alignment:** Each sub-workstream below is implemented, verified, and released as its **own separate SemVer release** (`WS-4.5.0` → `v4.5.0`, `WS-4.5.1` → `v4.5.1`, `WS-4.5.2` → `v4.5.2`). Use `Release-As: 4.5.1` and `Release-As: 4.5.2` commit footers when landing `WS-4.5.1` and `WS-4.5.2` so `release-please` cuts exact patch-aligned releases without skipping to `v4.6.0`.
+> **Consolidated Single Release (`v4.5.2`):** All three sub-workstreams (`WS-4.5.0`, `WS-4.5.1`, `WS-4.5.2`) were implemented, verified with full Rust + headless Chromium E2E gates (15/15 passing), and shipped together in a single release **`v4.5.2`** via `Release-As: 4.5.2`.
 >
 > **Strategic UX Goal:** Collapse the topbar `.nav-tabs` (`#main-nav`) from **8 fragmented tabs** (`Meta-Graph`, `Big Image`, `Subgraph`, `Table`, `Audit`, `Schema`, `Archive`, `Delta Studio`) down to **3 cohesive, high-signal workspaces**:
-> 1. **Graph** (Meta-Graph + Big Image + Subgraph) — `WS-4.5.0` (`v4.5.0`)
-> 2. **Data** (Table + Audit + Schema) — `WS-4.5.1` (`v4.5.1`)
-> 3. **Delta Studio** (Draft & Deltas + Archive) — `WS-4.5.2` (`v4.5.2`)
+> 1. **Graph** (Meta-Graph + Big Image + Subgraph) — `WS-4.5.0` *(Shipped in `v4.5.2`)*
+> 2. **Data** (Table + Audit + Schema) — `WS-4.5.1` *(Shipped in `v4.5.2`)*
+> 3. **Delta Studio** (Draft & Deltas + Archive) — `WS-4.5.2` *(Shipped in `v4.5.2`)*
 
 ### Sub-Workstream `4.5.0` (Release `v4.5.0`) — Unified Graph View & In-Canvas Mode Switcher (`UX-4.5.0`)
 - **Targets:** `web/index.html`, `web/css/styles.css`, `web/js/state.js`, `web/js/main.js`, `web/js/canvas.js`, `web/js/inspector.js`, `web/js/persistence.js`, `tests/e2e/run.mjs`
