@@ -1116,6 +1116,58 @@ async function runSuite() {
       }
     });
 
+    // Test 8: Client state persistence across page reload (localStorage)
+    await runTest("8. Client state persistence across page reload (localStorage)", async () => {
+      await cdp.evalJs(`(() => {
+        document.querySelector('.nav-btn[data-view="table"]').click();
+        document.querySelector('#layout-toggle .seg-btn[data-layout="concentric"]').click();
+        const chk = document.getElementById("flt-hide-inactive");
+        if (!chk.checked) chk.click();
+      })()`);
+      await cdp.waitFor(
+        `(() => {
+          const raw = localStorage.getItem("knowgraph_client_state_v1");
+          if (!raw) return false;
+          const s = JSON.parse(raw);
+          return s.view === "table" && s.layout === "concentric" && s.hideInactive === true;
+        })()`,
+        { timeoutMs: 5000, label: "client state persisted to localStorage" },
+      );
+
+      // Clear URL hash so reload tests restoring view + layout + filter from localStorage
+      await cdp.evalJs(`window.history.replaceState(null, "", "/")`);
+      await cdp.send("Page.reload");
+      await cdp.waitFor(
+        `document.querySelectorAll('#graph-selector option').length >= 2 && document.querySelector('.nav-btn[data-view="table"]')?.classList.contains('active')`,
+        { timeoutMs: 15000, label: "persisted view restored after reload" },
+      );
+
+      const restored = await cdp.evalJs(`({
+        tableActive: document.querySelector('.nav-btn[data-view="table"]')?.classList.contains('active'),
+        concentricActive: document.querySelector('#layout-toggle .seg-btn[data-layout="concentric"]')?.classList.contains('active'),
+        hideInactiveChecked: Boolean(document.getElementById("flt-hide-inactive")?.checked),
+      })`);
+      assert.equal(restored.tableActive, true, "Saved view should restore after reload");
+      assert.equal(restored.concentricActive, true, "Saved layout should restore after reload");
+      assert.equal(restored.hideInactiveChecked, true, "Saved filter checkbox should restore after reload");
+
+      // Click Reset Saved State and verify localStorage & UI controls reset
+      await cdp.evalJs(`document.getElementById("btn-reset-client-state").click()`);
+      await cdp.waitFor(`localStorage.getItem("knowgraph_client_state_v1") === null`, {
+        timeoutMs: 5000,
+        label: "localStorage cleared by Reset Saved State",
+      });
+
+      const resetState = await cdp.evalJs(`({
+        storage: localStorage.getItem("knowgraph_client_state_v1"),
+        forceActive: document.querySelector('#layout-toggle .seg-btn[data-layout="force"]')?.classList.contains('active'),
+        hideInactiveChecked: Boolean(document.getElementById("flt-hide-inactive")?.checked),
+      })`);
+      assert.equal(resetState.storage, null, "localStorage should be cleared");
+      assert.equal(resetState.forceActive, true, "Layout should reset to force");
+      assert.equal(resetState.hideInactiveChecked, false, "Filter checkbox should reset to unchecked");
+    });
+
     const passed = results.filter((r) => r.status === "PASS").length;
     const skipped = results.filter((r) => r.status === "SKIP").length;
     const failed = results.filter((r) => r.status === "FAIL").length;

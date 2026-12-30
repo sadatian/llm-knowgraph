@@ -61,6 +61,14 @@
     <span id="build-error-banner-text"></span>
   </div>
 
+  <div class="reconnect-banner hidden" id="reconnect-local-banner" role="status">
+    <span id="reconnect-local-text"></span>
+    <div class="reconnect-banner-actions">
+      <button type="button" class="btn btn-xs btn-primary" id="btn-reconnect-local">Reconnect</button>
+      <button type="button" class="btn btn-xs" id="btn-dismiss-reconnect">Dismiss</button>
+    </div>
+  </div>
+
   <main class="workspace">
     <div class="drawer-backdrop hidden" id="drawer-backdrop" aria-hidden="true"></div>
     <!-- Left Controls Rail (visible on Canvas / Subgraph views; slide-over drawer on mobile) -->
@@ -119,6 +127,12 @@
           <button class="btn btn-xs" id="btn-find-path">Find Path</button>
         </div>
         <div id="path-result" class="muted-note"></div>
+      </div>
+
+      <div class="panel-section sidebar-footer-section">
+        <button type="button" class="btn btn-xs" id="btn-reset-client-state" title="Clear saved view, layout, filter, and folder preferences">
+          Reset Saved State
+        </button>
       </div>
     </aside>
 

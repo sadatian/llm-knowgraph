@@ -5,6 +5,7 @@ export const appState = {
   activeSlug: null,
   mode: "folded", // folded | canonical
   layout: "force", // force | hierarchical | concentric
+  renderer: "auto", // auto | canvas2d | webgl
   highlightDelta: true,
   onlyConflicts: false,
   hideInactive: false,

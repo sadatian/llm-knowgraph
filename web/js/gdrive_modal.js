@@ -1,6 +1,7 @@
 // Google Drive OAuth Login & Interactive Directory Picker (<dialog> modal)
 
 import { api, clearClientCache, setCsrfToken } from "./api.js";
+import { loadClientState, saveClientState } from "./persistence.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
 
 const pickerState = {
@@ -266,6 +267,11 @@ async function selectFolder(folderId, folderName = null) {
   setBanner(`Compiling and loading "${folderName || folderId}" into your isolated cache...`, "info");
   try {
     const res = await api.gdriveSelectFolder(folderId, folderName, false);
+    saveClientState({
+      lastSource: "gdrive",
+      lastGdriveFolderId: res.selected_folder?.id || folderId,
+      lastGdriveFolderName: res.selected_folder?.name || folderName || folderId,
+    });
     clearClientCache();
     await refreshGDriveStatus();
     setBanner(
@@ -314,13 +320,37 @@ function renderModalState() {
   }
 }
 
-export async function refreshGDriveStatus() {
+export async function refreshGDriveStatus({ autoRestore = false } = {}) {
   try {
-    const status = await api.gdriveStatus();
+    let status = await api.gdriveStatus();
     pickerState.status = status;
     setCsrfToken(status.csrf_token);
     updateGDriveButton(status);
     renderModalState();
+
+    if (autoRestore && status?.authenticated && !status.selected_folder && !status.folder_id) {
+      const saved = loadClientState();
+      if (saved.lastGdriveFolderId) {
+        try {
+          await api.gdriveSelectFolder(
+            saved.lastGdriveFolderId,
+            saved.lastGdriveFolderName || null,
+            false
+          );
+          clearClientCache();
+          status = await api.gdriveStatus();
+          pickerState.status = status;
+          setCsrfToken(status.csrf_token);
+          updateGDriveButton(status);
+          renderModalState();
+          if (pickerState.onSourceChanged) {
+            await pickerState.onSourceChanged();
+          }
+        } catch {
+          // Saved folder may no longer be accessible; leave user in picker/local mode.
+        }
+      }
+    }
     return status;
   } catch {
     return null;
@@ -432,6 +462,11 @@ export function initGDriveModal({ onSourceChanged } = {}) {
   document.getElementById("gdrive-use-local-btn")?.addEventListener("click", async () => {
     try {
       await api.gdriveUseLocal();
+      saveClientState({
+        lastSource: "server",
+        lastGdriveFolderId: null,
+        lastGdriveFolderName: null,
+      });
       clearClientCache();
       await refreshGDriveStatus();
       dlg.close("local");
@@ -446,6 +481,11 @@ export function initGDriveModal({ onSourceChanged } = {}) {
   document.getElementById("gdrive-logout-btn")?.addEventListener("click", async () => {
     try {
       await api.gdriveLogout(true);
+      saveClientState({
+        lastSource: "server",
+        lastGdriveFolderId: null,
+        lastGdriveFolderName: null,
+      });
       setCsrfToken(null);
       clearClientCache();
       await refreshGDriveStatus();

@@ -417,6 +417,7 @@ The single-page UI (`web/`, served at `/` with assets under `/static/`) uses pla
 
 - **Views:** `Meta-Graph` · `Big Image` · `Subgraph` · `Table` · `Audit` · `Schema` · `Archive` · `Delta Studio` *(unified home for Live Deltas, Materialization Mode, Time-Travel Scrubber, and Schema v1.2.0 Draft Composer)*
 - **Size-Adaptive & Guided UX:** Single-page, orientation-aware layout adapting seamlessly across phones (portrait & short-height landscape), tablets (portrait drawers & landscape collapsible panels), and desktops with zero reloads, multi-touch WebGL pinch/pan, safe-area insets, and a by-default collapsed `ⓘ` guide block on every tab.
+- **Client State & Source Session Persistence:** Automatically saves non-sensitive UI preferences (active view, graph, layout, renderer, filters) in `localStorage`, caches Browser Local Folder handles in `IndexedDB` for silent/1-click reconnect, and auto-restores your last Google Drive folder when your HttpOnly OAuth session cookie is active (with a one-click **Reset Saved State** control in the sidebar).
 - **UX Optimizations:** `150 ms` hover-intent prefetch with client-side LRU cache, LOD label culling on zoom, virtualized Table Explorer, URL hash deep-linking (`#/graph/<slug>?node=<id>`), and live cache telemetry pill in the top bar.
 
 | Shortcut | Action |

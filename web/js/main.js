@@ -31,6 +31,13 @@ import {
   loadLocalKnowledgeGraphsWorkspace,
   pickKnowledgeGraphsDirectory,
 } from "./local_fs_adapter.js";
+import {
+  clearClientState,
+  loadClientState,
+  loadLocalDirHandle,
+  saveClientState,
+  saveLocalDirHandle,
+} from "./persistence.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
 import { appState, parseInitialHash, syncHash } from "./state.js";
 import { createTabInfoBlock } from "./tab_info.js";
@@ -41,8 +48,52 @@ import {
   renderTableView,
 } from "./views.js";
 
+const VALID_VIEWS = new Set([
+  "meta",
+  "overview",
+  "graph",
+  "table",
+  "audit",
+  "schema",
+  "archive",
+  "delta-studio",
+]);
+const VALID_LAYOUTS = new Set(["force", "hierarchical", "concentric"]);
+const VALID_RENDERERS = new Set(["auto", "canvas2d", "webgl"]);
+const VALID_MODES = new Set(["folded", "canonical"]);
+
 let _reloadRequiresToken = false;
 let _runGraphRefresh = null;
+let _openLocalFolderMode = null;
+let _pendingLocalDirHandle = null;
+
+function persistUiState(extra = {}) {
+  saveClientState({
+    view: appState.view,
+    activeSlug: appState.activeSlug,
+    layout: appState.layout,
+    mode: appState.mode,
+    renderer: appState.renderer,
+    highlightDelta: appState.highlightDelta,
+    onlyConflicts: appState.onlyConflicts,
+    hideInactive: appState.hideInactive,
+    ...extra,
+  });
+}
+
+function syncControlsFromState() {
+  const fltConflicts = document.getElementById("flt-only-conflicts");
+  if (fltConflicts) fltConflicts.checked = Boolean(appState.onlyConflicts);
+  const fltInactive = document.getElementById("flt-hide-inactive");
+  if (fltInactive) fltInactive.checked = Boolean(appState.hideInactive);
+
+  document.querySelectorAll("#layout-toggle .seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.layout === appState.layout);
+  });
+  document.querySelectorAll("#renderer-toggle .seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.renderer === appState.renderer);
+  });
+}
 
 function triggerReload(opts = {}) {
   return _runGraphRefresh ? _runGraphRefresh(opts) : Promise.resolve();
@@ -475,6 +526,7 @@ async function switchView(viewName) {
   }
   syncSelectionAffordance();
   syncHash();
+  persistUiState();
 
   try {
     if (viewName === "meta") {
@@ -552,12 +604,14 @@ async function switchView(viewName) {
         onModeChange: (mode) => {
           appState.mode = mode;
           syncHash();
+          persistUiState();
           if (appState.view === "graph" || appState.view === "table" || appState.view === "audit") {
             switchView(appState.view);
           }
         },
         onHighlightDeltaChange: (checked) => {
           appState.highlightDelta = Boolean(checked);
+          persistUiState();
           applyCanvasFilters();
         },
         reloadRequiresToken: _reloadRequiresToken,
@@ -828,6 +882,7 @@ function bindEvents() {
       document.querySelectorAll("#layout-toggle .seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       appState.layout = btn.dataset.layout;
+      persistUiState();
       if (appState.view === "graph") {
         switchPresetLayout(appState.layout, buildAutoScaleOpts(getKnownNodeCountForGraph(appState.activeSlug)));
       }
@@ -838,7 +893,9 @@ function bindEvents() {
     btn.addEventListener("click", () => {
       document.querySelectorAll("#renderer-toggle .seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
-      setRendererPreference(btn.dataset.renderer || "auto");
+      appState.renderer = btn.dataset.renderer || "auto";
+      persistUiState();
+      setRendererPreference(appState.renderer);
     });
   });
 
@@ -858,10 +915,12 @@ function bindEvents() {
 
   document.getElementById("flt-only-conflicts")?.addEventListener("change", (e) => {
     appState.onlyConflicts = e.target.checked;
+    persistUiState();
     applyCanvasFilters();
   });
   document.getElementById("flt-hide-inactive")?.addEventListener("change", (e) => {
     appState.hideInactive = e.target.checked;
+    persistUiState();
     applyCanvasFilters();
   });
   let _localFilterTimer = null;
@@ -930,6 +989,13 @@ function bindEvents() {
       if (pill) pill.textContent = "Local Mode: reading folder...";
       const workspace = await loadLocalKnowledgeGraphsWorkspace(handle);
       setLocalModeProvider(workspace);
+      await saveLocalDirHandle(handle);
+      saveClientState({
+        lastSource: "local-wasm",
+        lastLocalFolderName: handle.name || workspace.folderName || "knowledge-graphs",
+      });
+      _pendingLocalDirHandle = null;
+      document.getElementById("reconnect-local-banner")?.classList.add("hidden");
       clearInspector();
       syncSelectionAffordance(null);
       appState.selectedRecordId = null;
@@ -962,9 +1028,53 @@ function bindEvents() {
       if (hud) hud.textContent = msg;
     }
   };
+  _openLocalFolderMode = openLocalFolderMode;
 
   document.getElementById("btn-open-local-folder")?.addEventListener("click", () => {
     openLocalFolderMode();
+  });
+
+  document.getElementById("btn-reconnect-local")?.addEventListener("click", async () => {
+    const handle = _pendingLocalDirHandle;
+    if (!handle) {
+      document.getElementById("reconnect-local-banner")?.classList.add("hidden");
+      return;
+    }
+    try {
+      if (typeof handle.requestPermission === "function") {
+        const perm = await handle.requestPermission({ mode: "read" });
+        if (perm !== "granted") return;
+      }
+      await openLocalFolderMode(handle);
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      console.error("Failed reconnecting local folder:", err);
+    }
+  });
+
+  document.getElementById("btn-dismiss-reconnect")?.addEventListener("click", () => {
+    _pendingLocalDirHandle = null;
+    document.getElementById("reconnect-local-banner")?.classList.add("hidden");
+  });
+
+  document.getElementById("btn-reset-client-state")?.addEventListener("click", async () => {
+    _pendingLocalDirHandle = null;
+    document.getElementById("reconnect-local-banner")?.classList.add("hidden");
+    appState.layout = "force";
+    appState.mode = "folded";
+    appState.renderer = "auto";
+    appState.highlightDelta = true;
+    appState.onlyConflicts = false;
+    appState.hideInactive = false;
+    appState.localFilter = "";
+    appState.hiddenNodeTypes.clear();
+    const filterInput = document.getElementById("local-filter-input");
+    if (filterInput) filterInput.value = "";
+    syncControlsFromState();
+    setRendererPreference("auto");
+    renderNodeTypeChips();
+    applyCanvasFilters();
+    await clearClientState();
   });
 
   const reloadBtn = document.getElementById("reload-btn");
@@ -1153,7 +1263,22 @@ async function bootstrap() {
     window.history.replaceState(null, "", "#/meta");
   }
 
+  const hasExplicitHash = Boolean(window.location.hash.replace(/^#\/?/, ""));
+  const saved = loadClientState();
+  if (VALID_LAYOUTS.has(saved.layout)) appState.layout = saved.layout;
+  if (VALID_RENDERERS.has(saved.renderer)) appState.renderer = saved.renderer;
+  if (typeof saved.highlightDelta === "boolean") appState.highlightDelta = saved.highlightDelta;
+  if (typeof saved.onlyConflicts === "boolean") appState.onlyConflicts = saved.onlyConflicts;
+  if (typeof saved.hideInactive === "boolean") appState.hideInactive = saved.hideInactive;
+  if (!hasExplicitHash) {
+    if (VALID_VIEWS.has(saved.view)) appState.view = saved.view;
+    if (typeof saved.activeSlug === "string" && saved.activeSlug) appState.activeSlug = saved.activeSlug;
+    if (VALID_MODES.has(saved.mode)) appState.mode = saved.mode;
+  }
+
   parseInitialHash();
+  syncControlsFromState();
+
   initCanvas({
     onOpenGraph: (slug) => openGraph(slug),
     onInspectRecord: handleInspectRecord,
@@ -1167,13 +1292,40 @@ async function bootstrap() {
     onExpandEgo: handleExpandEgo,
   });
   bindEvents();
+  if (appState.renderer && appState.renderer !== "auto") {
+    setRendererPreference(appState.renderer);
+  }
   initGDriveModal({
     onSourceChanged: async () => {
       await loadWorkspaceData();
     },
   });
 
-  let [, health] = await Promise.all([refreshGDriveStatus(), api.health()]);
+  if (saved.lastSource === "local-wasm") {
+    try {
+      const savedHandle = await loadLocalDirHandle();
+      if (savedHandle) {
+        const perm =
+          typeof savedHandle.queryPermission === "function"
+            ? await savedHandle.queryPermission({ mode: "read" })
+            : "prompt";
+        if (perm === "granted" && _openLocalFolderMode) {
+          await _openLocalFolderMode(savedHandle);
+          return;
+        }
+        _pendingLocalDirHandle = savedHandle;
+        const banner = document.getElementById("reconnect-local-banner");
+        const text = document.getElementById("reconnect-local-text");
+        const folderLabel = savedHandle.name || saved.lastLocalFolderName || "knowledge-graphs";
+        if (text) text.textContent = `Reconnect local folder: ${folderLabel}`;
+        banner?.classList.remove("hidden");
+      }
+    } catch {
+      // Ignore handle permission query errors and fall through to server mode.
+    }
+  }
+
+  let [, health] = await Promise.all([refreshGDriveStatus({ autoRestore: true }), api.health()]);
   updateVersionBadge(health);
   updateCacheTelemetry(health);
   updateBuildErrorBanner(health);

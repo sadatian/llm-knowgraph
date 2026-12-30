@@ -2,7 +2,7 @@
 
 - **Document Version:** `4.0.0` (Post-`v3.0.0` GA Roadmap — Executed)
 - **Date:** 2026-12-29
-- **Status:** `[COMPLETED — WS-4.1 THROUGH WS-4.6 SHIPPED]`
+- **Status:** `[IN PROGRESS — WS-4.1 THROUGH WS-4.6 SHIPPED; WS-4.7 (v4.2.1) & WS-4.8 (v4.3.0) IN PROGRESS]`
 - **Versioning Governance:** Follows **Semantic Versioning 2.0.0 + Conventional Commits 1.0.0** established at `v3.0.0` GA (non-breaking workstreams may ship early as `3.1.0` / `3.2.0`; breaking removals such as retiring the Python HTTP server and relocating static assets trigger `4.0.0`).
 - **Inputs:**
   - Master Combined Ledger: [`docs/red-team-remediations-combined.md`](./red-team-remediations-combined.md)
@@ -13,10 +13,10 @@
 
 ## 0. Scope & Strategic Theme
 
-`v4.0.0` prioritizes the **complete removal of the legacy Python stack** as **P0 (`WS-4.1`, expedited immediately after `v3.0.0` GA)** to eliminate dual-runtime maintenance drag and Python supply-chain overhead (including the temporary `orjson` `PYSEC-2026-4403..4406` `pip-audit` waiver in `.github/workflows/ci.yml`), followed by every **Low-priority** hardening item (`REM-030` – `REM-037`), the **non-critical heavy lifts** intentionally deferred from the `v3.0.0` release gate (`REM-012b`, `REM-014b`, `REM-016`, `REM-018`, `REM-028`, `REM-029`), and **single-page, fully size-adaptive UI/UX (`WS-4.6`)** across phone, tablet, foldable, split-screen, and desktop form factors.
+`v4.0.0` prioritizes the **complete removal of the legacy Python stack** as **P0 (`WS-4.1`, expedited immediately after `v3.0.0` GA)** to eliminate dual-runtime maintenance drag and Python supply-chain overhead (including the temporary `orjson` `PYSEC-2026-4403..4406` `pip-audit` waiver in `.github/workflows/ci.yml`), followed by every **Low-priority** hardening item (`REM-030` – `REM-037`), the **non-critical heavy lifts** intentionally deferred from the `v3.0.0` release gate (`REM-012b`, `REM-014b`, `REM-016`, `REM-018`, `REM-028`, `REM-029`), **single-page, fully size-adaptive UI/UX (`WS-4.6`)**, **client-side state & source session persistence (`WS-4.7` → `v4.2.1`)**, and **multi-source graph loading (`WS-4.8` → `v4.3.0`)**.
 
 ### Release-Train & Priority Order (Python Removal First)
-Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x` workstreams (`WS-4.2`–`WS-4.6`) operate on a clean, single-runtime Rust + static `web/` repository with zero Python dependencies, zero `uv`/`pip-audit`/`pytest` CI jobs, and zero cross-runtime parity drag:
+Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x` workstreams (`WS-4.2`–`WS-4.8`) operate on a clean, single-runtime Rust + static `web/` repository with zero Python dependencies, zero `uv`/`pip-audit`/`pytest` CI jobs, and zero cross-runtime parity drag:
 
 | Priority | Workstream | Theme | Canonical IDs | SemVer Impact | Target Release |
 | :---: | :--- | :--- | :--- | :---: | :---: |
@@ -26,6 +26,8 @@ Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x
 | **P2** | **WS-4.4** | True Browser WASM Local Mode (`knowgraph-core` → `wasm32`) | `REM-014b`, `REM-037` | `feat` | `v4.1.0` |
 | **P3** | **WS-4.5** | Next-Gen Frontend UX (WebGL Visual Parity, Virtualized Table) & Headless Browser E2E | `REM-029`, `REM-033`, `REM-037` | `feat` / `test` | `v4.1.0` / `v4.2.0` |
 | **P3** | **WS-4.6** | Single-Page, Fully Size-Adaptive & Orientation-Aware UI/UX (Phone, Tablet, Foldable, Desktop) | `UX-4.6` | `feat` | `v4.2.0` |
+| **P3** | **WS-4.7** | Client-Side State, Local Handle & Source Session Persistence (`localStorage` + `IndexedDB`) | `UX-4.7` | `fix` / `chore` | `v4.2.1` |
+| **P3** | **WS-4.8** | Multi-Source Graph Loader (GitHub Repo, Local Directory, ZIP Archive, File Upload & Google Drive) | `UX-4.8` | `feat` | `v4.3.0` |
 
 ```mermaid
 flowchart LR
@@ -34,7 +36,9 @@ flowchart LR
     WS41 --> WS43["WS-4.3: Per-Slug SearchIndex,<br/>Cold-Store FTS5 & CSR"]
     WS41 --> WS44["WS-4.4: True wasm-bindgen<br/>Browser Local Mode"]
     WS41 --> WS45["WS-4.5: Full WebGL UX,<br/>Virtualized Table & Playwright"]
-    WS45 --> WS46["WS-4.6: Size-Adaptive Single-Page UI<br/>(Portrait/Landscape, Touch, Modals)"]
+    WS45 --> WS46["WS-4.6: Size-Adaptive Single-Page UI<br/>& Delta Studio Consolidation → v4.2.0"]
+    WS46 --> WS47["WS-4.7: Client State & Source<br/>Session Persistence → v4.2.1"]
+    WS47 --> WS48["WS-4.8: Multi-Source Graph Loader<br/>(GitHub, Local, ZIP, Files, GDrive) → v4.3.0"]
 ```
 
 ---
@@ -251,6 +255,37 @@ flowchart LR
   2. Fold **Live Deltas & Index Drift** (with **Refresh Deltas** + **View Audit**), **Materialization Mode & Delta Highlight** toggles, and the **Delta Timeline & Time-Travel Scrubber** directly into **Delta Studio** above the Schema v1.2.0 Draft Composer.
   3. Add a by-default collapsed native `<details class="tab-info-details">` `ⓘ` guide block (`createTabInfoBlock` in `web/js/tab_info.js`) to all 8 tabs (`meta`, `overview`, `graph`, `table`, `audit`, `schema`, `archive`, `delta-studio`) with comprehensive explanations, instructions, keyboard shortcuts, and touch tips.
 - **DoD:** Zero delta clutter in topbar/sidebar/Table Explorer; all delta workflows unified in Delta Studio; every tab renders a collapsed-by-default `ⓘ` guide verified in headless Chrome E2E (`tests/e2e/run.mjs`).
+
+---
+
+## Workstream 4.7 — Client-Side State, Local Handle & Source Session Persistence (`v4.2.1`)
+
+### Task `4.7.1` — Persistent Client State (`localStorage`) & Local Directory Handle Cache (`IndexedDB`)
+- **Targets:** `web/js/persistence.js` `[NEW]`, `web/js/state.js`, `web/js/main.js`, `web/js/gdrive_modal.js`, `web/js/local_fs_adapter.js`, `web/index.html`, `web/css/styles.css`, `tests/e2e/run.mjs`
+- **Action:**
+  1. Create `web/js/persistence.js` providing safe, quota-tolerant `localStorage` persistence for non-sensitive user UI state (`view`, `activeSlug`, `layout`, `renderer`, `mode`, `highlightDelta`, `onlyConflicts`, `hideInactive`, `lastSource`, `lastGdriveFolderId`, `lastGdriveFolderName`, `lastLocalFolderName`) — never storing secrets or OAuth tokens in `localStorage`.
+  2. Persist the File System Access API `FileSystemDirectoryHandle` in `IndexedDB` (`knowgraph_client_store`) so returning users in Browser Local Mode can silently re-open if read permission is still granted, or click a 1-tap **"Reconnect `<folder>`"** banner without re-picking the folder.
+  3. Auto-restore the user's last selected Google Drive folder ID (`lastGdriveFolderId`) on page reload when the HttpOnly OAuth session cookie is still active (if the server session does not yet have a folder selected), so users never have to re-login or re-pick their Drive folder on every refresh.
+  4. Add a **"Clear saved state"** action in the source switcher / controls so users can reset saved preferences and cached handles at any time.
+- **DoD:** Reloading the page preserves active view, active graph, layout, renderer, filters, Google Drive folder selection (when signed in), and offers instant 1-click reconnect for saved Local Folders — verified in headless Chrome E2E.
+
+---
+
+## Workstream 4.8 — Multi-Source Graph Loader (`v4.3.0`)
+
+### Task `4.8.1` — Unified Multi-Source Graph Modal & Client-Side WASM Loaders (GitHub Repo, Local Directory, ZIP Archive, File Upload & Google Drive)
+- **Targets:** `web/js/sources_modal.js` `[NEW]`, `web/js/zip_reader.js` `[NEW]`, `web/js/local_fs_adapter.js`, `web/index.html`, `web/css/styles.css`, `web/js/main.js`, `tests/e2e/run.mjs`
+- **Action:**
+  1. Add a unified **Graph Sources** `<dialog id="sources-dialog">` accessible from a clean topbar **Sources** button (with active-source badge), consolidating all read-only graph sources in one place:
+     - **Server Workspace:** Connect to the running `knowgraph-rs` backend.
+     - **Google Drive:** Launch the existing OAuth2 PKCE + Drive folder picker (`#gdrive-dialog`) with remembered folder state.
+     - **Local Directory (WASM):** File System Access API (`showDirectoryPicker({ mode: "read" })`) with IndexedDB reconnect + `<input type="file" webkitdirectory>` fallback for browsers without `showDirectoryPicker` (Firefox/Safari).
+     - **Upload ZIP Archive (WASM):** Zero-dependency client-side ZIP extractor (`web/js/zip_reader.js`, using browser-native `DecompressionStream("deflate-raw")` for DEFLATE + stored entries, zero CDN, zero server upload) that extracts `knowledge-graphs/` JSONL/JSON files in memory and compiles them via `knowgraph-core` WASM.
+     - **GitHub Repository (Read-Only, WASM):** Fetch any public `owner/repo` (with optional `branch` and `subpath`, e.g. `tests/fixtures/sample_kg` or `knowledge-graphs`) via GitHub Trees + Raw/Contents API directly in the browser, compiling strictly read-only via `knowgraph-core` WASM (with optional in-memory PAT input for private repos, never persisted to `localStorage`).
+     - **Upload Files / Drag-and-Drop (WASM):** Multi-file `.jsonl` / `index.json` picker & drag-and-drop zone that compiles uploaded graph files in-browser via `knowgraph-core` WASM.
+  2. Extend `web/js/local_fs_adapter.js` with `createLocalModeProviderFromFileMap(fileMap, sourceLabel)` so Local Directory, ZIP Archive, GitHub Repository, and Uploaded Files all share the exact same Schema v1.2.0 `knowgraph-core` WASM compiler with zero HTTP leaks.
+  3. Remember the last-used GitHub repo (`owner/repo`, `branch`, `path`) in `localStorage` (non-sensitive metadata only) for 1-click reconnect.
+- **DoD:** Users can load read-only knowledge graphs from Server, Google Drive, Local Directory (or `webkitdirectory`), ZIP archive, GitHub repository, or direct `.jsonl` file upload — all zero-CDN, zero `innerHTML`, and verified in `frontend-smoke.mjs` + headless Chrome E2E.
 
 ---
 
