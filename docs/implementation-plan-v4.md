@@ -2,8 +2,8 @@
 
 - **Document Version:** `4.0.0` (Post-`v3.0.0` GA Roadmap — Executed)
 - **Date:** 2026-12-30
-- **Status:** `[COMPLETED — WS-4.1–4.8, WS-4.4 & WS-4.5 SHIPPED (v4.0.0–v4.5.2)]`
-- **Versioning Governance:** Follows **Semantic Versioning 2.0.0 + Conventional Commits 1.0.0** established at `v3.0.0` GA. **Starting with `v4.4.0`, Workstream IDs are tied 1:1 to their target SemVer release version** (e.g., `WS-4.4` → `v4.4.0`, `WS-4.5.0`–`WS-4.5.2` shipped together in `v4.5.2`, `WS-5.0` → `v5.0.0`).
+- **Status:** `[IN PROGRESS — WS-4.1–4.8, WS-4.4 & WS-4.5.0–4.5.2 SHIPPED (v4.0.0–v4.5.2); WS-4.5.3 PLANNED FOR v4.5.3]`
+- **Versioning Governance:** Follows **Semantic Versioning 2.0.0 + Conventional Commits 1.0.0** established at `v3.0.0` GA. **Starting with `v4.4.0`, Workstream IDs are tied 1:1 to their target SemVer release version** (e.g., `WS-4.4` → `v4.4.0`, `WS-4.5.0`–`WS-4.5.2` shipped together in `v4.5.2`, `WS-4.5.3` → `v4.5.3`, `WS-5.0` → `v5.0.0`).
 - **Inputs:**
   - Master Combined Ledger: [`docs/red-team-remediations-combined.md`](./red-team-remediations-combined.md)
   - Pre-Release Gate: [`docs/implementation-plan-v3-prerelease.md`](./implementation-plan-v3-prerelease.md)
@@ -13,7 +13,7 @@
 
 ## 0. Scope & Strategic Theme
 
-`v4.0.0` prioritizes the **complete removal of the legacy Python stack** as **P0 (`WS-4.1`, expedited immediately after `v3.0.0` GA)** to eliminate dual-runtime maintenance drag and Python supply-chain overhead (including the temporary `orjson` `PYSEC-2026-4403..4406` `pip-audit` waiver in `.github/workflows/ci.yml`), followed by every **Low-priority** hardening item (`REM-030` – `REM-037`), the **non-critical heavy lifts** intentionally deferred from the `v3.0.0` release gate (`REM-012b`, `REM-014b`, `REM-016`, `REM-018`, `REM-028`, `REM-029`), **single-page, fully size-adaptive UI/UX (`WS-4.6`)**, **client-side state & source session persistence (`WS-4.7` → `v4.2.1`)**, **multi-source graph loading (`WS-4.8` → `v4.3.0`)**, **visual alignment polish + adaptive Light/Dark/System theming (`WS-4.4` → `v4.4.0`)**, and **navigation consolidation into 3 unified workspaces (`WS-4.5.0` – `WS-4.5.2` → shipped together in `v4.5.2`)**.
+`v4.0.0` prioritizes the **complete removal of the legacy Python stack** as **P0 (`WS-4.1`, expedited immediately after `v3.0.0` GA)** to eliminate dual-runtime maintenance drag and Python supply-chain overhead (including the temporary `orjson` `PYSEC-2026-4403..4406` `pip-audit` waiver in `.github/workflows/ci.yml`), followed by every **Low-priority** hardening item (`REM-030` – `REM-037`), the **non-critical heavy lifts** intentionally deferred from the `v3.0.0` release gate (`REM-012b`, `REM-014b`, `REM-016`, `REM-018`, `REM-028`, `REM-029`), **single-page, fully size-adaptive UI/UX (`WS-4.6`)**, **client-side state & source session persistence (`WS-4.7` → `v4.2.1`)**, **multi-source graph loading (`WS-4.8` → `v4.3.0`)**, **visual alignment polish + adaptive Light/Dark/System theming (`WS-4.4` → `v4.4.0`)**, **navigation consolidation into 3 unified workspaces (`WS-4.5.0` – `WS-4.5.2` → shipped together in `v4.5.2`)**, and **segmented tab visual polish & dynamic rolling selection indicators (`WS-4.5.3` → `v4.5.3`)**.
 
 ### Release-Train & Priority Order (Python Removal First)
 Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x` workstreams operate on a clean, single-runtime Rust + static `web/` repository with zero Python dependencies, zero `uv`/`pip-audit`/`pytest` CI jobs, and zero cross-runtime parity drag:
@@ -32,6 +32,7 @@ Complete Python removal (`WS-4.1`) is promoted to **P0** so all subsequent `v4.x
 | **P3** | **WS-4.5.0** *(Done)* | **Unified Graph View (Meta-Graph + Big Image + Subgraph) with In-Canvas Mode Switcher** | `UX-4.5.0` | `feat` | **`v4.5.2`** |
 | **P3** | **WS-4.5.1** *(Done)* | **Unified Data Workspace (Table + Audit + Schema) with Sub-Tab Bar** | `UX-4.5.1` | `feat` | **`v4.5.2`** |
 | **P3** | **WS-4.5.2** *(Done)* | **Archive Consolidation into Delta Studio** | `UX-4.5.2` | `feat` (`Release-As: 4.5.2`) | **`v4.5.2`** |
+| **P3 (Next)** | **WS-4.5.3 (`v4.5.3`)** | **Segmented Tab Visual Polish & Dynamic Rolling Selection Indicator** | `UX-4.5.3` | `fix` (`Release-As: 4.5.3`) | **`v4.5.3`** |
 
 ```mermaid
 flowchart LR
@@ -44,9 +45,8 @@ flowchart LR
     WS46 --> WS47["WS-4.7: Client State & Source<br/>Session Persistence → v4.2.1"]
     WS47 --> WS48["WS-4.8: Multi-Source Graph Loader<br/>(GitHub, Local, ZIP, Files, GDrive) → v4.3.0"]
     WS48 --> WS440["WS-4.4 (v4.4.0): Visual Alignment Polish<br/>& Light/Dark/System Theming → v4.4.0"]
-    WS440 --> WS450["WS-4.5.0 (v4.5.0): Unified Graph View<br/>(Meta + Big Image + Subgraph) → v4.5.0"]
-    WS450 --> WS451["WS-4.5.1 (v4.5.1): Unified Data Tab<br/>(Table + Audit + Schema) → v4.5.1"]
-    WS451 --> WS452["WS-4.5.2 (v4.5.2): Archive inside<br/>Delta Studio → v4.5.2"]
+    WS440 --> WS450["WS-4.5.0–4.5.2 (v4.5.2): 3 Unified Workspaces<br/>(Graph, Data, Delta Studio + Archive) → v4.5.2"]
+    WS450 --> WS453["WS-4.5.3 (v4.5.3): Tab Styling Polish &<br/>Dynamic Rolling Selection Indicator → v4.5.3"]
 ```
 
 ---
@@ -411,6 +411,56 @@ flowchart LR
      - Verify `#main-nav` has exactly 3 tabs (`Graph`, `Data`, `Delta Studio`) with zero overflow on phone (`390×844`), tablet (`768×1024`), and desktop (`1440×900`).
      - Verify opening `Delta Studio` → `Archive` sub-tab loads and displays archive entries cleanly, switching back to `Draft` preserves in-progress draft ops, and `#view=archive` deep-link routes to `Delta Studio` → `Archive`.
 - **DoD (`v4.5.2`):** Topbar is streamlined to 3 primary tabs (`Graph`, `Data`, `Delta Studio`), `Archive` lives cleanly inside Delta Studio with lazy loading and draft preservation, legacy `#view=archive` links work, and `just check`, `just test`, and `just e2e` all pass (released via `Release-As: 4.5.2`).
+
+---
+
+### Sub-Workstream `4.5.3` (Release `v4.5.3`) — Segmented Tab Visual Polish & Dynamic Rolling Selection Indicator (`UX-4.5.3`)
+- **Targets:** `web/css/styles.css`, `web/js/tab_indicator.js` `[NEW]`, `web/js/main.js`, `web/js/delta_studio.js`, `web/index.html`, `tests/e2e/run.mjs`
+- **Problem Statement (Post-`v4.5.2` Visual & Interaction Audit):**
+  1. **Unwanted bottom underlines on active sub-tabs & mode buttons:** `.canvas-mode-btn[aria-selected="true"]::after` (`styles.css:775–785`) and `.workspace-subtab-btn[aria-selected="true"]::after` (`styles.css:956–966`, plus responsive overrides at `1817–1834`) render a `border-bottom: 2px solid var(--accent)` underline inside the button box, clashing with the clean bordered-surface aesthetic of `.nav-btn` and sibling controls.
+  2. **Overly rounded pill geometry (`border-radius: 999px`):** `.canvas-mode-switcher` (`730`), `.canvas-mode-btn` (`746`), and `.workspace-subtab-btn` (`926`) use full-capsule `999px` rounding, whereas the rest of the site consistently uses crisp `6px` radii on buttons/tabs (`.nav-btn`, `.btn`, inputs) and `8px` radii on containers/HUDs (`.canvas-hud`, `.canvas-truncation-hud`, cards).
+  3. **Transient full-button highlight flash on click:** Clicking a tab or sub-tab momentarily flashes the full button background/outline before the target view renders (caused by `:hover` / browser tap-highlight / per-button background transitions combined with async view switching before active state settles, and `font-weight: 500 → 600` shift on `.workspace-subtab-btn[aria-selected="true"]` causing subtle width jitter).
+  4. **Static selection transitions:** Active selection jumps instantaneously between sibling tabs instead of dynamically rolling/gliding from the previously active tab to the newly selected tab.
+- **UX Architecture & Design:**
+  - **Zero Underlines, Site-Matched Rounding:**
+    - Remove all `::after` bottom-border underlines from `.canvas-mode-btn` and `.workspace-subtab-btn` (including responsive media-query rules).
+    - Harmonize corner radii with the site's design system:
+      - Outer segmented containers (`.canvas-mode-switcher`, `.nav-tabs` / `.workspace-subtab-bar` track): `border-radius: 8px` (matching `.canvas-hud` and `.canvas-truncation-hud`).
+      - Tab buttons (`.nav-btn`, `.canvas-mode-btn`, `.workspace-subtab-btn`) and the sliding active indicator: `border-radius: 6px` (matching `.nav-btn` and `.btn`), keeping `6px` / `4px` on compact badges (`.subtab-badge`) instead of full `999px` pills where appropriate.
+    - Keep `font-weight: 500` constant across inactive and active states (no `500 → 600` weight jump) so tab widths never reflow or jitter during selection transitions.
+    - Maintain non-color accessibility (WCAG 1.4.1 & `forced-colors: active`) via crisp `1px solid var(--accent-border-strong)` / `Highlight` border on the active sliding indicator rather than an underline.
+  - **Eliminate Click Flash & Instant Visual Feedback:**
+    - Set `-webkit-tap-highlight-color: transparent;` on all tab/segmented buttons (`.nav-btn`, `.canvas-mode-btn`, `.workspace-subtab-btn`) and scope focus rings strictly to `:focus-visible` (never `:focus` on pointer click).
+    - Replace heavy full-button `:hover` background fills on segmented tabs with a subtle text-color lift (`color: var(--text)`) and ultra-light hover tint (`transparent` or `color-mix`/subtle surface) so clicking never produces a full-button flash before the indicator arrives.
+    - Update `aria-selected`, `.active`, and the sliding indicator geometry **synchronously inside the click/keydown handler** (before any `await api.*` fetch resolves) so selection feedback is immediate with zero pre-open lag or flash.
+  - **Dynamic Rolling Selection Indicator (`web/js/tab_indicator.js`):**
+    - Add a tiny, zero-dependency, zero-`innerHTML` ES module `web/js/tab_indicator.js` (`initRollingTabIndicator(tablistEl, options)`) that attaches a single non-interactive `<span class="tab-roll-indicator" aria-hidden="true">` (created via `el()` from `web/js/safe_dom.js`) behind the buttons inside each `role="tablist"`:
+      1. `#main-nav` (`Graph`, `Data`, `Delta Studio`)
+      2. `#canvas-mode-switcher` (`Meta-Graph`, `Big Image`, `Subgraph`)
+      3. `#data-subtab-bar` (`Table`, `Audit`, `Schema`)
+      4. `#ds-subtab-bar` (`Draft & Deltas`, `Archive`)
+    - Position and size the indicator using GPU-composited transforms and CSS custom properties (`--tab-ind-x`, `--tab-ind-y`, `--tab-ind-w`, `--tab-ind-h`):
+      - `transform: translate3d(var(--tab-ind-x, 0px), var(--tab-ind-y, 0px), 0); width: var(--tab-ind-w, 0px); height: var(--tab-ind-h, 0px);`
+      - Smooth, natural rolling transition (`transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), width 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease;`).
+      - Suppress initial-paint animation on first layout (apply `.has-indicator-ready` after the first frame) so the indicator snaps cleanly on initial load/workspace reveal and only glides when rolling between tabs.
+      - Observe container/tab resizes and badge count updates via `ResizeObserver` + `MutationObserver` (watching `aria-selected` and badge text changes) so the indicator stays pixel-aligned when `#data-subtab-table-badge` / `#data-subtab-audit-badge` counts update or when the viewport resizes/rotates.
+      - Respect `@media (prefers-reduced-motion: reduce)` by disabling indicator transitions (`transition: none`).
+      - Ensure the indicator works seamlessly in both **Light** and **Dark** themes (`--card` / `--accent-tint` + `--accent-border-strong` + `--shadow-xs`) and inside horizontally scrollable tab bars on narrow phones (`390×844`).
+- **Granular Implementation Checklist:**
+  1. **CSS (`web/css/styles.css`):**
+     - Remove `.canvas-mode-btn[aria-selected="true"]::after`, `.canvas-mode-btn.active::after`, `.workspace-subtab-btn[aria-selected="true"]::after`, `.workspace-subtab-btn.active::after`, and their `@media (max-width: 480px)` overrides.
+     - Update `.canvas-mode-switcher` to `border-radius: 8px`, `.canvas-mode-btn` and `.workspace-subtab-btn` to `border-radius: 6px`, and remove `font-weight: 600` shift on active `.workspace-subtab-btn`.
+     - Add `-webkit-tap-highlight-color: transparent`, refine `:hover` / `:active` states so clicking never flashes the whole button, and move active fill/border from individual buttons onto `.tab-roll-indicator` (with graceful static fallback when `.has-rolling-indicator` is absent).
+     - Style `.tab-roll-indicator` (`position: absolute; top: 0; left: 0; z-index: 0; pointer-events: none; border-radius: 6px;`) with `z-index: 1` on tab buttons and Light/Dark/High-Contrast (`@media (forced-colors: active)`) parity + `@media (prefers-reduced-motion: reduce)` instant snap.
+  2. **Rolling Indicator Controller (`web/js/tab_indicator.js` `[NEW]`, `web/js/main.js`, `web/js/delta_studio.js`):**
+     - Implement `initRollingTabIndicator(container)` and `syncRollingTabIndicator(container, { immediate })` using `safe_dom.js` `el()` (zero `innerHTML`).
+     - Wire into `#main-nav`, `#canvas-mode-switcher`, `#data-subtab-bar` in `main.js`, and `#ds-subtab-bar` in `delta_studio.js`.
+     - Trigger synchronous indicator updates on click / keyboard navigation before async data fetches, and re-sync on `ResizeObserver`, badge updates, and workspace reveal (removing `hidden`).
+  3. **E2E Verification (`tests/e2e/run.mjs`):**
+     - Verify zero `::after` underline (`content === "none"`) on active `.canvas-mode-btn` and `.workspace-subtab-btn`.
+     - Verify computed `border-radius` matches site scale (`6px` on tab buttons, `8px` on `.canvas-mode-switcher` — never `999px`).
+     - Verify `.tab-roll-indicator` exists in `#main-nav`, `#canvas-mode-switcher`, `#data-subtab-bar`, and `#ds-subtab-bar`, aligns pixel-accurately with the active tab's bounding box before and after switching tabs, and updates cleanly across desktop (`1440×900`), tablet (`768×1024`), and phone (`390×844`) viewports in both Light and Dark themes.
+- **DoD (`v4.5.3`):** Zero underlines on segmented/sub-tab buttons, site-consistent `6px`/`8px` border radii, zero click-flash highlight artifacts, smooth dynamic rolling selection indicator across all 4 tab groups (respecting `prefers-reduced-motion` and Light/Dark themes), zero `innerHTML` sinks, and passing `just check`, `just test`, and `just e2e` (released via `fix(ui): ...` + `Release-As: 4.5.3`).
 
 ---
 
