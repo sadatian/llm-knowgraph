@@ -39,7 +39,7 @@ import {
   saveLocalDirHandle,
 } from "./persistence.js";
 import { el, replaceChildrenSafe } from "./safe_dom.js";
-import { initSourcesModal } from "./sources_modal.js";
+import { initSourcesModal, openSourcesModal } from "./sources_modal.js";
 import { appState, parseInitialHash, syncHash } from "./state.js";
 import { createTabInfoBlock } from "./tab_info.js";
 import {
@@ -1239,7 +1239,7 @@ async function loadWorkspaceData({ preserveLocalProvider = false } = {}) {
     const secondary = document.getElementById("secondary-view");
     if (secondary) replaceChildrenSafe(secondary);
     populateGraphSelector(appState.meta);
-    openGDriveModal();
+    openSourcesModal();
     return;
   }
 

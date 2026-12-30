@@ -170,6 +170,15 @@ async function fetchGithubFileMap({ owner, repo, branch, subpath, token }) {
  *   onOpenLocalDirPicker?: () => Promise<void>|void,
  * }} handlers
  */
+export function openSourcesModal() {
+  const dialog = document.getElementById("sources-dialog");
+  if (!dialog) return;
+  setStatusBanner("", "info");
+  if (!dialog.open && typeof dialog.showModal === "function") {
+    dialog.showModal();
+  }
+}
+
 export function initSourcesModal({
   onActivateProvider,
   onSwitchServer,
