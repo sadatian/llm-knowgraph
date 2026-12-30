@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Release notes are managed by [release-please](https://github.com/googleapis/release-please).
 
+## [4.5.2](https://github.com/sadatian/llm-knowgraph/compare/v4.4.0...v4.5.2) (2026-12-30)
+
+
+### Features
+
+* **ui:** consolidate navigation into 3 unified workspaces (Graph, Data, Delta Studio) (WS-4.5) ([4832611](https://github.com/sadatian/llm-knowgraph/commit/483261121af7ad43cf3e149b1dc6fcde8f416e32))
+
+
+### Documentation
+
+* **plan:** add WS-4.5 navigation consolidation plan ([b5b053e](https://github.com/sadatian/llm-knowgraph/commit/b5b053eeb48efa704615fc5dba8cd2bb120c91ef))
+* **plan:** note WS-4.4.1 and WS-4.4.2 shipped together in v4.4.0 ([834ee48](https://github.com/sadatian/llm-knowgraph/commit/834ee4823cc402929688c0a93af2e0574bd52922))
+
 ## [4.4.0](https://github.com/sadatian/llm-knowgraph/compare/v4.3.1...v4.4.0) (2026-12-30)
 
 
