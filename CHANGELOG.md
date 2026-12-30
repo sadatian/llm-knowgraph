@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Release notes are managed by [release-please](https://github.com/googleapis/release-please).
 
+## [4.5.4](https://github.com/sadatian/llm-knowgraph/compare/v4.5.3...v4.5.4) (2026-12-30)
+
+
+### Bug Fixes
+
+* **ui:** clear node selection and ego highlight on canvas background tap ([be1a927](https://github.com/sadatian/llm-knowgraph/commit/be1a927bd6f32b3a0a45229da9ee8b911c797f21))
+
 ## [4.5.3](https://github.com/sadatian/llm-knowgraph/compare/v4.5.2...v4.5.3) (2026-12-30)
 
 
