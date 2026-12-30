@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: knowgraph-app:4.5.3 # x-release-please-version
+    image: knowgraph-app:4.5.4 # x-release-please-version
     container_name: knowgraph-app
     ports:
       - "${KNOWGRAPH_PORT:-8420}:8420"
