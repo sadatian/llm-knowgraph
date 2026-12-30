@@ -293,7 +293,7 @@ flowchart LR
 
 ## Workstream 4.4 (Release `v4.4.0`) — Visual Alignment Polish & Adaptive Light/Dark/System Theming (`UX-4.4.0`)
 
-> **Version-Tied Workstream:** Starting with `v4.4.0`, Workstream IDs map 1:1 to their target SemVer release version (`WS-4.4` → `v4.4.0`).
+> **Version-Tied Workstream:** Starting with `v4.4.0`, Workstream IDs map 1:1 to their target SemVer release version (`WS-4.4` → `v4.4.0`). *(Note: Sub-Workstreams `4.4.1` and `4.4.2` shipped together in `v4.4.0` (`d9dffff`); going forward, each numbered WS/Sub-WS release is cut as its own version-matched release.)*
 
 ### Sub-Workstream `4.4.1` — Visual Polish, Alignment & Sizing Audit Across All UI Elements
 - **Targets:** `web/index.html`, `web/css/styles.css`, `web/js/inspector.js`, `web/js/views.js`, `web/js/sources_modal.js`, `web/js/gdrive_modal.js`, `web/js/delta_studio.js`, `tests/e2e/run.mjs`
